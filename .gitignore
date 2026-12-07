@@ -26,3 +26,7 @@ server.local.json
 *.db-*
 settings.json
 secrets.bin
+
+server/api-rs
+server/tg-bot
+server/docker-compose.yml

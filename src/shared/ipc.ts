@@ -1,5 +1,5 @@
 import type { SearchKind } from "./provider";
-import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
+import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
 import type { AppErrorInfo, ImportItem, ImportList, ImportMatch, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
@@ -495,6 +495,10 @@ export interface InvokeMap {
   "ws:reports": () => WsReported[];
   /** a reported theme hidden from the workshop, or kept (shown again, its reports cleared) */
   "ws:moderate": (id: string, hide: boolean) => void;
+  /** Telegram Stars token subscription */
+  "sub:status": () => SubscriptionStatus;
+  "sub:activate": (token: string) => SubscriptionStatus;
+  "sub:disconnect": () => SubscriptionStatus;
 }
 
 export interface EventMap {
@@ -564,6 +568,9 @@ export const INVOKE_CHANNELS = [
   "mod:setKey",
   "ws:reports",
   "ws:moderate",
+  "sub:status",
+  "sub:activate",
+  "sub:disconnect",
   "bg:pick",
   "sync:status",
   "sync:now",

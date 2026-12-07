@@ -5,6 +5,7 @@ import Equalizer from "@/components/settings/Equalizer";
 import HotkeyRecorder from "@/components/settings/HotkeyRecorder";
 import LyricsSync from "@/components/settings/LyricsSync";
 import Messenger from "@/components/settings/Messenger";
+import Subscription from "@/components/settings/Subscription";
 import SyncAccount from "@/components/settings/SyncAccount";
 import { Choice, Row, Section, Slider, Toggle } from "@/components/settings/Controls";
 import { MarkerButton, PaperButton } from "@/components/ui/Buttons";
@@ -510,6 +511,7 @@ export default function Settings() {
       )}
       {tab === "friends" && (
         <>
+          <Subscription />
           <Messenger />
         </>
       )}

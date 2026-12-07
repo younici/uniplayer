@@ -550,6 +550,9 @@ ${str(code, "code").slice(0, 80)}
   handle("ws:reports", () => social.wsReports());
   handle("ws:moderate", (_e, t, hide) => social.wsModerate(themeId(t), hide === true));
   handle("mod:setKey", (_e, key) => social.setModerator(key === null ? null : str(key, "key").trim().slice(0, 200) || null));
+  handle("sub:status", () => social.subStatus());
+  handle("sub:activate", (_e, token) => social.subActivate(str(token, "token")));
+  handle("sub:disconnect", () => social.subDisconnect());
   handle("win:minimize", () => main?.minimize());
   handle("win:toggleMaximize", () => {
     if (main?.isMaximized()) main.unmaximize();

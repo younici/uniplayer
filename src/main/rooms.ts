@@ -83,11 +83,20 @@ function connect(id: string) {
       stream = ctl;
       try {
         await measureClock();
+        const subToken = getSecret("subscriptionToken");
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${getSecret("socialSecret") ?? ""}`,
+          "x-instance": instanceTag(),
+          "x-sub-device": instanceTag(),
+          accept: "text/event-stream",
+          "x-sc-features": "rooms",
+        };
+        if (subToken) headers["x-sub-token"] = subToken;
         const res = await net.fetch(`${serverBase()}/v1/rooms/${id}/events`, {
-          headers: { authorization: `Bearer ${getSecret("socialSecret") ?? ""}`, "x-instance": instanceTag(), accept: "text/event-stream", "x-sc-features": "rooms" },
+          headers,
           signal: ctl.signal,
         });
-        if (res.status === 404 || res.status === 403) {
+        if (res.status === 404 || res.status === 403 || res.status === 402) {
           if (mine === gen) ended(true);
           return;
         }

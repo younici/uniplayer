@@ -900,6 +900,28 @@ export const en = {
   bgLiquidSaver: "Memory saver is on: the cover shows instead.",
   bgVideoSaver: "Video — only its first frame shows while Memory saver is on.",
   liteEffectsSaver: "Always on with Memory saver (Settings → App).",
+
+  // subscription
+  errSubscription: "Subscription required for Rooms and Workshop",
+  subSection: "Subscription",
+  subHint: "Unlocks Listening Rooms and the Theme Workshop. Get a token in our Telegram bot (Telegram Stars).",
+  subTokenLabel: "Subscription token",
+  subTokenPlaceholder: "Paste token (scp_sub_...)",
+  subActivate: "Connect",
+  subDisconnect: "Disconnect device",
+  subDisconnectConfirm: "Disconnect this device from the subscription? You can reconnect it later while slots are available.",
+  subStatusActive: (plan: string, used: number, max: number, until: string) => `${plan} · ${used}/${max} devices · until ${until}`,
+  subStatusInactive: "Not connected",
+  subPlanBasic: "Basic",
+  subPlanPro: "Advanced",
+  subPlanMax: "Maximum",
+  subConnected: "Subscription connected",
+  subDisconnected: "Device disconnected",
+  subBadToken: "Invalid or expired subscription token",
+  subDeviceLimit: "Device limit reached for this plan. Upgrade in the bot or disconnect another device.",
+  subRequiredTitle: "Subscription required",
+  subRequiredBody: "Listening Rooms and the Theme Workshop require an active Telegram Stars subscription.",
+  subOpenSettings: "Open Settings",
 };
 
 export type Dict = typeof en;

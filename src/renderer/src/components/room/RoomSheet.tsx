@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
 import type { Friend } from "@shared/social";
 import { useT } from "@/i18n";
+import { errorCode } from "@/lib/sky";
 import { useNav } from "@/state/nav";
 import { room, useRoom, useRoomSheet } from "@/state/room";
 import { useSocial } from "@/state/social";
@@ -56,7 +57,13 @@ export default function RoomSheet() {
       }
       shut();
     } catch (e) {
-      toast(e instanceof Error && e.message ? e.message : t.roomFailed);
+      if (errorCode(e) === "subscription") {
+        toast(t.errSubscription);
+        shut();
+        go("settings", { name: "settings" });
+      } else {
+        toast(e instanceof Error && e.message ? e.message : t.roomFailed);
+      }
     } finally {
       setBusy(false);
     }

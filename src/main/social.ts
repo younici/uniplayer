@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join as joinPath } from "node:path";
 import { app, nativeImage, net, Notification, type BrowserWindow } from "electron";
 import type { Look } from "@shared/ipc";
-import type { Friends, Message, ModRoles, RoomInvite, SocialProfile, SocialStatus, SocialTrack, SocialUpdate, ThemeLook, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "@shared/social";
+import type { Friends, Message, ModRoles, RoomInvite, SocialProfile, SocialStatus, SocialTrack, SocialUpdate, SubscriptionPlan, SubscriptionStatus, ThemeLook, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "@shared/social";
 import { ScError } from "./soundcloud";
 import { prefs } from "./store";
 import { getSecret, setSecret } from "./store/secrets";
@@ -73,10 +74,18 @@ export async function api<T>(
   // what this app can do: the server sends room invitations only to apps that can join
   const headers: Record<string, string> = { "user-agent": `scplayer/${app.getVersion()}`, "x-sc-features": "rooms" };
   const secret = getSecret("socialSecret");
-  if (opts.admin) headers.authorization = `Admin ${opts.admin}`;
-  else if (opts.auth !== false && secret) {
-    headers.authorization = `Bearer ${secret}`;
-    headers["x-instance"] = instanceTag();
+  if (!opts.admin) {
+    if (opts.auth !== false && secret) {
+      headers.authorization = `Bearer ${secret}`;
+      headers["x-instance"] = instanceTag();
+    }
+    const subToken = getSecret("subscriptionToken");
+    if (subToken && !opts.headers?.["x-sub-token"]) {
+      headers["x-sub-token"] = subToken;
+      headers["x-sub-device"] = instanceTag();
+    }
+  } else {
+    headers.authorization = `Admin ${opts.admin}`;
   }
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   Object.assign(headers, opts.headers);
@@ -97,12 +106,24 @@ export async function api<T>(
   const data = text && res.headers.get("content-type")?.includes("json") ? (JSON.parse(text) as unknown) : null;
   if (res.ok) return data as T;
   const message = (data as { error?: string } | null)?.error ?? `HTTP ${res.status}`;
-  if (res.status === 401 && secret && !opts.admin) {
+  if (res.status === 401 && secret && !opts.admin && !path.startsWith("/v1/subscription/")) {
     // the server doesn't know this device (its data was reset, or the profile was deleted elsewhere)
     setSecret("socialSecret", null);
     profile = null;
   }
-  throw new ScError(res.status === 401 ? "unauthorized" : res.status === 429 ? "rate_limited" : res.status === 404 ? "not_found" : "unknown", message);
+  const code =
+    res.status === 401
+      ? "unauthorized"
+      : res.status === 402
+        ? "subscription"
+        : res.status === 409 && message === "device_limit_reached"
+          ? "device_limit_reached"
+          : res.status === 429
+            ? "rate_limited"
+            : res.status === 404
+              ? "not_found"
+              : "unknown";
+  throw new ScError(code, message);
 }
 
 export const joined = () => !!BASE && !!getSecret("socialSecret");
@@ -348,16 +369,32 @@ async function ping() {
 
 // ---- the workshop -------------------------------------------------------------------------------------------------
 
-const withPreview = <T extends { id: string }>(t: T) => ({ ...t, previewUrl: `${BASE}/v1/themes/${t.id}/preview` });
+function sniffPreviewMime(buf: Buffer): string {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  return "image/jpeg";
+}
+
+async function fetchPreviewDataUrl(id: string, admin?: string): Promise<string> {
+  try {
+    const bytes = await api<ArrayBuffer>("GET", `/v1/themes/${encodeURIComponent(id)}/preview`, { admin, binary: true, timeout: 15_000 });
+    const buf = Buffer.from(bytes);
+    return `data:${sniffPreviewMime(buf)};base64,${buf.toString("base64")}`;
+  } catch {
+    return "";
+  }
+}
 
 export async function wsList(sort: WsSort, page: number, q: string, mine: boolean): Promise<WsPage> {
   const qs = new URLSearchParams({ sort, page: String(page), q, ...(mine ? { mine: "1" } : {}) });
   const r = await api<WsPage>("GET", `/v1/themes?${qs}`);
-  return { ...r, themes: r.themes.map(withPreview) };
+  const themes = await Promise.all(r.themes.map(async (t) => ({ ...t, previewUrl: await fetchPreviewDataUrl(t.id) })));
+  return { ...r, themes };
 }
 
 export async function wsGet(id: string): Promise<WsThemeFull> {
-  return withPreview(await api<WsThemeFull>("GET", `/v1/themes/${encodeURIComponent(id)}`));
+  const t = await api<WsThemeFull>("GET", `/v1/themes/${encodeURIComponent(id)}`);
+  return { ...t, previewUrl: await fetchPreviewDataUrl(t.id) };
 }
 
 function themeLook(l: Look): ThemeLook {
@@ -398,9 +435,8 @@ export async function wsInstall(id: string): Promise<Look> {
   let file = { bgFile: current.bgFile, bgFileType: current.bgFileType };
   let bg = t.look.bg;
   if (t.background && EXT[t.background]) {
-    const res = await net.fetch(`${BASE}/v1/themes/${encodeURIComponent(id)}/background`, { signal: AbortSignal.timeout(180_000) });
-    if (!res.ok) throw new ScError("unknown", "The theme's background didn't download");
-    const saved = saveBackground(Buffer.from(await res.arrayBuffer()), EXT[t.background]!);
+    const bytes = await api<ArrayBuffer>("GET", `/v1/themes/${encodeURIComponent(id)}/background`, { binary: true, timeout: 180_000 });
+    const saved = saveBackground(Buffer.from(bytes), EXT[t.background]!);
     file = { bgFile: saved.file, bgFileType: saved.type };
   } else if (bg === "file") bg = "liquid";
   if (joined()) void api("POST", `/v1/themes/${encodeURIComponent(id)}/install`).catch(() => undefined);
@@ -482,15 +518,7 @@ export async function wsReports(): Promise<WsReported[]> {
   const key = moderatorKey();
   const { themes } = await api<{ themes: Omit<WsReported, "previewUrl">[] }>("GET", "/v1/admin/themes", { admin: key });
   return Promise.all(
-    themes.map(async (t) => {
-      if (!t.hidden) return withPreview(t);
-      try {
-        const bytes = await api<ArrayBuffer>("GET", `/v1/themes/${t.id}/preview`, { admin: key, binary: true });
-        return { ...t, previewUrl: `data:image/jpeg;base64,${Buffer.from(bytes).toString("base64")}` };
-      } catch {
-        return { ...t, previewUrl: "" };
-      }
-    }),
+    themes.map(async (t) => ({ ...t, previewUrl: await fetchPreviewDataUrl(t.id, key) })),
   );
 }
 
@@ -557,6 +585,54 @@ export async function setModerator(key: string | null): Promise<ModRoles> {
   setSecret("moderatorRoles", rolesText(r));
   rolesChecked = true;
   return r;
+}
+
+// ---- subscriptions (Telegram Stars) ---------------------------------------------------------------------------------
+
+const INACTIVE_SUB = (available: boolean): SubscriptionStatus => ({
+  available,
+  active: false,
+  plan: null,
+  maxDevices: 0,
+  usedDevices: 0,
+  expiresAt: null,
+});
+
+export async function subStatus(): Promise<SubscriptionStatus> {
+  if (!BASE) return INACTIVE_SUB(false);
+  if (!getSecret("subscriptionToken")) return INACTIVE_SUB(true);
+  try {
+    const r = await api<{ active: boolean; plan: SubscriptionPlan | null; maxDevices: number; usedDevices: number; expiresAt: number | null }>(
+      "GET",
+      "/v1/subscription/status",
+    );
+    return { available: true, ...r };
+  } catch {
+    return INACTIVE_SUB(true);
+  }
+}
+
+export async function subActivate(token: string): Promise<SubscriptionStatus> {
+  const trimmed = token.trim();
+  if (!trimmed) throw new ScError("unauthorized", "empty token");
+  const r = await api<{ active: boolean; plan: SubscriptionPlan; maxDevices: number; usedDevices: number; expiresAt: number }>(
+    "POST",
+    "/v1/subscription/activate",
+    {
+      headers: { "x-sub-token": trimmed, "x-sub-device": instanceTag() },
+      body: { deviceName: hostname().slice(0, 40) },
+    },
+  );
+  setSecret("subscriptionToken", trimmed);
+  return { available: true, ...r };
+}
+
+export async function subDisconnect(): Promise<SubscriptionStatus> {
+  if (BASE && getSecret("subscriptionToken")) {
+    await api("POST", "/v1/subscription/deactivate").catch(() => undefined);
+  }
+  setSecret("subscriptionToken", null);
+  return INACTIVE_SUB(!!BASE);
 }
 
 // ---- start --------------------------------------------------------------------------------------------------------

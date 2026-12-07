@@ -79,7 +79,7 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
       toast(t.themeApplied(theme?.name ?? ""));
       onClose();
     } catch (err) {
-      toast(err instanceof Error && err.message && !/^HTTP \d+$/.test(err.message) ? err.message : t.themeFailed);
+      toast(errorCode(err) === "subscription" ? t.errSubscription : err instanceof Error && err.message && !/^HTTP \d+$/.test(err.message) ? err.message : t.themeFailed);
     } finally {
       setBusy("");
     }
@@ -224,7 +224,7 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
       toast(t.published);
       void client.invalidateQueries({ queryKey: ["ws"] });
     } catch (err) {
-      toast(err instanceof Error && err.message && !/^HTTP/.test(err.message) ? err.message : t.serverOffline);
+      toast(errorCode(err) === "subscription" ? t.errSubscription : err instanceof Error && err.message && !/^HTTP/.test(err.message) ? err.message : t.serverOffline);
     }
   };
 
@@ -270,6 +270,7 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
 
 function Grid({ tab, q, onOpen }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void }) {
   const t = useT();
+  const open = useNav((s) => s.open);
   const query = useInfiniteQuery({
     queryKey: ["ws", tab, q],
     queryFn: ({ pageParam }) => call("ws:list", tab === "mine" ? "new" : tab, pageParam, q, tab === "mine"),
@@ -279,7 +280,24 @@ function Grid({ tab, q, onOpen }: { tab: WsSort | "mine"; q: string; onOpen: (id
   });
   const themes = query.data?.pages.flatMap((p) => p.themes) ?? [];
   if (query.isPending) return <Loading />;
-  if (query.isError && !themes.length) return <ErrorState error={query.error} onRetry={() => void query.refetch()} />;
+  if (query.isError && !themes.length) {
+    if (errorCode(query.error) === "subscription") {
+      return (
+        <div className="sketch sketch-thin paper-fill mx-auto my-8 max-w-md rounded-md p-6 text-center">
+          <h2 className="text-lg font-semibold text-text">{t.subRequiredTitle}</h2>
+          <p className="mt-2 text-sm text-muted">{t.subRequiredBody}</p>
+          <button
+            type="button"
+            onClick={() => open("settings", { name: "settings" })}
+            className="marker-fill sketch sketch-thin mt-4 rounded-md px-4 py-1.5 text-sm font-semibold"
+          >
+            {t.subOpenSettings}
+          </button>
+        </div>
+      );
+    }
+    return <ErrorState error={query.error} onRetry={() => void query.refetch()} />;
+  }
   if (!themes.length) return <EmptyState caption={tab === "mine" ? t.noOwnThemes : q ? t.nothingFound : t.noThemes} />;
   return (
     <>

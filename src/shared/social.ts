@@ -236,3 +236,15 @@ export interface WsPage {
 }
 
 export type WsSort = "new" | "top";
+
+export type SubscriptionPlan = "basic" | "pro" | "max";
+
+export interface SubscriptionStatus {
+  /** this build knows a server */
+  available: boolean;
+  active: boolean;
+  plan: SubscriptionPlan | null;
+  maxDevices: number;
+  usedDevices: number;
+  expiresAt: number | null;
+}

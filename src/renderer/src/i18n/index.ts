@@ -49,6 +49,8 @@ export function errorText(t: Dict, code: ErrorCode) {
     not_found: t.errNotFound,
     unavailable: t.errUnavailable,
     verify: t.errVerify,
+    subscription: t.errSubscription,
+    device_limit_reached: t.subDeviceLimit,
     unknown: t.errUnknown,
   };
   return map[code];
