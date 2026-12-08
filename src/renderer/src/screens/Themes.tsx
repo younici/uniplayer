@@ -201,7 +201,11 @@ export default function Themes() {
           {t.themeSaveCurrent}
         </MarkerButton>
       </form>
-      {atLimit && <p className="mb-5 text-sm text-muted">{t.themesLimitHint}</p>}
+      {atLimit && (
+        <div className="mb-5 max-w-2xl rounded-md border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-sm text-text/90">
+          {t.themesLimitHint}
+        </div>
+      )}
 
       {q.isPending ? (
         <Loading />

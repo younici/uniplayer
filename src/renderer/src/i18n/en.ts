@@ -914,8 +914,8 @@ export const en = {
   subSection: "Subscription",
   subHint: "Unlocks up to 10 online Workshop themes, Listening Rooms, and multi-device slots. Get a token in our Telegram bot (Telegram Stars).",
   subFreeStatus: "Free",
-  subFreeSummary: "Playback, likes, playlists, lyrics, up to 10 local themes, and 2 online Workshop themes.",
-  subPremiumSummary: "Premium: up to 10 online Workshop themes, Listening Rooms, and multi-device slots.",
+  subFreeSummary: "Playback, likes, playlists, lyrics, up to 10 local themes, 2 Workshop downloads, and 2 published themes.",
+  subPremiumSummary: "Premium: unlimited Workshop downloads, up to 10 published themes, Listening Rooms, and multi-device slots.",
   subOpenBot: "Get token in @uniplayer_music_bot",
   subForever: "Forever ♾️",
   subUnavailableHint: "Subscription check is unavailable right now — try again when the server is reachable.",
@@ -957,12 +957,15 @@ export const en = {
   themeOpacityShort: (pct: number) => `Panels ${pct}%`,
   wsSteamImport: "Steam Wallpaper Engine",
   wsQuota: (mine: number, max: number) => `Published: ${mine} / ${max}`,
-  wsUpgradePremium: "Upgrade (up to 10)",
+  wsDownloadsQuota: (used: number, max: number | null) => (max === null ? "Downloads: ∞" : `Downloads: ${used} / ${max}`),
+  wsUpgradePremium: "Premium →",
+  wsOpenPremium: "Open Premium",
   wsSaveToMine: "Save to My Themes",
   wsSavedToMine: (name: string) => `Saved “${name}” to My Themes`,
   wsSteamOnlyWarning: "Online themes only allow Steam Wallpaper Engine backgrounds for content safety. Import one from Steam Workshop or publish without the custom file (uses liquid backdrop).",
-  wsLimitFreeReached: "Free limit reached (2 online themes). Upgrade to Premium for up to 10.",
+  wsLimitFreeReached: "Free limit reached (2 published themes). Upgrade to Premium for up to 10.",
   wsLimitMaxReached: "Online theme limit reached (10 themes). Delete an old theme to publish a new one.",
+  wsInstallLimitReached: "Free download limit reached (2 themes from Online Workshop). Upgrade to Premium for unlimited downloads.",
 };
 
 export type Dict = typeof en;

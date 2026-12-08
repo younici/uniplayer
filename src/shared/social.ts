@@ -230,6 +230,8 @@ export interface WsThemeFull extends WsTheme {
   css: string;
   /** published by this device */
   mine: boolean;
+  /** already installed by this device */
+  installed?: boolean;
 }
 
 export interface WsPage {
@@ -237,6 +239,9 @@ export interface WsPage {
   more: boolean;
   mineCount?: number;
   maxOnline?: number;
+  installCount?: number;
+  /** null = unlimited (Premium); 2 for free tier */
+  maxInstalls?: number | null;
 }
 
 export type WsSort = "new" | "top";

@@ -63,7 +63,19 @@ function Card({ theme, onOpen }: { theme: WsTheme; onOpen: () => void }) {
   );
 }
 
-function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
+interface WsQuota {
+  mineCount?: number;
+  maxOnline?: number;
+  installCount: number;
+  maxInstalls: number | null;
+}
+
+function openPremiumSettings() {
+  setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "premium");
+  useNav.getState().open("settings", { name: "settings" });
+}
+
+function ThemeDialog({ id, quota, onClose }: { id: string; quota: WsQuota | null; onClose: () => void }) {
   const t = useT();
   const client = useQueryClient();
   const toast = useUi((s) => s.showToast);
@@ -71,17 +83,28 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
   const joined = useSocial((s) => !!s.status?.profile);
   const q = useQuery({ queryKey: ["ws-theme", id], queryFn: () => call("ws:get", id) });
   const [busy, setBusy] = useState("");
+  const [hitInstallLimit, setHitInstallLimit] = useState(false);
   const theme = q.data;
   const [liked, setLiked] = useState<{ likes: number; liked: boolean } | null>(null);
+  const installBlocked =
+    hitInstallLimit ||
+    (!!quota && quota.maxInstalls !== null && quota.installCount >= quota.maxInstalls && !theme?.mine && !theme?.installed);
 
   const apply = async () => {
     setBusy("apply");
     try {
       setPref("look", await call("ws:install", id));
+      void client.invalidateQueries({ queryKey: ["ws"] });
       toast(t.themeApplied(theme?.name ?? ""));
       onClose();
     } catch (err) {
-      toast(errorCode(err) === "subscription" ? t.errSubscription : err instanceof Error && err.message && !/^HTTP \d+$/.test(err.message) ? err.message : t.themeFailed);
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("install_limit_reached")) {
+        setHitInstallLimit(true);
+        toast(t.wsInstallLimitReached);
+      } else {
+        toast(errorCode(err) === "subscription" ? t.errSubscription : msg && !/^HTTP \d+$/.test(msg) ? msg : t.themeFailed);
+      }
     } finally {
       setBusy("");
     }
@@ -94,11 +117,15 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
       setPref("look", look);
       await call("themes:save", { name: theme.name.slice(0, 40), look, workshopId: theme.id });
       void client.invalidateQueries({ queryKey: ["local-themes"] });
+      void client.invalidateQueries({ queryKey: ["ws"] });
       toast(t.wsSavedToMine(theme.name));
       onClose();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
-      if (errorCode(err) === "subscription") toast(t.errSubscription);
+      if (msg.includes("install_limit_reached")) {
+        setHitInstallLimit(true);
+        toast(t.wsInstallLimitReached);
+      } else if (errorCode(err) === "subscription") toast(t.errSubscription);
       else if (msg.includes("up to 10")) toast(t.themesLimitHint);
       else toast(msg && !/^HTTP \d+$/.test(msg) ? msg : t.themeFailed);
     } finally {
@@ -167,14 +194,30 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
               </div>
             </div>
             <div className="flex shrink-0 flex-col items-end gap-2">
-              <div className="flex flex-wrap justify-end gap-2">
-                <button type="button" disabled={!!busy} onClick={() => void saveToMine()} className="paper-fill sketch sketch-thin rounded-md px-3 py-2 text-sm font-medium text-text disabled:opacity-60">
-                  {busy === "save" ? t.applying : t.wsSaveToMine}
-                </button>
-                <button type="button" disabled={!!busy} onClick={() => void apply()} className="marker-fill sketch sketch-thin rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-60">
-                  {busy === "apply" ? t.applying : t.applyTheme}
-                </button>
-              </div>
+              {installBlocked ? (
+                <div className="max-w-xs rounded-md border border-white/10 bg-white/[0.04] p-3 text-right">
+                  <p className="text-xs leading-relaxed text-text/90">{t.wsInstallLimitReached}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      openPremiumSettings();
+                    }}
+                    className="marker-fill sketch sketch-thin mt-2 rounded-md px-3 py-1.5 text-xs font-semibold"
+                  >
+                    {t.wsOpenPremium}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button type="button" disabled={!!busy} onClick={() => void saveToMine()} className="paper-fill sketch sketch-thin rounded-md px-3 py-2 text-sm font-medium text-text disabled:opacity-60">
+                    {busy === "save" ? t.applying : t.wsSaveToMine}
+                  </button>
+                  <button type="button" disabled={!!busy} onClick={() => void apply()} className="marker-fill sketch sketch-thin rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-60">
+                    {busy === "apply" ? t.applying : t.applyTheme}
+                  </button>
+                </div>
+              )}
               <div className="flex items-center gap-1">
                 {joined && (
                   <button type="button" onClick={() => void like()} className={`flex items-center gap-1 rounded-md px-2 py-1 text-sm ${isLiked ? "text-glow" : "text-muted hover:text-text"}`} aria-pressed={isLiked}>
@@ -203,7 +246,7 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
 
 const WORKSHOP_MAX = 25 * 1024 * 1024;
 
-function PublishDialog({ onClose }: { onClose: () => void }) {
+function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () => void }) {
   const t = useT();
   const client = useQueryClient();
   const toast = useUi((s) => s.showToast);
@@ -212,6 +255,8 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
   const [description, setDescription] = useState("");
   const [withBackground, setWithBackground] = useState(true);
   const [steam, setSteam] = useState(false);
+  const publishBlocked = quota?.mineCount !== undefined && quota?.maxOnline !== undefined && quota.mineCount >= quota.maxOnline;
+  const isFreePublishCap = publishBlocked && quota?.maxOnline === 2;
   const hasOwnBg = look.bg === "file" && !!look.bgFile;
   const isSteamBg = look.bg === "file" && look.bgSource === "steam" && /^\d{5,15}$/.test(look.steamWorkshopId ?? "");
   const canIncludeBg = hasOwnBg && isSteamBg;
@@ -266,6 +311,23 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
         <form onSubmit={submit} className="p-5">
           <h2 className="text-lg font-semibold text-text">{t.publishLook}</h2>
           <p className="mt-1 text-sm leading-relaxed text-muted">{t.publishHint}</p>
+          {publishBlocked && (
+            <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <p className="text-xs leading-relaxed text-text/90">{isFreePublishCap ? t.wsLimitFreeReached : t.wsLimitMaxReached}</p>
+              {isFreePublishCap && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openPremiumSettings();
+                  }}
+                  className="marker-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-semibold"
+                >
+                  {t.wsOpenPremium}
+                </button>
+              )}
+            </div>
+          )}
           <label className="field sketch sketch-thin paper-fill mt-4 flex rounded-md">
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t.themeName} aria-label={t.themeName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
           </label>
@@ -299,7 +361,7 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
             <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-sm text-muted hover:text-text">
               {t.cancel}
             </button>
-            <button type="submit" disabled={!name.trim() || fitting !== null} className="marker-fill sketch sketch-thin rounded-md px-4 py-1.5 text-sm font-semibold disabled:opacity-50">
+            <button type="submit" disabled={!name.trim() || fitting !== null || publishBlocked} className="marker-fill sketch sketch-thin rounded-md px-4 py-1.5 text-sm font-semibold disabled:opacity-50">
               {t.publish}
             </button>
           </div>
@@ -311,7 +373,7 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void; onQuota?: (mineCount: number, maxOnline: number) => void }) {
+function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void; onQuota?: (quota: WsQuota) => void }) {
   const t = useT();
   const open = useNav((s) => s.open);
   const query = useInfiniteQuery({
@@ -323,10 +385,16 @@ function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; on
   });
   const first = query.data?.pages[0];
   useEffect(() => {
-    if (first?.mineCount !== undefined && first?.maxOnline !== undefined) {
-      onQuota?.(first.mineCount, first.maxOnline);
+    if (!first) return;
+    if (first.installCount !== undefined || first.mineCount !== undefined) {
+      onQuota?.({
+        mineCount: first.mineCount,
+        maxOnline: first.maxOnline,
+        installCount: first.installCount ?? 0,
+        maxInstalls: first.maxInstalls === undefined ? 2 : first.maxInstalls,
+      });
     }
-  }, [first?.mineCount, first?.maxOnline, onQuota]);
+  }, [first, onQuota]);
   const themes = query.data?.pages.flatMap((p) => p.themes) ?? [];
   if (query.isPending) return <Loading />;
   if (query.isError && !themes.length) {
@@ -480,9 +548,17 @@ export default function Workshop() {
   const [opened, setOpened] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [steam, setSteam] = useState(false);
-  const [quota, setQuota] = useState<{ mineCount: number; maxOnline: number } | null>(null);
-  const handleQuota = useCallback((mineCount: number, maxOnline: number) => {
-    setQuota((prev) => (prev && prev.mineCount === mineCount && prev.maxOnline === maxOnline ? prev : { mineCount, maxOnline }));
+  const [quota, setQuota] = useState<WsQuota | null>(null);
+  const handleQuota = useCallback((next: WsQuota) => {
+    setQuota((prev) =>
+      prev &&
+      prev.mineCount === next.mineCount &&
+      prev.maxOnline === next.maxOnline &&
+      prev.installCount === next.installCount &&
+      prev.maxInstalls === next.maxInstalls
+        ? prev
+        : next,
+    );
   }, []);
   const moderator = useModRoles().workshop;
   const reports = useQuery({ queryKey: ["ws-reports"], queryFn: () => call("ws:reports"), enabled: moderator, staleTime: 30_000 }).data;
@@ -507,20 +583,22 @@ export default function Workshop() {
     <Screen label={t.workshop}>
       <header className="mb-5 flex flex-wrap items-end gap-4">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="display-heading text-5xl leading-none text-text">{t.workshop.toLowerCase()}</h1>
-            {joined && quota && (
+            {quota && (
+              <span className="paper-fill sketch sketch-thin rounded-md px-2.5 py-0.5 font-type text-xs text-muted">
+                {t.wsDownloadsQuota(quota.installCount, quota.maxInstalls)}
+              </span>
+            )}
+            {joined && quota?.mineCount !== undefined && quota?.maxOnline !== undefined && (
               <span className="paper-fill sketch sketch-thin rounded-md px-2.5 py-0.5 font-type text-xs text-muted">
                 {t.wsQuota(quota.mineCount, quota.maxOnline)}
               </span>
             )}
-            {joined && quota?.maxOnline === 2 && (
+            {quota && (quota.maxInstalls !== null || quota.maxOnline === 2) && (
               <button
                 type="button"
-                onClick={() => {
-                  setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "premium");
-                  open("settings", { name: "settings" });
-                }}
+                onClick={openPremiumSettings}
                 className="font-type text-xs text-glow underline-offset-2 hover:underline"
               >
                 {t.wsUpgradePremium}
@@ -560,8 +638,8 @@ export default function Workshop() {
       </div>
       {tab === "reports" && moderator ? <Reports /> : <Grid tab={tab === "reports" ? "top" : tab} q={tab === "mine" ? "" : q} onOpen={setOpened} onQuota={handleQuota} />}
       <AnimatePresence>
-        {opened && <ThemeDialog key={opened} id={opened} onClose={() => setOpened(null)} />}
-        {publishing && <PublishDialog key="publish" onClose={() => setPublishing(false)} />}
+        {opened && <ThemeDialog key={opened} id={opened} quota={quota} onClose={() => setOpened(null)} />}
+        {publishing && <PublishDialog key="publish" quota={quota} onClose={() => setPublishing(false)} />}
       </AnimatePresence>
       {steam && <SteamImport onClose={() => setSteam(false)} />}
     </Screen>

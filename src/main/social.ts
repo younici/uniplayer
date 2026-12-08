@@ -37,6 +37,8 @@ interface Local {
    * its own, so it ties to nothing else (not even the install id the user count uses).
    */
   instance: string;
+  /** distinct online workshop theme ids downloaded on this machine (used for free 2-download cap when unjoined) */
+  installedThemes?: string[];
 }
 const localPath = () => joinPath(app.getPath("userData"), "social.json");
 let local: Local | null = null;
@@ -389,12 +391,15 @@ export async function wsList(sort: WsSort, page: number, q: string, mine: boolea
   const qs = new URLSearchParams({ sort, page: String(page), q, ...(mine ? { mine: "1" } : {}) });
   const r = await api<WsPage>("GET", `/v1/themes?${qs}`);
   const themes = await Promise.all(r.themes.map(async (t) => ({ ...t, previewUrl: await fetchPreviewDataUrl(t.id) })));
-  return { ...r, themes };
+  const localInstalled = loc().installedThemes?.length ?? 0;
+  const installCount = r.installCount ?? localInstalled;
+  return { ...r, themes, installCount };
 }
 
 export async function wsGet(id: string): Promise<WsThemeFull> {
   const t = await api<WsThemeFull>("GET", `/v1/themes/${encodeURIComponent(id)}`);
-  return { ...t, previewUrl: await fetchPreviewDataUrl(t.id) };
+  const installed = Boolean(t.installed || loc().installedThemes?.includes(id));
+  return { ...t, installed, previewUrl: await fetchPreviewDataUrl(t.id) };
 }
 
 function themeLook(l: Look): ThemeLook {
@@ -451,6 +456,16 @@ const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "
 /** Download a theme and its background; the look to apply (the machine's own "lite" stays). */
 export async function wsInstall(id: string): Promise<Look> {
   const t = await wsGet(id);
+  const localList = (loc().installedThemes ??= []);
+  if (joined()) {
+    // Enforce server-side 2-download free cap before downloading the background.
+    await api("POST", `/v1/themes/${encodeURIComponent(id)}/install`);
+  } else if (!t.mine && !localList.includes(id)) {
+    const sub = await subStatus();
+    if (!sub.active && localList.length >= 2) {
+      throw new ScError("unknown", "install_limit_reached");
+    }
+  }
   const current = prefs().look;
   let file: Pick<Look, "bgFile" | "bgFileType" | "bgSource" | "steamWorkshopId"> = {
     bgFile: current.bgFile,
@@ -464,7 +479,10 @@ export async function wsInstall(id: string): Promise<Look> {
     const saved = saveBackground(Buffer.from(bytes), EXT[t.background]!);
     file = { bgFile: saved.file, bgFileType: saved.type, bgSource: "workshop", steamWorkshopId: t.look.steamWorkshopId ?? "" };
   } else if (bg === "file") bg = "liquid";
-  if (joined()) void api("POST", `/v1/themes/${encodeURIComponent(id)}/install`).catch(() => undefined);
+  if (!t.mine && !localList.includes(id)) {
+    localList.push(id);
+    saveLocal();
+  }
   // themes from the old night design come in as studio ones
   return { ...current, ...t.look, design: "studio", surface: t.look.surface ?? "", bg, ...file, lite: current.lite };
 }
