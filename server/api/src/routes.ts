@@ -914,7 +914,7 @@ const TID = "([A-Za-z0-9_-]{10})";
 
 /**
  * A friend link (sc player: Inbox → Copy invite link): a small page that opens the app with the code
- * (scplayer://friend/SKY-XXXXX), or says where to get it. It shows only the code — nothing about its owner.
+ * (scplayer://friend/SKY-XXXXX), or says where to get it. It shows only the code, nothing about its owner.
  */
 function invitePage(c: Ctx) {
   const code = c.params[0]!;
@@ -934,7 +934,7 @@ function invitePage(c: Ctx) {
 </style></head>
 <body><main>
   <h1>A friend invites you to sc player</h1>
-  <p>Open the app to add them as a friend: then you can send each other tracks and listen together.</p>
+  <p>Open the app to add them as a friend, send tracks, and listen together.</p>
   <div class="code">${code}</div>
   <a class="open" href="${app}">Open sc player</a>
   <span class="get">No sc player yet? <a href="https://github.com/waterlilo/sc-player/releases/latest">Download it</a>, then open this link again.</span>

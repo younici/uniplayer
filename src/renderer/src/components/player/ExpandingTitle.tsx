@@ -5,7 +5,7 @@ const OPEN_DELAY_MS = 120; // a pointer just passing by doesn't open it
 
 /**
  * The player's track title. Static and cut with "…" when it doesn't fit; hovering (or focusing) it unrolls the full
- * title as a torn paper label with a bit of tape — it grows from the cut width to the full width while the words stay
+ * title as a torn paper label with a bit of tape; it grows from the cut width to the full width while the words stay
  * exactly where they were, so it reads as the line unfolding. One short animation, nothing runs at rest.
  */
 export default function ExpandingTitle({ text }: { text: string }) {

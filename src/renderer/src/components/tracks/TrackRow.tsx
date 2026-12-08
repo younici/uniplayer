@@ -29,7 +29,7 @@ interface Props {
 }
 
 /**
- * One track. Plain and readable — no filters here, there are thousands of these. The playing one gets the marker
+ * One track. Plain and readable; no filters here, there are thousands of these. The playing one gets the marker
  * stroke, a scratched ✦ and its title in --glow. Double-click or Enter plays; ↑/↓ move between rows.
  */
 function TrackRow({ track, index, current, playing, onPlay }: Props) {

@@ -2,6 +2,7 @@
 *.tsbuildinfo
 .DS_Store
 dist/
+app-builds/
 node_modules/
 out/
 
@@ -30,3 +31,5 @@ secrets.bin
 server/api-rs
 server/tg-bot
 server/docker-compose.yml
+
+app-builds/

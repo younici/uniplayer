@@ -11,7 +11,7 @@ const byText = (key: (t: Track) => string) => (a: Track, b: Track) => key(a).loc
 
 /**
  * Find and sort inside a list (likes, a playlist, a profile's tracks). Untouched, the list pages in as before; with
- * a filter or a sort the rest of it is loaded first, then filtered here — and played as that filtered list.
+ * a filter or a sort the rest of it is loaded first, then filtered here, and played as that filtered list.
  */
 export function useListFilter(
   name: string,

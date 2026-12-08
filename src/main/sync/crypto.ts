@@ -75,7 +75,7 @@ export function codeKeys(clean: string): { vaultId: string; writeToken: string; 
 
 // ---- login and password --------------------------------------------------------------------------------------------
 
-export const RESERVED_LOGINS = new Set(["admin", "root", "support", "moderator", "sc", "scplayer", "sky", "system", "api"]);
+export const RESERVED_LOGINS = new Set(["admin", "root", "support", "moderator", "sc", "scplayer", "uniplayer", "sky", "system", "api"]);
 
 /** A login as stored: lower case, spaces around it gone. */
 export const normalizeLogin = (s: string) => s.trim().toLowerCase();

@@ -12,8 +12,8 @@ Caddy takes the certificate from Let's Encrypt itself and renews it (no e-mail n
 ## What it stores
 
 - **Messenger:** a random friend code, the name the user typed, friendships, and the tracks sent (SoundCloud id, title, artist, cover and page links). "Listening now" only when the user turns it on, and only the current track. Deleting the profile in the app (`DELETE /v1/me`) removes all of it.
-- **Workshop:** published themes — name, description, the appearance knobs, optional CSS (style only: no `url()`, `@import`, fonts or scripts; checked here and again in the app), an optional background image or video (up to 25 MB, type checked by its bytes) and a preview image. Three reports hide a theme until a moderator looks.
-- **Counter:** once a day per install — a random install id and the app version. No IP, no account, nothing else.
+- **Workshop:** published themes with name, description, appearance knobs, optional CSS (style only: no `url()`, `@import`, fonts or scripts; checked here and again in the app), an optional background image or video (up to 25 MB, type checked by its bytes) and a preview image. Three reports hide a theme until a moderator looks.
+- **Counter:** once a day per install, storing a random install id and the app version. No IP, no account, nothing else.
 
 ## Deploy
 
@@ -41,14 +41,16 @@ docker compose up -d --build
 curl https://<domain>/v1/health         # {"ok":true}
 ```
 
-**The domain.** Let's Encrypt needs a name, not a bare IP. Any domain works (an A record to the IP). Free and with no account: [sslip.io](https://sslip.io), whose names point at the IP written in them (`203-0-113-5.sslip.io`).
+**The domain.** Let's Encrypt needs a name, not a bare IP. Any domain works (for example, `api.uniplayer.org` with an A record to the VPS IP). Free and with no account: [sslip.io](https://sslip.io), whose names point at the IP written in them (`203-0-113-5.sslip.io`).
+
+**Optional Cloudflare R2 storage.** By default, Workshop backgrounds and previews are saved under `DATA_DIR/themes/`. Set `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY` (plus optional `R2_PREFIX`, default `themes`) in `.env` to store them in Cloudflare R2 and serve them via short-lived presigned `302` redirects.
 
 ## Hooking up the app
 
 At build time, next to `package.json` (both files are in `.gitignore`):
 
-- `server.local.json` — `{ "api": "https://<domain>" }`: turns on Inbox, Send to friends, the Workshop and the counter.
-- `proxy.local.json` — `{ "host": "<domain>", "port": 443, "username": "<SCP_USER>", "password": "<SCP_PASS>", "secret": "<SCP_SECRET_HOST>" }`: the built-in proxy.
+- `server.local.json` (`{ "api": "https://<domain>" }`): turns on Inbox, Send to friends, the Workshop and the counter.
+- `proxy.local.json` (`{ "host": "<domain>", "port": 443, "username": "<SCP_USER>", "password": "<SCP_PASS>", "secret": "<SCP_SECRET_HOST>" }`): the built-in proxy.
 
 ## Day to day
 

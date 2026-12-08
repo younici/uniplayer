@@ -176,7 +176,7 @@ export interface Remote {
 let remote: Remote | null = null;
 export const inRoom = () => !!remote;
 
-/** The sleep timer's end: pause — or, in a room, leave it rather than pause everyone. */
+/** The sleep timer's end: pause, or in a room, leave it rather than pause everyone. */
 export function fallAsleep() {
   if (remote) remote.sleep();
   else engine.pause();
@@ -192,7 +192,7 @@ export function stopAfterTrack(on: boolean, done?: () => void) {
 
 /**
  * The own-lyrics editor is open (typing the words, tapping their times): the track doesn't give way to the next one
- * at its end — no crossfade, no next track; it stops there, so the editor and what's in it stay. Released by the call
+ * at its end (no crossfade, no next track); it stops there, so the editor and what's in it stay. Released by the call
  * this returns.
  */
 let holds = 0;
@@ -319,7 +319,7 @@ const append = (tracks: Track[]) => {
 
 /**
  * Keeps a few tracks queued ahead. In order: the next ids from `pending`; else the next page of the list (in list
- * order); else the list is really over — repeat "all" starts it again (a fresh shuffle when shuffled), and with
+ * order); else the list is really over: repeat "all" starts it again (a fresh shuffle when shuffled), and with
  * repeat off the autopilot continues with similar tracks. The autopilot never steps in while any of the list is left.
  */
 async function topUp(force = false) {

@@ -4,7 +4,7 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["out/**", "dist/**", "node_modules/**", "design/**"] },
+  { ignores: ["out/**", "dist/**", "node_modules/**", "design/**", "landing/**"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

@@ -17,7 +17,7 @@ interface Row {
 
 /**
  * An own playlist's name and tracks, changed in place: drag a row to move it, × to take it out, then Save. Works on
- * the whole list of ids — a track SoundCloud can't give right now is a row too, so saving never drops it unasked.
+ * the whole list of ids: a track SoundCloud can't give right now is a row too, so saving never drops it unasked.
  */
 export default function PlaylistEditor({ playlist, onDone }: { playlist: Playlist; onDone: () => void }) {
   const t = useT();

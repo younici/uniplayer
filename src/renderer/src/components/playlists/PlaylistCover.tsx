@@ -10,7 +10,7 @@ function hue(s: string) {
 
 /**
  * A playlist's cover, filling its box: its own, else its first track's (asked once, see usePlaylistCover), else a
- * colour of its own with the title's first letter — not the same dark square for every playlist without a picture.
+ * colour of its own with the title's first letter, rather than the same dark square for every playlist without a picture.
  */
 export default function PlaylistCover({ playlist, size }: { playlist: Pick<Playlist, "id" | "title" | "artworkUrl" | "trackCount">; size: "large" | "t300x300" | "t500x500" }) {
   const src = artwork(usePlaylistCover(playlist), size);

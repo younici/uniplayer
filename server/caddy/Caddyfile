@@ -25,6 +25,11 @@
 		}
 	}
 
+	# internal bot endpoints are reachable only inside the Docker network
+	handle /v1/internal/* {
+		respond 404
+	}
+
 	# a room's event stream stays open for as long as the app is in the room: no time limit, written out at once
 	handle /v1/rooms/*/events {
 		reverse_proxy api:8080 {
@@ -44,7 +49,7 @@
 		respond "OK" 200
 	}
 
-	# compressed: the API's JSON and text only — a listening room's event stream (text/event-stream) must go out as it
+	# compressed: the API's JSON and text only; a listening room's event stream (text/event-stream) must go out as it
 	# is written, not held back by a compressor
 	encode {
 		zstd

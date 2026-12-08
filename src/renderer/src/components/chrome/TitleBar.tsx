@@ -8,7 +8,7 @@ import Icon, { type IconName } from "../ui/Icon";
 
 /**
  * Minimize / maximize / close drawn with the marker. With the Window Controls Overlay the real (transparent) Windows
- * buttons sit on top of these drawings — Windows keeps their behaviour, including the Snap Layouts flyout. Without
+ * buttons sit on top of these drawings, so Windows keeps their behaviour, including the Snap Layouts flyout. Without
  * the overlay the drawings are the buttons themselves.
  */
 export function WindowButtons() {

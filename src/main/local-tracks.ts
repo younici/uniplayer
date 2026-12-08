@@ -161,7 +161,7 @@ export function serveLocalTracks() {
 export function withLocalTracks(p: MusicProvider): MusicProvider {
   const local = (id: number) => {
     const f = byId(id);
-    if (!f) throw new ScError("not_found", "This file isn't in sc player any more");
+    if (!f) throw new ScError("not_found", "This file isn't in UniPlayer any more");
     return f;
   };
   const own: Partial<MusicProvider> = {
@@ -177,7 +177,7 @@ export function withLocalTracks(p: MusicProvider): MusicProvider {
     async getStreamUrl(id: number): Promise<StreamInfo> {
       if (!isLocalTrack(id)) return p.getStreamUrl(id);
       const f = local(id);
-      if (!existsSync(f.path)) throw new ScError("not_found", "The file isn't where it was — moved or deleted");
+      if (!existsSync(f.path)) throw new ScError("not_found", "The file isn't where it was (moved or deleted)");
       return { url: `${LOCAL_SCHEME}://file/${id}`, protocol: "progressive", mime: AUDIO[extname(f.path).toLowerCase()] ?? "audio/mpeg", snipped: false };
     },
     async getTrackDetails(id: number): Promise<TrackDetails> {

@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 /**
- * The app's own questions (components/Dialog), instead of the system's confirm / prompt boxes — those look foreign,
+ * The app's own questions (components/Dialog), instead of the system's confirm / prompt boxes, which look foreign,
  * and Electron has no prompt at all. One at a time; asking again answers the open one with "no".
  */
 interface Pending {

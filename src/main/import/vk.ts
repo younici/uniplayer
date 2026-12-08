@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { app, BrowserWindow, session, shell } from "electron";
 import onestCyr400 from "@fontsource/onest/files/onest-cyrillic-400-normal.woff2?asset";
@@ -180,7 +180,7 @@ function vkBar(s: { text: string; button: string | null; css: string; logo: stri
     const root = host.attachShadow({ mode: "closed" });
     root.innerHTML =
       `<style>${s.css}.bar{display:flex;align-items:center;gap:14px;min-height:54px;padding:8px 8px 8px 14px}.text{flex:1;color:#ececef}</style>` +
-      `<div class="bar glass"><span class="brand">${s.logo}sc player</span><span class="sep"></span><span class="text"></span><button type="button"></button></div>`;
+      `<div class="bar glass"><span class="brand">${s.logo}UniPlayer</span><span class="sep"></span><span class="text"></span><button type="button"></button></div>`;
     document.documentElement.appendChild(host);
     bar = { host, text: root.querySelector<HTMLElement>(".text")!, button: root.querySelector("button")!, go: false };
     const b = bar;
@@ -330,23 +330,43 @@ export function readVk(target: { url: string; key: string } | null, parent: Brow
 
 /** Runs on vk.com when the bookmark is clicked: the tracks as lines to copy. */
 function bookmarklet(): string {
-  const ru = lang() === "ru";
+  const l = lang();
   const s = {
-    notVk: ru ? "Откройте VK — «Мою музыку» или плейлист — и нажмите закладку там." : "Open VK — “My music” or a playlist — and click the bookmark there.",
-    none: ru ? "На этой странице нет треков. Откройте «Мою музыку» или плейлист." : "No tracks on this page. Open “My music” or a playlist.",
-    reading: ru ? "Читаю треки… " : "Reading the tracks… ",
-    done: ru ? "Скопируйте и вставьте в sc player → Импорт" : "Copy them and paste into sc player → Import",
-    copy: ru ? "Скопировать" : "Copy",
-    copied: ru ? "Скопировано" : "Copied",
-    close: ru ? "Закрыть" : "Close",
-  };
+    en: {
+      notVk: "Open VK (“My music” or a playlist) and click the bookmark there.",
+      none: "No tracks on this page. Open “My music” or a playlist.",
+      reading: "Reading the tracks… ",
+      done: "Copy them and paste into UniPlayer → Import",
+      copy: "Copy",
+      copied: "Copied",
+      close: "Close",
+    },
+    ru: {
+      notVk: "Откройте VK («Мою музыку» или плейлист) и нажмите закладку там.",
+      none: "На этой странице нет треков. Откройте «Мою музыку» или плейлист.",
+      reading: "Читаю треки… ",
+      done: "Скопируйте и вставьте в UniPlayer → Импорт",
+      copy: "Скопировать",
+      copied: "Скопировано",
+      close: "Закрыть",
+    },
+    uk: {
+      notVk: "Відкрийте VK («Мою музику» або плейлист) і натисніть закладку там.",
+      none: "На цій сторінці немає треків. Відкрийте «Мою музику» або плейлист.",
+      reading: "Читаю треки… ",
+      done: "Скопіюйте та вставте в UniPlayer → Імпорт",
+      copy: "Скопіювати",
+      copied: "Скопійовано",
+      close: "Закрити",
+    },
+  }[l];
   const code = `(async () => {
     const s = ${JSON.stringify(s)};
     if (!/(^|\\.)vk\\.(com|ru)$/.test(location.hostname)) { alert(s.notVk); return; }
     const host = document.createElement("div");
     host.style.cssText = "position:fixed;inset:auto 0 18px 0;margin:auto;z-index:2147483647;width:min(640px,calc(100vw - 32px))";
     const root = host.attachShadow({ mode: "closed" });
-    root.innerHTML = "<style>" + ${JSON.stringify(glassCss(FONT))} + ".box{padding:12px 14px 14px}.head{display:flex;align-items:center;gap:12px;min-height:30px}.t{flex:1;font-weight:400}textarea{display:block;width:100%;height:220px;margin:12px 0;box-sizing:border-box;resize:vertical;background:rgba(255,255,255,.04);color:#ececef;border:1px solid rgba(255,255,255,.1);border-radius:7px;padding:10px 12px;font:400 12.5px/1.5 ui-monospace,Consolas,monospace;outline:none}textarea:focus{border-color:rgba(178,160,230,.6)}.row{display:flex;gap:8px}</style><div class='box glass'><div class=head><span class=brand>" + ${JSON.stringify(logo())} + "sc player</span><span class=sep></span><span class=t></span></div></div>";
+    root.innerHTML = "<style>" + ${JSON.stringify(glassCss(FONT))} + ".box{padding:12px 14px 14px}.head{display:flex;align-items:center;gap:12px;min-height:30px}.t{flex:1;font-weight:400}textarea{display:block;width:100%;height:220px;margin:12px 0;box-sizing:border-box;resize:vertical;background:rgba(255,255,255,.04);color:#ececef;border:1px solid rgba(255,255,255,.1);border-radius:7px;padding:10px 12px;font:400 12.5px/1.5 ui-monospace,Consolas,monospace;outline:none}textarea:focus{border-color:rgba(178,160,230,.6)}.row{display:flex;gap:8px}</style><div class='box glass'><div class=head><span class=brand>" + ${JSON.stringify(logo())} + "UniPlayer</span><span class=sep></span><span class=t></span></div></div>";
     document.documentElement.appendChild(host);
     const box = root.querySelector(".box"), t = root.querySelector(".t");
     const page = await (${vkReader.toString()})((n) => (t.textContent = s.reading + n));
@@ -367,22 +387,48 @@ function bookmarklet(): string {
 
 /** A page in the browser with the bookmark to drag to the bookmarks bar, and how to use it. */
 export function openVkBookmark() {
-  const ru = lang() === "ru";
-  const page = join(app.getPath("temp"), "sc-player-vk.html");
-  const steps = ru
-    ? [
-        "<b>Перетащите эту кнопку на панель закладок</b> (не нажимайте её здесь):",
-        "<b>Откройте VK</b> в этом браузере — <a href=\"https://vk.com/audio\">«Мою музыку»</a> или нужный плейлист.",
-        "<b>Нажмите закладку.</b> Она прокрутит список до конца и покажет треки строками — скопируйте их и вставьте в sc player → Импорт.",
-      ]
-    : [
+  const l = lang();
+  const dir = join(app.getPath("userData"), "tmp");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const page = join(dir, "uniplayer-vk.html");
+  const t = {
+    en: {
+      h1: "Import from VK through your browser",
+      steps: [
         "<b>Drag this button to your bookmarks bar</b> (don't click it here):",
-        "<b>Open VK</b> in this browser — <a href=\"https://vk.com/audio\">“My music”</a> or the playlist you want.",
-        "<b>Click the bookmark.</b> It scrolls the list to its end and shows the tracks as lines — copy them and paste into sc player → Import.",
-      ];
+        '<b>Open VK</b> in this browser: <a href="https://vk.com/audio">“My music”</a> or the playlist you want.',
+        "<b>Click the bookmark.</b> It scrolls the list to its end and shows the tracks as lines. Copy them and paste into UniPlayer → Import.",
+      ],
+      dragNotice: "Drag it to the bookmarks bar instead of clicking.",
+      noBar: "No bookmarks bar? Press",
+      foot: "The bookmark only reads the tracks on the page open and sends nothing anywhere.",
+    },
+    ru: {
+      h1: "Перенос из VK через браузер",
+      steps: [
+        "<b>Перетащите эту кнопку на панель закладок</b> (не нажимайте её здесь):",
+        '<b>Откройте VK</b> в этом браузере: <a href="https://vk.com/audio">«Мою музыку»</a> или нужный плейлист.',
+        "<b>Нажмите закладку.</b> Она прокрутит список до конца и покажет треки строками. Скопируйте их и вставьте в UniPlayer → Импорт.",
+      ],
+      dragNotice: "Перетащите её на панель закладок, а не нажимайте.",
+      noBar: "Нет панели закладок? Нажмите",
+      foot: "Закладка только читает треки на открытой странице и ничего никуда не отправляет.",
+    },
+    uk: {
+      h1: "Перенесення з VK через браузер",
+      steps: [
+        "<b>Перетягніть цю кнопку на панель закладок</b> (не натискайте її тут):",
+        '<b>Відкрийте VK</b> у цьому браузері: <a href="https://vk.com/audio">«Мою музику»</a> або потрібний плейлист.',
+        "<b>Натисніть закладку.</b> Вона прокрутить список до кінця й покаже треки рядками. Скопіюйте їх та вставте в UniPlayer → Імпорт.",
+      ],
+      dragNotice: "Перетягніть її на панель закладок, а не натискайте.",
+      noBar: "Немає панелі закладок? Натисніть",
+      foot: "Закладка лише читає треки на відкритій сторінці й нічого нікуди не надсилає.",
+    },
+  }[l];
   const html = `<!doctype html>
-<html lang="${ru ? "ru" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>sc player — VK</title>
+<html lang="${l}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UniPlayer — VK</title>
 <style>
 ${onest()
   .map((f) => `  @font-face { font-family: "sc-onest"; font-weight: ${f.weight}; unicode-range: ${f.range}; src: url(data:font/woff2;base64,${f.b64}) format("woff2"); }`)
@@ -423,17 +469,17 @@ ${onest()
   .foot { margin: 6px 0 0; padding-top: 16px; border-top: 1px solid rgba(255, 255, 255, 0.075); }
 </style></head>
 <body><main>
-  <div class="brand">${logo()}sc player</div>
+  <div class="brand">${logo()}UniPlayer</div>
   <div class="card">
-  <h1>${ru ? "Перенос из VK через браузер" : "Import from VK through your browser"}</h1>
+  <h1>${t.h1}</h1>
   <ol>
-    <li>${steps[0]}<br>
-      <a class="bookmark" href="${bookmarklet()}" onclick="alert('${ru ? "Перетащите её на панель закладок, а не нажимайте." : "Drag it to the bookmarks bar instead of clicking."}');return false">${m().vkBookmarkTitle}</a><br>
-      <span class="muted">${ru ? "Нет панели закладок? Нажмите" : "No bookmarks bar? Press"} <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd>.</span></li>
-    <li>${steps[1]}</li>
-    <li>${steps[2]}</li>
+    <li>${t.steps[0]}<br>
+      <a class="bookmark" href="${bookmarklet()}" onclick="alert('${t.dragNotice}');return false">${m().vkBookmarkTitle}</a><br>
+      <span class="muted">${t.noBar} <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd>.</span></li>
+    <li>${t.steps[1]}</li>
+    <li>${t.steps[2]}</li>
   </ol>
-  <p class="muted foot">${ru ? "Закладка только читает треки на открытой странице и ничего никуда не отправляет." : "The bookmark only reads the tracks on the page open and sends nothing anywhere."}</p>
+  <p class="muted foot">${t.foot}</p>
   </div>
 </main></body></html>`;
   writeFileSync(page, html, "utf8");

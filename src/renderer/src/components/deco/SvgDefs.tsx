@@ -86,7 +86,7 @@ export default function SvgDefs() {
           <feMorphology operator="dilate" radius="4" />
         </filter>
         {/*
-          Stipple: turns a soft glow into a crushed spray-can speckle — alpha + noise, then a hard threshold.
+          Stipple: turns a soft glow into a crushed spray-can speckle (alpha + noise, then a hard threshold).
           Keeps the source colour, so a yellow radial gradient becomes yellow dots, dense in the middle.
         */}
         <filter id="stipple" x="-10%" y="-10%" width="120%" height="120%" colorInterpolationFilters="sRGB">

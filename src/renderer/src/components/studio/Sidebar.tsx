@@ -170,6 +170,7 @@ export default function StudioSidebar() {
   const localLikes = useSettings((s) => s.prefs.localLikes);
   const likedCount = useLikes((s) => (s.ready ? s.ids.size : null));
   const social = useSocial((s) => !!s.status?.available);
+  const hasSocialProfile = useSocial((s) => !!s.status?.profile);
   const unread = useSocial((s) => unreadTotal(s.unread) + (s.friends?.incoming.length ?? 0));
   const update = useSystem((s) => s.update);
   const open = useNav((s) => s.open);
@@ -185,16 +186,17 @@ export default function StudioSidebar() {
       <Nav section="feed" route={{ name: "feed" }} icon="feed">
         {t.feed}
       </Nav>
-      {social && (
-        <>
-          <Nav section="inbox" route={{ name: "inbox" }} icon="inbox" badge={unread}>
-            {t.inbox}
-          </Nav>
-          <Nav section="workshop" route={{ name: "workshop" }} icon="brush">
-            {t.workshop}
-          </Nav>
-        </>
+      {social && hasSocialProfile && (
+        <Nav section="inbox" route={{ name: "inbox" }} icon="inbox" badge={unread}>
+          {t.inbox}
+        </Nav>
       )}
+      <Nav section="themes" route={{ name: "themes" }} icon="image">
+        {t.themes}
+      </Nav>
+      <Nav section="workshop" route={{ name: "workshop" }} icon="brush">
+        {t.workshop}
+      </Nav>
       <div className="s-sect s-lbl">{t.library}</div>
       <Nav section="likes" route={{ name: "likes" }} icon="heart" count={localLikes ? likedCount : user?.likesCount}>
         {t.likedTracks}

@@ -84,7 +84,7 @@ function paintBars(ctx: CanvasRenderingContext2D, peaks: number[], w: number, h:
  * Seek bar drawn from the track's waveform_url: played part in --glow with a soft halo, the rest a muted violet, a thin
  * glowing playhead line, the time under the pointer on hover. Cheap by design: both colourings are painted once into offscreen
  * canvases; a frame only stacks them and is drawn only when the playhead moves by a device pixel, at most 30 times
- * a second, only while visible — nothing at all while the window is hidden.
+ * a second, only while visible, and nothing at all while the window is hidden.
  */
 /** `white`: the full screen's colour choice (Spectrum → White) paints the played part white instead of the accent */
 export default function Waveform({ track, height = 44, big = false, white = false }: { track: Track; height?: number; big?: boolean; white?: boolean }) {

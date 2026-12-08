@@ -176,7 +176,7 @@ function activity(info: PlayerInfo): object | null {
     state: field(t.artist || "Unknown artist"),
     ...(start ? { timestamps: { start, ...(end ? { end } : {}) } } : {}),
     ...(cover ? { assets: { large_image: cover, large_text: field(t.title) } } : {}),
-    buttons: [...(link ? [{ label: "Listen on SoundCloud", url: link }] : []), { label: "Get sc player", url: "https://github.com/waterlilo/sc-player/releases/latest" }],
+    buttons: [...(link ? [{ label: "Listen on SoundCloud", url: link }] : []), { label: "Get UniPlayer", url: "https://github.com/younici/uniplayer/releases/latest" }],
   };
 }
 

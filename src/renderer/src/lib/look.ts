@@ -5,7 +5,7 @@ import { useSettings } from "@/state/settings";
 
 /**
  * The studio design's look: <html data-design> picks the stylesheet (styles/studio.css), the knobs go to CSS
- * variables on the root (only when they change — never per frame), and the palette is read from the playing cover —
+ * variables on the root (only when they change, never per frame), and the palette is read from the playing cover,
  * or from your own background when one is chosen. The palette is five colours for the living background and one
  * accent for the interface: the most vivid colour of the picture, kept quiet (never neon) and bright enough to read
  * on dark glass.
@@ -191,7 +191,7 @@ function applyKnobs(look: Look) {
 }
 
 /**
- * The interface colour: its hue and saturation, kept dark (white text must stay readable on it) — the panels at the
+ * The interface colour: its hue and saturation, kept dark (white text must stay readable on it), with the panels at the
  * picked shade, the window behind them darker still. "" = the graphite of the stylesheet.
  */
 function applySurface(hex: string) {

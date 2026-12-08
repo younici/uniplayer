@@ -3,17 +3,19 @@ import type { ErrorCode } from "@shared/types";
 import { useSettings } from "@/state/settings";
 import { en, type Dict } from "./en";
 import { ru } from "./ru";
+import { uk } from "./uk";
 
 /**
- * The UI's strings: English (en.ts) or Russian (ru.ts, the same keys — the compiler checks none is missing).
+ * The UI's strings: English (en.ts), Russian (ru.ts), or Ukrainian (uk.ts) — the compiler checks no key is missing.
  * Settings → App → Language picks one; "auto" follows the system.
  */
-export type Lang = "en" | "ru";
+export type Lang = "en" | "ru" | "uk";
 
-const DICTS: Record<Lang, Dict> = { en, ru };
+const DICTS: Record<Lang, Dict> = { en, ru, uk };
 
 export function langOf(pref: Language | undefined): Lang {
-  if (pref === "en" || pref === "ru") return pref;
+  if (pref === "en" || pref === "ru" || pref === "uk") return pref;
+  if (/^uk\b/i.test(navigator.language)) return "uk";
   return /^ru\b/i.test(navigator.language) ? "ru" : "en";
 }
 
@@ -29,9 +31,15 @@ export function useT(): Dict {
 export const tr: Dict = new Proxy({} as Dict, { get: (_, key) => DICTS[lang()][key as keyof Dict] });
 
 /** dates and times in the chosen language */
-export const dateLocale = () => (lang() === "ru" ? "ru-RU" : "en-GB");
+export const dateLocale = () => {
+  const l = lang();
+  return l === "uk" ? "uk-UA" : l === "ru" ? "ru-RU" : "en-GB";
+};
 /** numbers ("12,345" / "12 345") in the chosen language */
-export const numberLocale = () => (lang() === "ru" ? "ru-RU" : "en-US");
+export const numberLocale = () => {
+  const l = lang();
+  return l === "uk" ? "uk-UA" : l === "ru" ? "ru-RU" : "en-US";
+};
 
 // the page's own language, for spell-checking and screen readers
 const markPage = () => document.documentElement.setAttribute("lang", lang());

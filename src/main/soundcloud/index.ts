@@ -46,5 +46,5 @@ export async function authStatus(): Promise<AuthStatus> {
 }
 
 export { ScError, toErrorInfo } from "./errors";
-export { finishBrowserSignIn, friendFromArgs, registerLinks, startBrowserSignIn, stopBrowserSignIn, tokenFromArgs, waitingForBrowser } from "./browser-signin";
+export { finishBrowserSignIn, friendFromArgs, matchesActiveNonce, nonceFromArgs, parseFlexibleToken, registerLinks, setBrowserSignInHandler, startBrowserSignIn, stopBrowserSignIn, tokenFromArgs, waitingForBrowser } from "./browser-signin";
 export { chromeUserAgent, scSession } from "./session";

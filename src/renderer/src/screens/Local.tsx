@@ -17,7 +17,7 @@ export const localKey = ["local-tracks"] as const;
 
 /**
  * Music from this computer: files added here (or dropped onto the page) play like any track and go into playlists,
- * but only here — friends, rooms and SoundCloud never get them.
+ * but only here; friends, rooms and SoundCloud never get them.
  */
 export default function Local() {
   const t = useT();

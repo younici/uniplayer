@@ -3,14 +3,14 @@ import { getScroll, routeKey, setScroll } from "@/state/viewState";
 
 /**
  * The scrolling element is handed down as state, not a ref: when a page comes back with its data already cached, the
- * list mounts in the same commit as the page, before a ref would be attached — the virtual list then saw no scroller
+ * list mounts in the same commit as the page, before a ref would be attached, so the virtual list saw no scroller
  * and drew nothing. With state, the list renders again once the element exists.
  */
 const ScrollContext = createContext<HTMLDivElement | null | undefined>(undefined);
 
 /**
  * The scrolling area of a screen; long lists inside virtualize against it. Its scroll position is remembered per page
- * (and per `part`, e.g. a profile's tab) and restored when you come back — retried for a moment while the content
+ * (and per `part`, e.g. a profile's tab) and restored when you come back, retried for a moment while the content
  * is still growing to that height, and given up as soon as you scroll yourself.
  */
 export function Screen({ children, label, part = "" }: { children: ReactNode; label: string; part?: string }) {

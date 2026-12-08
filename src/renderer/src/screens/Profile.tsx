@@ -44,7 +44,7 @@ function UserTracks({ userId, label }: { userId: number; label: string }) {
   );
 }
 
-/** Any user's public tracks, likes and playlists — works without signing in. Can be kept in the sidebar. */
+/** Any user's public tracks, likes and playlists; works without signing in. Can be kept in the sidebar. */
 export default function Profile({ userId }: { userId: number }) {
   const t = useT();
   const saved = useSettings((s) => s.savedProfiles.some((p) => p.id === userId));

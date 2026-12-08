@@ -32,6 +32,9 @@ import { useSettings } from "@/state/settings";
 import App from "./App";
 
 async function boot() {
+  // Block Chromium's default file-drop navigation when a file is dropped outside a drop target.
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
   // macOS keeps its own window buttons at the top left: the title bars leave room for them (studio-shell.css)
   document.documentElement.dataset.platform = window.sky.platform;
   initActivity();

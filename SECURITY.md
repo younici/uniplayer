@@ -17,7 +17,7 @@ You will get an answer within a few days. Please keep the details private until 
 ## Scope
 
 - **In scope:** the desktop app in this repository and its server code (`server/`).
-- **Out of scope:** SoundCloud itself and other third-party services; the iOS app, which has its own repository: [waterlilo/sc-player-ios](https://github.com/waterlilo/sc-player-ios).
+- **Out of scope:** SoundCloud itself and other third-party services.
 
 You are welcome to test your own copy of the server; `server/README.md` shows how to run it locally.
 Please **do not test the live server** (`*.sslip.io`): real people use it. The following are forbidden there:

@@ -3,7 +3,7 @@ import type { LyricsSyncStatus, SyncRequest, SyncResult } from "@shared/types";
 import { call, on } from "./sky";
 
 /**
- * Auto-sync of plain words (main: src/main/lyrics-sync): the page decodes the track's sound — Web Audio is here — to
+ * Auto-sync of plain words (main: src/main/lyrics-sync): the page decodes the track's sound (Web Audio is here) to
  * mono 16 kHz and main's worker matches the words to it. The status of the model lives in a small store.
  */
 

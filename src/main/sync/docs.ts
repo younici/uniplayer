@@ -171,17 +171,36 @@ export function followsFrom(doc: Doc): Record<string, FollowShape> {
 // ---- the friend code -----------------------------------------------------------------------------------------------
 
 /**
- * The friend code's secret: the first device with one puts it in; one without takes it (as restoring a backup did).
- * A device with a code of its own keeps it, the account's stays as it is.
+ * The friend code and SoundCloud session token secrets: the first device with a friend code puts it in;
+ * one without takes it. A valid `scToken` is written when it differs from what `shadow` and `server` already hold.
  */
-export function secretsChanges(friend: string | null, shadow: Doc | null, server: Doc | null, stamp: () => Stamp): Doc {
+export function secretsChanges(
+  input: string | null | { friend: string | null; scToken?: string | null },
+  shadow: Doc | null,
+  server: Doc | null,
+  stamp: () => Stamp,
+): Doc {
   const out = emptyDoc("secrets", "secrets");
-  const has = (d: Doc | null) => typeof (d?.friend as Entry | undefined)?.v === "string";
-  if (friend && !has(server) && !has(shadow)) out.friend = reg(friend, stamp());
+  const friend = typeof input === "string" || input === null ? input : input.friend;
+  const scToken = typeof input === "string" || input === null ? null : (input.scToken ?? null);
+
+  const hasFriend = (d: Doc | null) => typeof (d?.friend as Entry | undefined)?.v === "string";
+  if (friend && !hasFriend(server) && !hasFriend(shadow)) out.friend = reg(friend, stamp());
+
+  if (scToken && scToken.length >= 8 && scToken.length <= 4096) {
+    const shadowTok = (shadow?.scToken as Entry | undefined)?.v;
+    const serverTok = (server?.scToken as Entry | undefined)?.v;
+    if (scToken !== shadowTok && scToken !== serverTok) out.scToken = reg(scToken, stamp());
+  }
   return out;
 }
 
 export const friendFrom = (doc: Doc | null): string | null => {
   const v = (doc?.friend as Entry | undefined)?.v;
   return typeof v === "string" && v.length >= 20 && v.length <= 100 ? v : null;
+};
+
+export const scTokenFrom = (doc: Doc | null): string | null => {
+  const v = (doc?.scToken as Entry | undefined)?.v;
+  return typeof v === "string" && v.length >= 8 && v.length <= 4096 ? v : null;
 };

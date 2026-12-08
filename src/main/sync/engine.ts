@@ -12,7 +12,7 @@ import { getSecret, setSecret } from "../store/secrets";
 import { log } from "../system/log";
 import { send } from "../windows/main-window";
 import { cleanCode, codeKeys, docId, formatCode, newCode, openDoc, sealDoc } from "./crypto";
-import { emptyDoc, followsChanges, followsFrom, friendFrom, likesChanges, likesFrom, listKey, LYRICS_SHARDS, lyricsChanges, lyricsFrom, lyricsShard, playlistChanges, playlistFrom, secretsChanges } from "./docs";
+import { emptyDoc, followsChanges, followsFrom, friendFrom, likesChanges, likesFrom, listKey, LYRICS_SHARDS, lyricsChanges, lyricsFrom, lyricsShard, playlistChanges, playlistFrom, scTokenFrom, secretsChanges } from "./docs";
 import { canon, capFor, Clock, gcDoc, mergeDocs, SCHEMA_V, sameContent, stampsOf, TOMB_DAYS, type Doc } from "./merge";
 
 /**
@@ -141,7 +141,7 @@ export interface Answer {
 export async function request(method: string, path: string, o: { json?: unknown; raw?: Buffer; headers?: Record<string, string>; binary?: boolean; timeout?: number } = {}): Promise<Answer> {
   const base = serverBase();
   if (!base) throw new Offline("no server in this build");
-  const headers: Record<string, string> = { "user-agent": `scplayer/${app.getVersion()}`, ...o.headers };
+  const headers: Record<string, string> = { "user-agent": `uniplayer/${app.getVersion()}`, ...o.headers };
   if (o.json !== undefined) headers["content-type"] = "application/json";
   let res: Response;
   try {
@@ -152,7 +152,7 @@ export async function request(method: string, path: string, o: { json?: unknown;
       signal: AbortSignal.timeout(o.timeout ?? 30_000),
     });
   } catch {
-    throw new Offline("sc player's server didn't answer");
+    throw new Offline("UniPlayer's server didn't answer");
   }
   if (o.binary && res.ok) return { status: res.status, body: null, bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers };
   const text = await res.text();
@@ -400,7 +400,9 @@ function plan(c: Creds, clock: Clock): Plan[] {
   const follows = followsData();
   add("follows", (shadow) => followsChanges(follows, shadow, stamp, !shadow), "follows");
 
-  add("secrets", (shadow, server) => secretsChanges(friendSecret(), shadow, server, stamp), "secrets");
+  const tok = scHooks?.token() ?? null;
+  const scToken = tok && tok !== ignoredScToken ? tok : null;
+  add("secrets", (shadow, server) => secretsChanges({ friend: friendSecret(), scToken }, shadow, server, stamp), "secrets");
   return out.filter((p) => p.name && knownName(p.name));
 }
 
@@ -502,8 +504,11 @@ function apply(plans: Plan[], seen: typeof dirty): { likes: number; playlists: n
   }
   const secretsP = plans.find((p) => p.name === "secrets");
   if (secretsP) {
-    const friend = friendFrom(docOf(secretsP));
+    const doc = docOf(secretsP);
+    const friend = friendFrom(doc);
     if (friend && !friendSecret()) void adoptFriendSecret(friend);
+    const tok = scTokenFrom(doc);
+    if (tok && tok !== ignoredScToken && !scHooks?.token()) void scHooks?.adopt(tok);
     settle([secretsP]);
   }
   return brought;
@@ -622,8 +627,22 @@ export async function useCode(typed: string) {
   await syncNow();
 }
 
-export function initSync(w: () => BrowserWindow | null) {
+export interface ScTokenSync {
+  token: () => string | null;
+  adopt: (token: string) => Promise<void>;
+}
+
+let scHooks: ScTokenSync | null = null;
+let ignoredScToken: string | null = null;
+
+/** Keeps local logout or a refused token from re-signing in on the next sync. */
+export function ignoreScToken(token: string | null) {
+  ignoredScToken = token;
+}
+
+export function initSync(w: () => BrowserWindow | null, sc?: ScTokenSync) {
   win = w;
+  scHooks = sc ?? null;
   if (!serverBase()) return;
   onLikesChange(() => changed("likes"));
   onPlaylistsChange(() => changed("playlists"));

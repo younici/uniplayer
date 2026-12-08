@@ -8,7 +8,7 @@ const { autoUpdater } = electronUpdater;
 const EVERY = 6 * 3600 * 1000;
 
 /**
- * Updates from GitHub Releases (waterlilo/sc-player). The installed app downloads the new version when asked and
+ * Updates from GitHub Releases (younici/uniplayer). The installed app downloads the new version when asked and
  * installs it on restart. A portable .exe can't replace itself, so it is only told that a new version exists (with a
  * link to the release). Off in development.
  */
@@ -29,7 +29,7 @@ export function initUpdater(win: () => BrowserWindow | null, enabled: () => bool
   if (!app.isPackaged) return;
   // the feed itself, not resources/app-update.yml: the portable .exe has no such file, so it never heard of a new
   // version ("update: ENOENT … app-update.yml"). Same as package.json → build.publish.
-  autoUpdater.setFeedURL({ provider: "github", owner: "waterlilo", repo: "sc-player" });
+  autoUpdater.setFeedURL({ provider: "github", owner: "younici", repo: "uniplayer" });
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.on("checking-for-update", () => setStatus({ state: "checking" }));

@@ -16,6 +16,7 @@ export type Route =
   | { name: "stations" }
   | { name: "following" }
   | { name: "inbox" }
+  | { name: "themes" }
   | { name: "workshop" }
   | { name: "settings" }
   | { name: "moderation" }
@@ -23,7 +24,7 @@ export type Route =
   | { name: "import" };
 
 /** A sidebar entry: Home, Likes, Playlists, History, Search, or a saved profile ("profile:<id>"). */
-export type Section = "home" | "likes" | "feed" | "playlists" | "history" | "local" | "search" | "albums" | "stations" | "following" | "inbox" | "workshop" | "settings" | "moderation" | "signin" | `profile:${number}`;
+export type Section = "home" | "likes" | "feed" | "playlists" | "history" | "local" | "search" | "albums" | "stations" | "following" | "inbox" | "themes" | "workshop" | "settings" | "moderation" | "signin" | `profile:${number}`;
 
 interface Entry {
   route: Route;
@@ -38,7 +39,7 @@ interface NavStore extends Entry {
   last: Partial<Record<Section, Route>>;
   /** Open a page inside the current section (a playlist from a profile stays in that profile's section). */
   go(route: Route): void;
-  /** Sidebar: switch to a section — its last page, or its start page when it's already the current one. */
+  /** Sidebar: switch to a section (its last page, or its start page when it's already the current one). */
   open(section: Section, root: Route): void;
   back(): void;
   forward(): void;
@@ -48,7 +49,7 @@ const same = (a: Route, b: Route) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
  * In-app navigation, like tabs: each sidebar section keeps the page you were on, and pages opened from a section
- * belong to it. One back stack across sections. No URLs — there's nothing to deep-link into.
+ * belong to it. One back stack across sections. No URLs, since there's nothing to deep-link into.
  */
 export const useNav = create<NavStore>((set, get) => ({
   route: { name: "home" },

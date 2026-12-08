@@ -21,8 +21,8 @@ const FADE_MS = 1200;
 /**
  * The studio design's background, under everything: a dim field in the colours of the cover that drifts with the
  * music (or the cover itself, or your own picture / GIF / video, or nothing), then a veil that keeps it quiet under
- * the interface (Settings → Appearance: blur, dim, how much it reacts). A new background — another kind, or the next
- * track's cover — goes on top invisible, waits until it has loaded, fades in over ~1.2 s, and only then the old one
+ * the interface (Settings → Appearance: blur, dim, how much it reacts). A new background (another kind, or the next
+ * track's cover) goes on top invisible, waits until it has loaded, fades in over ~1.2 s, and only then the old one
  * underneath goes away: nothing ever snaps.
  */
 export default function LivingBackdrop() {

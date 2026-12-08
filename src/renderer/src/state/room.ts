@@ -11,7 +11,7 @@ import { useUi } from "./ui";
 
 /**
  * A listening room, the page's side (main/rooms.ts keeps the connection; the rules are the server's): while this app is
- * in a room, the player plays the room — its track from the room's second, paused when the room is — and catches up
+ * in a room, the player plays the room (its track from the room's second, paused when the room is) and catches up
  * by itself (state/../shared/roomSync); the player's buttons and menus ask the room instead of acting here.
  */
 
@@ -109,7 +109,7 @@ function follow() {
 
 /**
  * The host's autopilot, as in its own player (Settings → Autopilot): when the queue and the list have run out, tracks
- * similar to the one playing go into the room's queue a minute before its end — tried again in a while if SoundCloud
+ * similar to the one playing go into the room's queue a minute before its end, tried again in a while if SoundCloud
  * didn't answer. A room that already stopped at the end with nothing left gets them too and goes on.
  */
 let toppedFor = 0;

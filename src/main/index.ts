@@ -6,21 +6,22 @@ import { readFile, writeFile } from "node:fs/promises";
 import { release } from "node:os";
 import { join } from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell, type IpcMainInvokeEvent } from "electron";
-import { RENDERER_DEFAULTS, type AuthStatus, type InvokeChannel, type InvokeMap, type PlayerCommand, type PlayerInfo, type RendererState, type Result } from "@shared/ipc";
+import { PREFS_DEFAULTS, RENDERER_DEFAULTS, type AuthStatus, type InvokeChannel, type InvokeMap, type Look, type PlayerCommand, type PlayerInfo, type RendererState, type Result } from "@shared/ipc";
 import type { MusicProvider, SearchKind } from "@shared/provider";
 import type { RoomOp, SocialTrack } from "@shared/social";
 import type { ImportItem, QueueSource, SyncRequest, Track, LyricsSuggestionState } from "@shared/types";
 import { DemoProvider } from "./demo";
 import * as accounts from "./sync/accounts";
-import { initSync, syncNow, syncStatus as dataSyncStatus, useCode } from "./sync/engine";
+import { ignoreScToken, initSync, syncNow, syncStatus as dataSyncStatus, useCode } from "./sync/engine";
 import { initScImport, maybeImport } from "./sync/sc-import";
 import { flushFollows } from "./local-follows";
 import { flushLocalLikes, savedPlaylists, setPlaylistSaved, visiblePlaylists, withLocalLikes } from "./local-likes";
 import { addDroppedFiles, addLocalFiles, flushLocalTracks, isLocalTrack, localLibrary, removeLocalTrack, serveLocalTracks, showLocalTrack, withLocalTracks } from "./local-tracks";
 import { addLocal, copiesOf, copyLocal, createLocal, deleteLocal, exportLocal, importLocal, flushLocalPlaylists, isLocal, localIds, localPlaylist, localPlaylists, localTracks, MAX_TRACKS, renameLocal, setLocalTracks } from "./local-playlists";
+import { applyLocalTheme, deleteLocalTheme, initLocalThemes, listLocalThemes, saveLocalTheme } from "./local-themes";
 import { communityLyrics, flushLyrics, forgetLyrics, lyricsFor, ownText, pickLyrics, searchLyrics, setCommunityLyrics, setOwnLyrics } from "./lyrics";
 import { deleteModel, downloadModel, flushLyricsSync, onSyncStatus, syncedBefore, syncStatus, syncWords } from "./lyrics-sync";
-import { auth, authStatus, chromeUserAgent, provider, ScError, scSession, finishBrowserSignIn, friendFromArgs, registerLinks, startBrowserSignIn, stopBrowserSignIn, toErrorInfo, tokenFromArgs, waitingForBrowser } from "./soundcloud";
+import { auth, authStatus, chromeUserAgent, provider, ScError, scSession, finishBrowserSignIn, friendFromArgs, matchesActiveNonce, nonceFromArgs, parseFlexibleToken, registerLinks, setBrowserSignInHandler, startBrowserSignIn, stopBrowserSignIn, toErrorInfo, tokenFromArgs, waitingForBrowser } from "./soundcloud";
 import { flushAlternatives } from "./soundcloud/alternatives";
 import { m } from "./i18n";
 import { readImport, resolveItem } from "./import/sources";
@@ -52,18 +53,21 @@ let quitting = false;
 let playerInfo: PlayerInfo = { track: null, playing: false };
 const command = (c: PlayerCommand) => send(main, "player:command", c);
 
-// The app was called "sky player" before: move its data (settings, sign-in) to the new folder once. If the new folder
-// already exists without settings (a first start that couldn't move the old one), it is set aside, not deleted.
+// The app was called "sc player" and "sky player" before: move its data (settings, sign-in) to the new folder once. If
+// the new folder already exists without settings (a first start that couldn't move the old one), it is set aside, not deleted.
 {
-  const old = join(app.getPath("appData"), "sky player");
   const current = app.getPath("userData");
   const has = (dir: string) => existsSync(join(dir, "settings.json"));
-  if (old !== current && has(old) && !has(current)) {
-    try {
-      if (existsSync(current)) renameSync(current, `${current}.unused-${Date.now()}`);
-      renameSync(old, current);
-    } catch {
-      /* in use or not allowed: start fresh */
+  for (const prev of ["sc player", "sky player"]) {
+    const old = join(app.getPath("appData"), prev);
+    if (old !== current && has(old) && !has(current)) {
+      try {
+        if (existsSync(current)) renameSync(current, `${current}.unused-${Date.now()}`);
+        renameSync(old, current);
+        break;
+      } catch {
+        /* in use or not allowed: start fresh */
+      }
     }
   }
 }
@@ -75,11 +79,11 @@ function devProfile(): string | undefined {
 /** SKY_DEMO=1 in development: made-up data instead of SoundCloud (src/main/demo.ts). */
 const DEMO = !app.isPackaged && process.env.SKY_DEMO === "1";
 // the demo keeps its own settings, history and sign-in, apart from the real ones (with SKY_PROFILE, one per profile)
-if (DEMO) app.setPath("userData", join(app.getPath("appData"), `sc player demo${devProfile() ? ` ${devProfile()!.replace(/[^\w-]/g, "")}` : ""}`));
+if (DEMO) app.setPath("userData", join(app.getPath("appData"), `UniPlayer demo${devProfile() ? ` ${devProfile()!.replace(/[^\w-]/g, "")}` : ""}`));
 // SKY_PROFILE=<name> in development: real SoundCloud with a data folder of its own (signed out, fresh settings); a
-// scplayer:// link started by Windows carries it as --sky-profile=<name> (no environment then), so it reaches this
+// uniplayer:// link started by Windows carries it as --sky-profile=<name> (no environment then), so it reaches this
 // instance and not the main profile
-else if (!app.isPackaged && devProfile()) app.setPath("userData", join(app.getPath("appData"), `sc player ${devProfile()!.replace(/[^\w-]/g, "")}`));
+else if (!app.isPackaged && devProfile()) app.setPath("userData", join(app.getPath("appData"), `UniPlayer ${devProfile()!.replace(/[^\w-]/g, "")}`));
 // music from this computer is answered by local-tracks, everything else by SoundCloud
 // and likes are kept on this computer (Settings → Playback), SoundCloud's shown with them
 /** SoundCloud itself (or the demo's made-up one): what the account import reads */
@@ -112,7 +116,7 @@ const firstInstance = app.requestSingleInstanceLock();
 if (!firstInstance) app.quit();
 setCommunityLyrics((t) => social.approvedLyrics(t));
 registerBackgroundScheme();
-app.setAppUserModelId("com.skythemontage.scplayer");
+app.setAppUserModelId("com.younici.uniplayer");
 
 // ---- IPC ------------------------------------------------------------------------------------------------------------
 
@@ -207,10 +211,31 @@ function roomOp(v: unknown): RoomOp {
   }
 }
 const themeId = (v: unknown) => (typeof v === "string" && /^[\w-]{10}$/.test(v) ? v : bad("theme id"));
+function sanitizeLook(v: unknown): Look {
+  const o = (typeof v === "object" && v !== null ? v : bad("look")) as Record<string, unknown>;
+  const num = (x: unknown, fallback: number, min: number, max: number) =>
+    typeof x === "number" && Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : fallback;
+  return {
+    design: o.design === "og" ? "og" : "studio",
+    bg: o.bg === "liquid" || o.bg === "cover" || o.bg === "file" || o.bg === "none" ? o.bg : PREFS_DEFAULTS.look.bg,
+    bgFile: typeof o.bgFile === "string" ? o.bgFile.slice(0, 128) : "",
+    bgFileType: o.bgFileType === "image" || o.bgFileType === "video" || o.bgFileType === "" ? o.bgFileType : "",
+    bgBlur: num(o.bgBlur, PREFS_DEFAULTS.look.bgBlur, 0, 40),
+    bgDim: num(o.bgDim, PREFS_DEFAULTS.look.bgDim, 0, 100),
+    bgReact: num(o.bgReact, PREFS_DEFAULTS.look.bgReact, 0, 100),
+    panelOpacity: num(o.panelOpacity, PREFS_DEFAULTS.look.panelOpacity, 10, 100),
+    panelBlur: num(o.panelBlur, PREFS_DEFAULTS.look.panelBlur, 0, 60),
+    lite: typeof o.lite === "boolean" ? o.lite : PREFS_DEFAULTS.look.lite,
+    accent: typeof o.accent === "string" ? o.accent.slice(0, 32) : "",
+    surface: typeof o.surface === "string" ? o.surface.slice(0, 32) : "",
+    bgSource: o.bgSource === "local" || o.bgSource === "steam" || o.bgSource === "workshop" || o.bgSource === "" ? o.bgSource : "",
+    steamWorkshopId: typeof o.steamWorkshopId === "string" ? o.steamWorkshopId.slice(0, 32) : "",
+  };
+}
 /** a track to send or show to friends: the fields the server keeps */
 function socialTrack(v: unknown): SocialTrack {
   const t = (typeof v === "object" && v !== null ? v : bad("track")) as Record<string, unknown>;
-  if (typeof t.id === "number" && isLocalTrack(t.id)) throw new ScError("unknown", "A track from this computer can't be shared — nobody else has the file");
+  if (typeof t.id === "number" && isLocalTrack(t.id)) throw new ScError("unknown", "A track from this computer can't be shared because nobody else has the file");
   return {
     id: id(t.id),
     title: str(t.title, "title"),
@@ -242,6 +267,28 @@ function queueSource(v: unknown): QueueSource {
 
 function registerIpc() {
   handle("auth:status", () => status());
+  handle("auth:window", async () => {
+    const tok = await auth.signInWindow(main, () => {
+      void startBrowserSignIn();
+    });
+    if (!tok) return await authStatus();
+    return await completeSignIn(tok);
+  });
+  handle("auth:token", async (_e, raw) => {
+    const tok = parseFlexibleToken(str(raw, "token"));
+    if (!tok) throw new ScError("unauthorized", "invalid token");
+    const status = await completeSignIn(tok);
+    if (status.mode !== "session") throw new ScError("unauthorized", "token refused");
+    return status;
+  });
+  handle("auth:paste", async () => {
+    const tok = parseFlexibleToken(await clipboard.readText());
+    if (!tok) throw new ScError("unauthorized", "invalid token");
+    const status = await completeSignIn(tok);
+    if (status.mode !== "session") throw new ScError("unauthorized", "token refused");
+    clipboard.clear();
+    return status;
+  });
   handle("auth:browser", () => startBrowserSignIn());
   handle("auth:browserCancel", () => stopBrowserSignIn());
   handle("auth:check", (_e, url) => {
@@ -249,6 +296,8 @@ function registerIpc() {
     return auth.check(/^https:\/\/(www\.|m\.)?soundcloud\.com\//.test(to) ? to : "https://soundcloud.com/", main);
   });
   handle("auth:logout", async () => {
+    const previous = auth.token();
+    if (previous) ignoreScToken(previous);
     await auth.logout();
     provider.reset();
     const status = await authStatus();
@@ -381,7 +430,7 @@ function registerIpc() {
     const { text, count } = exportLocal();
     const date = new Date().toISOString().slice(0, 10);
     const r = await dialog.showSaveDialog(...((main ? [main] : []) as [BrowserWindow]), {
-      defaultPath: join(app.getPath("documents"), `sc player playlists ${date}.json`),
+      defaultPath: join(app.getPath("documents"), `UniPlayer playlists ${date}.json`),
       filters: [{ name: m().playlistsFile, extensions: ["json"] }],
     });
     if (r.canceled || !r.filePath) return null;
@@ -450,7 +499,7 @@ function registerIpc() {
   handle("account:delete", (_e, password) => accounts.deleteAccount(secret(password, "password")));
   handle("account:saveCode", async (_e, code) => {
     const r = await dialog.showSaveDialog(...((main ? [main] : []) as [BrowserWindow]), {
-      defaultPath: join(app.getPath("documents"), "sc player recovery code.txt"),
+      defaultPath: join(app.getPath("documents"), "UniPlayer recovery code.txt"),
       filters: [{ name: m().textFile, extensions: ["txt"] }],
     });
     if (r.canceled || !r.filePath) return false;
@@ -496,7 +545,7 @@ ${str(code, "code").slice(0, 80)}
     const ids = localIds(list.id)
       .filter((t) => !isLocalTrack(t))
       .slice(0, MAX_TRACKS);
-    if (!ids.length) throw new ScError("unknown", "This playlist has only files from this computer — there's nothing to send");
+    if (!ids.length) throw new ScError("unknown", "This playlist has only files from this computer, so there's nothing to send");
     // the first track SoundCloud still has stands in for the playlist in older apps
     const [first] = await data.getTracks(ids.slice(0, 20));
     if (!first) return bad("playlist");
@@ -550,6 +599,22 @@ ${str(code, "code").slice(0, 80)}
   handle("ws:reports", () => social.wsReports());
   handle("ws:moderate", (_e, t, hide) => social.wsModerate(themeId(t), hide === true));
   handle("mod:setKey", (_e, key) => social.setModerator(key === null ? null : str(key, "key").trim().slice(0, 200) || null));
+  handle("themes:list", () => listLocalThemes());
+  handle("themes:save", (_e, input) => {
+    const o = (typeof input === "object" && input !== null ? input : bad("theme")) as Record<string, unknown>;
+    return saveLocalTheme({
+      ...(o.id !== undefined ? { id: str(o.id, "theme id").slice(0, 64) } : {}),
+      name: str(o.name, "name").slice(0, 80),
+      look: sanitizeLook(o.look),
+      ...(o.workshopId !== undefined ? { workshopId: str(o.workshopId, "workshop id").slice(0, 64) } : {}),
+    });
+  });
+  handle("themes:delete", (_e, tid) => deleteLocalTheme(str(tid, "theme id").slice(0, 64)));
+  handle("themes:apply", (_e, tid) => {
+    const look = applyLocalTheme(str(tid, "theme id").slice(0, 64));
+    patchRenderer({ prefs: { ...prefs(), look } });
+    return look;
+  });
   handle("sub:status", () => social.subStatus());
   handle("sub:activate", (_e, token) => social.subActivate(str(token, "token")));
   handle("sub:disconnect", () => social.subDisconnect());
@@ -612,7 +677,7 @@ ${str(code, "code").slice(0, 80)}
     const lines = [...(await read("main.old.log")), ...(await read("main.log"))].filter(Boolean).slice(-400);
     const version = app.getVersion();
     const text = [
-      `sc player ${version}${app.isPackaged ? "" : " (development)"}${process.env.PORTABLE_EXECUTABLE_DIR ? " portable" : ""}`,
+      `UniPlayer ${version}${app.isPackaged ? "" : " (development)"}${process.env.PORTABLE_EXECUTABLE_DIR ? " portable" : ""}`,
       `${systemName()} (${process.arch})`,
       `signed in to SoundCloud: ${signedIn() ? "yes" : "no"}; messenger: ${social.myCode() ? "yes" : "no"}`,
       `proxy: ${p.proxy.mode}${proxyRoute() ? ` (${proxyRoute()})` : ""}; stream quality: ${p.streamQuality}; lyrics auto-sync: ${p.autoSyncLyrics ? "on" : "off"}`,
@@ -623,14 +688,14 @@ ${str(code, "code").slice(0, 80)}
     ].join("\n");
     const date = new Date().toISOString().slice(0, 10);
     const r = await dialog.showSaveDialog(...((main ? [main] : []) as [BrowserWindow]), {
-      defaultPath: join(app.getPath("documents"), `sc player report ${date}.txt`),
+      defaultPath: join(app.getPath("documents"), `UniPlayer report ${date}.txt`),
       filters: [{ name: m().textFile, extensions: ["txt"] }],
     });
     if (r.canceled || !r.filePath) return false;
     await writeFile(r.filePath, text, "utf8");
     shell.showItemInFolder(r.filePath);
-    const body = `sc player ${version}, ${systemName()}\n\nWhat happened:\n\n\nWhat I expected:\n\n\n(The report file ${r.filePath.split(/[\\/]/).pop()} is attached.)`;
-    void shell.openExternal(`https://github.com/waterlilo/sc-player/issues/new?title=${encodeURIComponent("Problem: ")}&body=${encodeURIComponent(body)}`);
+    const body = `UniPlayer ${version}, ${systemName()}\n\nWhat happened:\n\n\nWhat I expected:\n\n\n(The report file ${r.filePath.split(/[\\/]/).pop()} is attached.)`;
+    void shell.openExternal(`https://github.com/younici/uniplayer/issues/new?title=${encodeURIComponent("Problem: ")}&body=${encodeURIComponent(body)}`);
     return true;
   });
   handle("proxy:setPassword", (_e, password) => {
@@ -686,42 +751,65 @@ function allowAudioCors() {
 
 // ---- lifecycle ------------------------------------------------------------------------------------------------------
 
-/** The browser sign-in's link (scplayer://signin?token=…) arrives as a second instance's arguments. */
-async function signInFromBrowser(argv: string[]) {
-  const token = tokenFromArgs(argv);
-  if (!token) return;
-  // more than 15 minutes since "Sign in with your browser", or the app was started by the link: asked first, so
-  // another page can't sign the app into someone else's account
-  if (!waitingForBrowser()) {
-    const ask: Electron.MessageBoxOptions = {
-      type: "question",
-      buttons: [m().signIn, m().cancel],
-      defaultId: 0,
-      cancelId: 1,
-      message: m().signInAsk,
-      detail: m().signInAskDetail,
-    };
-    const { response } = await (main ? dialog.showMessageBox(main, ask) : dialog.showMessageBox(ask));
-    if (response !== 0) {
-      log("main", "login: browser link turned down");
-      return;
-    }
-  }
+async function completeSignIn(token: string): Promise<AuthStatus> {
+  ignoreScToken(null);
   auth.useToken(token);
   provider.reset();
   const status = await authStatus();
+  if (status.mode === "session") {
+    void maybeImport();
+    void syncNow();
+  }
+  send(main, "auth:changed", status);
+  return status;
+}
+
+async function adoptScToken(token: string): Promise<void> {
+  auth.useToken(token);
+  provider.reset();
+  const status = await authStatus();
+  if (status.mode === "session") {
+    log("main", "login: adopted SoundCloud session from sync");
+    send(main, "auth:changed", status);
+    void maybeImport();
+  } else {
+    ignoreScToken(token);
+    send(main, "auth:changed", status);
+  }
+}
+
+async function askBrowserSignIn(): Promise<boolean> {
+  const ask: Electron.MessageBoxOptions = {
+    type: "question",
+    buttons: [m().signIn, m().cancel],
+    defaultId: 0,
+    cancelId: 1,
+    message: m().signInAsk,
+    detail: m().signInAskDetail,
+  };
+  const { response } = await (main ? dialog.showMessageBox(main, ask) : dialog.showMessageBox(ask));
+  return response === 0;
+}
+
+/** The browser sign-in's link (uniplayer://signin?token=…) arrives as a second instance's arguments. */
+async function signInFromBrowser(argv: string[]) {
+  const token = tokenFromArgs(argv);
+  if (!token) return;
+  // require both an active sign-in window and a matching CSRF nonce to skip the OS confirmation dialog
+  const trusted = waitingForBrowser() && matchesActiveNonce(nonceFromArgs(argv));
+  if (!trusted && !(await askBrowserSignIn())) {
+    log("main", "login: browser link turned down");
+    return;
+  }
+  const status = await completeSignIn(token);
   // a refused token is forgotten by authStatus: the app stays signed out and keeps waiting for another try
   if (status.mode === "session") {
-    // the link stays registered: next time the bookmark alone signs in (after the question above)
     finishBrowserSignIn();
     log("main", "login: signed in through the browser");
-    // signed in to an sc player account too: the SoundCloud library moves into it now
-    void maybeImport();
   } else {
     log("main", "login: browser token refused");
     send(main, "auth:browserRefused", null);
   }
-  send(main, "auth:changed", status);
 }
 
 /** A friend's link (scplayer://friend/SKY-XXXXX): the page opens the Inbox and asks before adding them. */
@@ -824,6 +912,7 @@ void app.whenReady().then(async () => {
   allowAudioCors();
   serveBackgrounds();
   serveLocalTracks();
+  initLocalThemes(() => prefs().look.bgFile);
   // backgrounds left over from a change while the old one was still playing
   dropBackgrounds(prefs().look.bgFile);
   registerIpc();
@@ -915,7 +1004,22 @@ void app.whenReady().then(async () => {
   log("main", `start: set up in ${Math.round(process.uptime() * 1000) - readyMs} ms after ready`);
   updater.initUpdater(() => main, () => prefs().checkUpdates);
   social.initSocial(() => main);
-  initSync(() => main);
+  setBrowserSignInHandler(async (token, trusted) => {
+    if (!trusted && !(await askBrowserSignIn())) {
+      log("main", "login: browser callback turned down");
+      return { ok: false, error: m().signInDeclined };
+    }
+    const status = await completeSignIn(token);
+    if (status.mode === "session") {
+      log("main", "login: signed in through loopback callback");
+      if (main) showWindow(main);
+      return { ok: true, username: status.user?.permalink ?? status.user?.username ?? null };
+    }
+    log("main", "login: loopback callback token refused");
+    send(main, "auth:browserRefused", null);
+    return { ok: false, error: m().signInFailed };
+  });
+  initSync(() => main, { token: () => auth.token(), adopt: adoptScToken });
   initScImport(sc, signedIn);
   rooms.initRooms(() => main);
   // back in front: the messenger catches up at once

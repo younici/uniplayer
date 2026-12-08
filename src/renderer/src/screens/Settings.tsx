@@ -4,7 +4,7 @@ import Appearance from "@/components/settings/Appearance";
 import Equalizer from "@/components/settings/Equalizer";
 import HotkeyRecorder from "@/components/settings/HotkeyRecorder";
 import LyricsSync from "@/components/settings/LyricsSync";
-import Messenger from "@/components/settings/Messenger";
+import Messenger, { ModeratorKey } from "@/components/settings/Messenger";
 import Subscription from "@/components/settings/Subscription";
 import SyncAccount from "@/components/settings/SyncAccount";
 import { Choice, Row, Section, Slider, Toggle } from "@/components/settings/Controls";
@@ -19,10 +19,11 @@ import { useSystem } from "@/lib/system";
 import { useAuth } from "@/state/auth";
 import { useNav } from "@/state/nav";
 import { useSettings } from "@/state/settings";
+import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 import { useViewState } from "@/state/viewState";
 
-const RELEASES = "https://github.com/waterlilo/sc-player/releases/latest";
+const RELEASES = "https://github.com/younici/uniplayer/releases/latest";
 
 function OutputDevice() {
   const t = useT();
@@ -145,7 +146,7 @@ function Updates({ info }: { info: AppInfo | null }) {
 }
 
 const ZAPRET_GUIDE = "https://github.com/Flowseal/zapret-discord-youtube/issues/7449";
-const REPO = "https://github.com/waterlilo/sc-player";
+const REPO = "https://github.com/younici/uniplayer";
 const PROXY_RE = /^(?:(https?|socks[45]?):\/\/)?(?:[^@/\s]*@)?([\w.-]+|\[[0-9a-f:]+\]):(\d{1,5})\/?$/i;
 
 /** Proxy: Windows settings / none / an address; an HTTP proxy's username and password (kept encrypted by main). */
@@ -298,7 +299,7 @@ function Diagnostics() {
 
 /** Settings. Everything is saved at once; main applies what it is responsible for (tray, autostart, shortcuts). */
 /** The settings in tabs, so nothing is far down a long page; the tab stays while the app runs. */
-type Tab = "playback" | "look" | "app" | "hidden" | "friends" | "network" | "account";
+type Tab = "playback" | "look" | "premium" | "app" | "hidden" | "network" | "account";
 
 export default function Settings() {
   const t = useT();
@@ -306,9 +307,9 @@ export default function Settings() {
   const tabs: [Tab, string][] = [
     ["playback", t.secPlayback],
     ["look", t.secAppearance],
+    ["premium", t.secPremium],
     ["app", t.settingsApp],
     ["hidden", t.secHidden],
-    ["friends", t.messengerSettings],
     ["network", t.secNetwork],
     ["account", t.secAccount],
   ];
@@ -317,6 +318,7 @@ export default function Settings() {
   const failed = useSystem((s) => s.hotkeysFailed);
   const status = useAuth((s) => s.status);
   const logout = useAuth((s) => s.logout);
+  const socialStatus = useSocial((s) => s.status);
   const [info, setInfo] = useState<AppInfo | null>(null);
   useEffect(() => {
     void call("app:info").then(setInfo);
@@ -404,6 +406,7 @@ export default function Settings() {
                   // each language by its own name, so it can be found whatever is shown now
                   ["en", "English"],
                   ["ru", "Русский"],
+                  ["uk", "Українська"],
                 ]}
                 onChange={(v) => setPref("language", v)}
               />
@@ -509,10 +512,16 @@ export default function Settings() {
           </Section>
         </>
       )}
-      {tab === "friends" && (
+      {tab === "premium" && (
         <>
           <Subscription />
-          <Messenger />
+          {socialStatus?.available && socialStatus?.profile ? (
+            <Messenger />
+          ) : socialStatus?.available ? (
+            <div className="mb-9 max-w-3xl">
+              <ModeratorKey />
+            </div>
+          ) : null}
         </>
       )}
       {tab === "network" && (

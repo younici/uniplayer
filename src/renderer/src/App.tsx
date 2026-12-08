@@ -16,6 +16,7 @@ import Inbox from "@/screens/Inbox";
 import Import from "@/screens/Import";
 import Login from "@/screens/Login";
 import { Albums, Following, Stations } from "@/screens/Library";
+import Themes from "@/screens/Themes";
 import Workshop from "@/screens/Workshop";
 import SendSheet from "@/components/social/SendSheet";
 import InviteFloat from "@/components/room/Invites";
@@ -67,6 +68,8 @@ function ScreenFor({ route }: { route: Route }) {
       return <Following />;
     case "inbox":
       return <Inbox />;
+    case "themes":
+      return <Themes />;
     case "workshop":
       return <Workshop />;
     case "settings":

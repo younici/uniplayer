@@ -59,6 +59,9 @@ const DIRECT = [
   "*.steamcommunity.com",
   "*.steamstatic.com",
   "*.steamusercontent.com",
+  "*.r2.cloudflarestorage.com",
+  "uniplayer.org",
+  "*.uniplayer.org",
 ];
 
 /**
@@ -245,6 +248,18 @@ export function initProxyAuth(getUsername: () => string) {
     if (__SC_PROXY__ && authInfo.host === __SC_PROXY__.host) {
       event.preventDefault();
       callback(__SC_PROXY__.username, __SC_PROXY__.password);
+      return;
+    }
+    if (current?.mode !== "custom") return;
+    const rules = proxyRules(current.url);
+    if (!rules) return;
+    try {
+      const parsed = new URL(rules);
+      const expectedHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const actualHost = (authInfo.host ?? "").replace(/^\[|\]$/g, "").toLowerCase();
+      if (actualHost !== expectedHost) return;
+      if (parsed.port && String(authInfo.port) !== parsed.port) return;
+    } catch {
       return;
     }
     const username = getUsername();

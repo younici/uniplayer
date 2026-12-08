@@ -2,7 +2,7 @@ import { ALL_FORMATS, BufferTarget, CanvasSink, Conversion, Input, Mp4OutputForm
 
 /**
  * Videos made into backgrounds here, with the browser's own encoder (WebCodecs, on the graphics card when it can):
- * a Steam wallpaper becomes a 2K copy — a background sits under dimming and blur, and 4K only works the GPU harder —
+ * a Steam wallpaper becomes a 2K copy (a background sits under dimming and blur, and 4K only works the GPU harder),
  * and a background going to the workshop is fitted to its 25 MB: a lower bitrate first, and when even that isn't
  * enough, a shorter video that ends where a frame looks most like the first one, so the loop stays smooth.
  */
@@ -124,5 +124,5 @@ export async function fitTo(url: string, maxBytes: number, onProgress: Progress)
     if (out.byteLength <= maxBytes) return out;
     bitrate *= (0.9 * maxBytes) / out.byteLength;
   }
-  throw new Error("The video didn't fit — try a shorter one");
+  throw new Error("The video didn't fit. Try a shorter one");
 }

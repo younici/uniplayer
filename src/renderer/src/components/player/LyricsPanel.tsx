@@ -111,7 +111,7 @@ const syncKey = (q: SyncRequest | null, model: string | undefined) => ["lyricsSy
 
 /**
  * The words as shown, with Auto-sync on (Settings → Lyrics; lib/lyricsSync), matched against the track that is streamed
- * — a replacement upload when there is one: plain words become synced lines, and a source's synced lines made for
+ * (a replacement upload when there is one): plain words become synced lines, and a source's synced lines made for
  * another upload (a longer intro) are moved to fit this one when they all run early or late by the same amount.
  */
 export function useShownLyrics(track: Track | null) {

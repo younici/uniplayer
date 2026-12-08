@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFileSync, createReadStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { Readable } from "node:stream";
 import { app, dialog, protocol, type BrowserWindow } from "electron";
@@ -13,9 +13,16 @@ export const BG_SCHEME = "scbg";
 const IMAGE = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
 const VIDEO = [".mp4", ".webm"];
 const MAX_BYTES = 300 * 1024 * 1024;
-const NAME = /^bg-\d+\.(png|jpe?g|webp|gif|mp4|webm)$/i;
+const NAME = /^bg-\d+(?:-[0-9a-f]{6})?\.(png|jpe?g|webp|gif|mp4|webm)$/i;
 
 const folder = () => join(app.getPath("userData"), "backgrounds");
+
+let keepFilesProvider: () => Set<string> = () => new Set();
+
+/** Registers a callback returning background filenames that must not be deleted (e.g. active + saved themes). */
+export function setProtectedBackgrounds(fn: () => Set<string>) {
+  keepFilesProvider = fn;
+}
 
 /**
  * Before the app is ready: the scheme may stream (video seeking) and is treated like https. corsEnabled + bypassCSP:
@@ -98,13 +105,28 @@ export function dropBackgrounds(keep = "") {
   } catch {
     return;
   }
+  const keepFiles = keepFilesProvider();
   for (const old of names)
-    if (NAME.test(old) && old !== keep)
+    if (NAME.test(old) && old !== keep && !keepFiles.has(old))
       try {
         rmSync(join(folder(), old), { force: true });
       } catch {
         /* still open: next time */
       }
+}
+
+/** Whether a background filename is valid and currently exists in userData/backgrounds. */
+export function backgroundExists(file: string): boolean {
+  return NAME.test(file) && existsSync(join(folder(), file));
+}
+
+/** Copies a background to its own dedicated file so a saved theme keeps an independent copy. */
+export function cloneBackground(file: string): string | null {
+  if (!backgroundExists(file)) return null;
+  mkdirSync(folder(), { recursive: true });
+  const copy = `bg-${Date.now()}-${randomBytes(3).toString("hex")}${extname(file).toLowerCase()}`;
+  copyFileSync(join(folder(), file), join(folder(), copy));
+  return copy;
 }
 
 export async function pickBackground(win: BrowserWindow | null): Promise<{ file: string; type: "image" | "video" } | null> {
@@ -117,10 +139,9 @@ export async function pickBackground(win: BrowserWindow | null): Promise<{ file:
   if (!type) throw new Error("This file type can't be a background");
   if (statSync(src).size > MAX_BYTES) throw new Error("The file is too big for a background (300 MB at most)");
   mkdirSync(folder(), { recursive: true });
-  // one background at a time: the previous copy goes
-  dropBackgrounds();
   const file = `bg-${Date.now()}${ext}`;
   copyFileSync(src, join(folder(), file));
+  dropBackgrounds(file);
   return { file, type };
 }
 
@@ -130,9 +151,9 @@ export function keepImport(url: string): { file: string; type: "video" } {
   if (!src) throw new Error("This video isn't there any more");
   if (statSync(src).size > MAX_BYTES) throw new Error("The file is too big for a background (300 MB at most)");
   mkdirSync(folder(), { recursive: true });
-  dropBackgrounds();
   const file = `bg-${Date.now()}${extname(src).toLowerCase()}`;
   copyFileSync(src, join(folder(), file));
+  dropBackgrounds(file);
   return { file, type: "video" };
 }
 
@@ -151,9 +172,9 @@ export function saveBackground(data: Buffer, ext: string): { file: string; type:
   const type = VIDEO.includes(e) ? "video" : IMAGE.includes(e) ? "image" : null;
   if (!type) throw new Error("This file type can't be a background");
   mkdirSync(folder(), { recursive: true });
-  dropBackgrounds();
   const file = `bg-${Date.now()}${e}`;
   writeFileSync(join(folder(), file), data);
+  dropBackgrounds(file);
   return { file, type };
 }
 

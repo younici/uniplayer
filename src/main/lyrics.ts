@@ -16,7 +16,7 @@ import { log } from "./system/log";
  * so a few cleaned-up variants are tried. What the user picks by hand is remembered per track.
  */
 const API = "https://lrclib.net/api";
-const UA = () => `sc player/${app.getVersion()} (https://github.com/waterlilo/sc-player)`;
+const UA = () => `UniPlayer/${app.getVersion()} (https://github.com/younici/uniplayer)`;
 
 interface Raw {
   id: number;

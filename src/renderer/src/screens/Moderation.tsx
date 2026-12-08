@@ -174,7 +174,7 @@ function History() {
 
 /**
  * The lyrics moderator's tab (only with a key that may review lyrics): what people timed and sent for everyone,
- * the oldest first — read the words, try them with the song, approve or reject; and the history of what moderators
+ * the oldest first: read the words, try them with the song, approve or reject; and the history of what moderators
  * decided over the last week.
  */
 export default function Moderation() {

@@ -10,7 +10,7 @@ const MAX_BACKGROUND = 300 * 1024 * 1024;
 
 /**
  * A Wallpaper Engine video wallpaper as the background, by its Steam Workshop link: found where Steam keeps it (or
- * subscribed to in Steam first — the dialog waits for the download), then made into a 2K copy here.
+ * subscribed to in Steam first, where the dialog waits for the download), then made into a 2K copy here.
  */
 export default function SteamImport({ onClose }: { onClose: () => void }) {
   const t = useT();
@@ -67,7 +67,7 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
         res = await call("bg:saveVideo", video);
       }
       const { prefs, setPref } = useSettings.getState();
-      setPref("look", { ...prefs.look, bg: "file", bgFile: res.file, bgFileType: res.type });
+      setPref("look", { ...prefs.look, bg: "file", bgFile: res.file, bgFileType: res.type, bgSource: "steam", steamWorkshopId: found.id });
       toast(t.steamDone);
       onClose();
     } catch (err) {

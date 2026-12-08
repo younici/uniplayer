@@ -13,14 +13,14 @@ import { Row, Section } from "./Controls";
 /**
  * Settings → Account → sc player account and sync: likes, own playlists and lyrics the same on every device. Signed
  * out, the transfer key still syncs (as the backup did); an account replaces it with a login and a password, and the
- * key becomes its recovery code — which signing up makes the person write down (two groups typed back).
+ * key becomes its recovery code, which signing up makes the person write down (two groups typed back).
  */
 
 const statusKey = ["sync-status"] as const;
 const devicesKey = ["account-devices"] as const;
 
 // mirrors main/sync/crypto: the page checks before anything is sent
-const RESERVED = new Set(["admin", "root", "support", "moderator", "sc", "scplayer", "sky", "system", "api"]);
+const RESERVED = new Set(["admin", "root", "support", "moderator", "sc", "scplayer", "uniplayer", "sky", "system", "api"]);
 /** the most guessed passwords of 10+ characters (the full list of 100 000 is still to come) */
 const COMMON = new Set(["1234567890", "0123456789", "0987654321", "qwertyuiop", "1q2w3e4r5t", "1qaz2wsx3edc", "password12", "password123", "qwerty1234", "1234qwerty", "123456789a", "iloveyou12", "1111111111", "abcdefghij", "qwertyuiop123", "йцукенгшщз", "1234567890q", "q1w2e3r4t5", "zaq12wsxcde", "aaaaaaaaaa"]);
 const cleanLogin = (s: string) => s.trim().toLowerCase();

@@ -105,7 +105,7 @@ export default function Messenger() {
  * A moderator's key (lyrics, the workshop, or both): folded away behind a quiet link, as nobody else needs it. With
  * a key that may review lyrics, the Moderation tab shows above Settings.
  */
-function ModeratorKey() {
+export function ModeratorKey() {
   const t = useT();
   const client = useQueryClient();
   const toast = useUi((s) => s.showToast);

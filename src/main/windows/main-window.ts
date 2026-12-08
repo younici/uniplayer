@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { app, BrowserWindow, shell } from "electron";
 import type { EventMap, WindowActivity } from "@shared/ipc";
 import { appIcon } from "../system/tray";
@@ -7,9 +8,21 @@ import { appIcon } from "../system/tray";
  * so their hover squares sit around the page's drawn icons (WindowButtons draws them in this same strip) */
 export const TITLEBAR_HEIGHT = 48;
 const DEV_URL = process.env.ELECTRON_RENDERER_URL;
+const APP_INDEX_URL = pathToFileURL(join(import.meta.dirname, "../renderer/index.html")).href;
 
 export function isAppUrl(url: string) {
-  return DEV_URL ? url.startsWith(DEV_URL) : url.startsWith("file://");
+  if (DEV_URL) return url.startsWith(DEV_URL);
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "file:") return false;
+    parsed.search = "";
+    parsed.hash = "";
+    return process.platform === "win32"
+      ? parsed.href.toLowerCase() === APP_INDEX_URL.toLowerCase()
+      : parsed.href === APP_INDEX_URL;
+  } catch {
+    return false;
+  }
 }
 
 export function send<K extends keyof EventMap>(win: BrowserWindow | null, channel: K, payload: EventMap[K]) {
@@ -29,7 +42,7 @@ export function createMainWindow(opts: { startHidden: boolean; closeToTray: () =
     minWidth: 900,
     minHeight: 600,
     show: false,
-    title: "sc player",
+    title: "UniPlayer",
     icon: appIcon(),
     backgroundColor: "#07050d",
     titleBarStyle: isMac ? "hiddenInset" : "hidden",

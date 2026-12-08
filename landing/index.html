@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>UniPlayer Music, a free SoundCloud music player for Windows, macOS and Linux</title>
+    <meta name="description" content="UniPlayer Music is a free, open source SoundCloud music player for Windows, macOS and Linux. No ads, lyrics that light up word by word, and rooms to listen with friends." />
+    <meta name="theme-color" content="#000000" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <link rel="canonical" href="https://uniplayer.org/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="UniPlayer Music" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="uk_UA" />
+    <meta property="og:locale:alternate" content="ru_RU" />
+    <meta property="og:url" content="https://uniplayer.org/" />
+    <meta property="og:title" content="UniPlayer Music, SoundCloud on your desktop without the ads" />
+    <meta property="og:description" content="A free, open source SoundCloud music player for Windows, macOS and Linux." />
+    <meta property="og:image" content="https://uniplayer.org/og.jpg" />
+    <meta property="og:image:width" content="1600" />
+    <meta property="og:image:height" content="1032" />
+    <meta property="og:image:alt" content="UniPlayer Music desktop interface showing the home screen, queue and player" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="UniPlayer Music, SoundCloud on your desktop without the ads" />
+    <meta name="twitter:description" content="A free, open source SoundCloud music player for Windows, macOS and Linux." />
+    <meta name="twitter:image" content="https://uniplayer.org/og.jpg" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "UniPlayer Music",
+            "alternateName": "UniPlayer",
+            "applicationCategory": "MultimediaApplication",
+            "applicationSubCategory": "MusicPlayer",
+            "operatingSystem": "Windows 10, Windows 11, macOS 13+, Linux",
+            "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+            "url": "https://uniplayer.org",
+            "codeRepository": "https://github.com/younici/uniplayer",
+            "downloadUrl": "https://github.com/younici/uniplayer/releases/latest",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Is UniPlayer Music free?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Playback, likes, playlists, lyrics, friends and sync cost nothing and show no ads. Listening rooms and the theme Workshop need a subscription paid with Telegram Stars."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is it an official SoundCloud app?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. UniPlayer Music is an independent app and isn't made by or affiliated with SoundCloud. It talks to SoundCloud the way soundcloud.com does, so SoundCloud has to be reachable on your network."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Do I need a SoundCloud account?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Without signing in you can search, listen, make playlists on your computer and open any public profile. Sign in to see your own likes and playlists."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Why does Windows or macOS warn me before the first launch?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The builds aren't code signed. On Windows, click More info and then Run anyway. On macOS, run xattr -cr \"/Applications/UniPlayer.app\" in Terminal once, or press Open Anyway in System Settings, Privacy and Security."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does it update itself?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The Windows installer and the Linux AppImage update themselves. On macOS, with the .deb package and with the portable build, the app tells you when a new version is out."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "When do the mobile versions come out?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "iPhone and Android versions are in the works. This page will link them as soon as they are ready."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Where is the source code?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "On GitHub under the GPL 3.0 license. You can read it, build it yourself and send changes."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

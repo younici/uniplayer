@@ -31,7 +31,7 @@ export default function Appearance() {
   const pick = async () => {
     try {
       const res = await call("bg:pick");
-      if (res) set({ bg: "file", bgFile: res.file, bgFileType: res.type });
+      if (res) set({ bg: "file", bgFile: res.file, bgFileType: res.type, bgSource: "local", steamWorkshopId: "" });
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -94,7 +94,7 @@ export default function Appearance() {
         <Toggle on={look.lite || prefs.memorySaver} disabled={prefs.memorySaver} onChange={(v) => set({ lite: v })} label={t.liteEffects} />
       </Row>
       <Row label={t.lookReset} hint={t.lookResetHint}>
-        <PaperButton onClick={() => set({ ...PREFS_DEFAULTS.look, design: "studio", bg: look.bg, bgFile: look.bgFile, bgFileType: look.bgFileType })}>{t.reset}</PaperButton>
+        <PaperButton onClick={() => set({ ...PREFS_DEFAULTS.look, design: "studio", bg: look.bg, bgFile: look.bgFile, bgFileType: look.bgFileType, bgSource: look.bgSource, steamWorkshopId: look.steamWorkshopId })}>{t.reset}</PaperButton>
       </Row>
     </Section>
   );

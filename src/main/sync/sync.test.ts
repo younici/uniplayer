@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { argon2id } from "hash-wasm";
 import { cleanCode, codeKeys, docId, KDF_V1, loginProblem, normalizeLogin, openDoc, passwordBytes, passwordKeys, sealDoc, unwrapDek, wrapDek, checkKdf, type Argon2 } from "./crypto.ts";
-import { likesChanges, likesFrom, playlistChanges, playlistFrom, lyricsChanges, lyricsFrom, emptyDoc } from "./docs.ts";
+import { likesChanges, likesFrom, playlistChanges, playlistFrom, lyricsChanges, lyricsFrom, emptyDoc, secretsChanges, scTokenFrom, friendFrom } from "./docs.ts";
 import { between, capFor, Clock, mergeDocs, orderOf, placeOrder, spread, type Map } from "./merge.ts";
 
 const V = JSON.parse(readFileSync(new URL("../../../server/api/test/vectors.json", import.meta.url), "utf8"));
@@ -144,4 +144,33 @@ test("own lyrics: the later edit wins, a removal is a tombstone", () => {
   const gone = mergeDocs(s0, lyricsChanges({}, "5", s0, a, false));
   assert.deepEqual(lyricsFrom(gone), {});
   assert.equal((gone.byTrack as Map)["21"]!.text, null);
+});
+
+test("secrets: scToken encrypts and syncs between two devices without overwriting friend", () => {
+  const a = clockOf("aaaaaa", 0);
+  const friendKey = "friend-secret-key-0123456789";
+  const tok1 = "2-123456-7890abcdef";
+  const tok2 = "2-999999-fedcba0987";
+
+  const devA = mergeDocs(emptyDoc("secrets", "secrets"), secretsChanges({ friend: friendKey, scToken: tok1 }, null, null, a));
+  assert.equal(friendFrom(devA), friendKey);
+  assert.equal(scTokenFrom(devA), tok1);
+
+  // sealed and opened with the vault's DEK (E2E encrypted)
+  const dek = new Uint8Array(32).fill(7);
+  const vault = "vault-1";
+  const sealed = sealDoc(dek, vault, "secrets", JSON.stringify(devA), { compress: false });
+  assert.ok(!sealed.includes(tok1));
+  const opened = JSON.parse(openDoc(dek, vault, "secrets", sealed)) as ReturnType<typeof emptyDoc>;
+
+  // second device merges and receives both friend and scToken
+  const devB = mergeDocs(emptyDoc("secrets", "secrets"), opened);
+  assert.equal(friendFrom(devB), friendKey);
+  assert.equal(scTokenFrom(devB), tok1);
+
+  // rotating token on device A updates scToken via LWW while keeping friend intact
+  const devA2 = mergeDocs(devA, secretsChanges({ friend: friendKey, scToken: tok2 }, devA, devA, a));
+  const devB2 = mergeDocs(devB, devA2);
+  assert.equal(scTokenFrom(devB2), tok2);
+  assert.equal(friendFrom(devB2), friendKey);
 });

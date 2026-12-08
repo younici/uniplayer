@@ -10,7 +10,7 @@ import { call, errorCode } from "@/lib/sky";
  * once and resumes at the same position.
  *
  * Two decks (an <audio> each) make the crossfade: near the end of a track the next one starts on the other deck and
- * the two volumes cross over. The equalizer is a Web Audio chain that is only built once it's switched on — until
+ * the two volumes cross over. The equalizer is a Web Audio chain that is only built once it's switched on; until
  * then the decks play straight to the speakers and cost nothing extra.
  */
 export interface EngineEvents {

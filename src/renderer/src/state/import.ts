@@ -11,13 +11,13 @@ import { askCheck } from "./check";
  * Lives outside the screen, so the search goes on while the person looks around the app.
  */
 
-/** found — matched on its own; maybe — only uploads that might be it; none — nothing; failed — its link didn't open */
+/** found: matched on its own; maybe: only uploads that might be it; none: nothing; failed: its link didn't open */
 export type RowState = "waiting" | "found" | "maybe" | "none" | "failed";
 
 export interface ImportRow {
   item: ImportItem;
   state: RowState;
-  /** the upload that goes into the playlist (found, or picked by hand); null — left out */
+  /** the upload that goes into the playlist (found, or picked by hand); null if left out */
   pick: Track | null;
   /** other uploads to choose from */
   options: Track[];

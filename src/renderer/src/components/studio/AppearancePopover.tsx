@@ -40,7 +40,7 @@ function Swatches() {
 }
 
 /**
- * Studio: the look at hand — background kind, its blur, dim and reaction, the panels' glass, lighter effects — next to
+ * Studio: the look at hand (background kind, blur, dim and reaction, panels' glass, lighter effects) next to
  * what it changes. From the sidebar's gear or the full screen player's "Background".
  */
 export default function AppearancePopover() {
@@ -73,7 +73,7 @@ export default function AppearancePopover() {
   const pick = async () => {
     try {
       const res = await call("bg:pick");
-      if (res) set({ bg: "file", bgFile: res.file, bgFileType: res.type });
+      if (res) set({ bg: "file", bgFile: res.file, bgFileType: res.type, bgSource: "local", steamWorkshopId: "" });
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -133,7 +133,7 @@ export default function AppearancePopover() {
             <span className={`s-sw ${look.lite || saver ? "on" : ""}`} />
           </button>
           <div className="flex items-center justify-between px-2 pb-0.5 pt-2 text-[11px] text-[var(--s-dim)]">
-            <button type="button" className="hover:text-text" onClick={() => set({ ...PREFS_DEFAULTS.look, bgFile: look.bgFile, bgFileType: look.bgFileType, lite: look.lite })}>
+            <button type="button" className="hover:text-text" onClick={() => set({ ...PREFS_DEFAULTS.look, bgFile: look.bgFile, bgFileType: look.bgFileType, bgSource: look.bgSource, steamWorkshopId: look.steamWorkshopId, lite: look.lite })}>
               {t.resetToTheme}
             </button>
             <Swatches />

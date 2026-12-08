@@ -45,7 +45,7 @@ export async function startStation(seed: Track) {
   player.playFrom([seed, ...related.filter((r) => r.id !== seed.id)], 0, { kind: "static" });
 }
 
-/** Stations: endless music from a track — the one playing, or one played lately. */
+/** Stations: endless music from a track (the one playing, or one played lately). */
 export function Stations() {
   const t = useT();
   const current = useCurrentTrack();

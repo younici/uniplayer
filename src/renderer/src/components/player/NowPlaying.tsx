@@ -244,7 +244,7 @@ function sweep(words: string[], start: number, next: number, now: number) {
 }
 
 /**
- * Synced words, big: the line being sung lights up word by word (timed by word length — the words come with line
+ * Synced words, big: the line being sung lights up word by word (timed by word length, since the words come with line
  * times only), the lines around it soften with distance. It follows the song unless you scrolled in the last 4 s; a
  * click on a line jumps there.
  */
@@ -369,7 +369,7 @@ const TABS: { id: FullTab; icon: "lyrics" | "queue" | "wave" }[] = [
 ];
 
 /**
- * Studio: the full screen player over the whole window — its own top bar ("Playing from …", Send to friends, back,
+ * Studio: the full screen player over the whole window, with its own top bar ("Playing from …", Send to friends, back,
  * window buttons), the cover with its spectrum on the left, and on the right the words, the queue or nothing but the
  * picture (Visualizer); a dock at the bottom right switches them and opens Background.
  */

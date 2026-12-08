@@ -178,6 +178,8 @@ export interface ThemeLook {
   accent: string;
   /** the interface colour "#rrggbb", or "" = graphite (missing in themes published before it existed) */
   surface?: string;
+  /** Steam Wallpaper Engine workshop item id when bg is a Steam video */
+  steamWorkshopId?: string;
 }
 
 export interface WsTheme {
@@ -233,6 +235,8 @@ export interface WsThemeFull extends WsTheme {
 export interface WsPage {
   themes: WsTheme[];
   more: boolean;
+  mineCount?: number;
+  maxOnline?: number;
 }
 
 export type WsSort = "new" | "top";

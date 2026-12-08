@@ -1,7 +1,8 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { WsReported, WsReporter, WsSort, WsTheme } from "@shared/social";
+import SteamImport from "@/components/settings/SteamImport";
 import Tabs from "@/components/ui/Tabs";
 import Icon from "@/components/ui/Icon";
 import { Screen } from "@/components/ui/Screen";
@@ -15,6 +16,7 @@ import { useNav } from "@/state/nav";
 import { useSettings } from "@/state/settings";
 import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
+import { setViewValue } from "@/state/viewState";
 
 type Tab = WsSort | "mine" | "reports";
 
@@ -84,6 +86,25 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
       setBusy("");
     }
   };
+  const saveToMine = async () => {
+    if (!theme) return;
+    setBusy("save");
+    try {
+      const look = await call("ws:install", id);
+      setPref("look", look);
+      await call("themes:save", { name: theme.name.slice(0, 40), look, workshopId: theme.id });
+      void client.invalidateQueries({ queryKey: ["local-themes"] });
+      toast(t.wsSavedToMine(theme.name));
+      onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (errorCode(err) === "subscription") toast(t.errSubscription);
+      else if (msg.includes("up to 10")) toast(t.themesLimitHint);
+      else toast(msg && !/^HTTP \d+$/.test(msg) ? msg : t.themeFailed);
+    } finally {
+      setBusy("");
+    }
+  };
   const like = async () => {
     try {
       setLiked(await call("ws:like", id));
@@ -146,9 +167,14 @@ function ThemeDialog({ id, onClose }: { id: string; onClose: () => void }) {
               </div>
             </div>
             <div className="flex shrink-0 flex-col items-end gap-2">
-              <button type="button" disabled={!!busy} onClick={() => void apply()} className="marker-fill sketch sketch-thin rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-60">
-                {busy === "apply" ? t.applying : t.applyTheme}
-              </button>
+              <div className="flex flex-wrap justify-end gap-2">
+                <button type="button" disabled={!!busy} onClick={() => void saveToMine()} className="paper-fill sketch sketch-thin rounded-md px-3 py-2 text-sm font-medium text-text disabled:opacity-60">
+                  {busy === "save" ? t.applying : t.wsSaveToMine}
+                </button>
+                <button type="button" disabled={!!busy} onClick={() => void apply()} className="marker-fill sketch sketch-thin rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-60">
+                  {busy === "apply" ? t.applying : t.applyTheme}
+                </button>
+              </div>
               <div className="flex items-center gap-1">
                 {joined && (
                   <button type="button" onClick={() => void like()} className={`flex items-center gap-1 rounded-md px-2 py-1 text-sm ${isLiked ? "text-glow" : "text-muted hover:text-text"}`} aria-pressed={isLiked}>
@@ -185,10 +211,13 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [withBackground, setWithBackground] = useState(true);
+  const [steam, setSteam] = useState(false);
   const hasOwnBg = look.bg === "file" && !!look.bgFile;
+  const isSteamBg = look.bg === "file" && look.bgSource === "steam" && /^\d{5,15}$/.test(look.steamWorkshopId ?? "");
+  const canIncludeBg = hasOwnBg && isSteamBg;
   // a video over the workshop's 25 MB is fitted here before it goes (the own background stays as it is)
-  const bgSize = useQuery({ queryKey: ["bg-size", look.bgFile], queryFn: () => call("bg:size", look.bgFile), enabled: hasOwnBg }).data ?? 0;
-  const needsFit = hasOwnBg && withBackground && look.bgFileType === "video" && bgSize > WORKSHOP_MAX;
+  const bgSize = useQuery({ queryKey: ["bg-size", look.bgFile], queryFn: () => call("bg:size", look.bgFile), enabled: canIncludeBg }).data ?? 0;
+  const needsFit = canIncludeBg && withBackground && look.bgFileType === "video" && bgSize > WORKSHOP_MAX;
   const [fitting, setFitting] = useState<number | null>(null);
 
   const submit = async (e: FormEvent) => {
@@ -220,55 +249,69 @@ function PublishDialog({ onClose }: { onClose: () => void }) {
     setPosing(false);
     toast(t.publishing);
     try {
-      await call("ws:publish", { name: name.trim(), description: description.trim(), withBackground: hasOwnBg && withBackground, video });
+      await call("ws:publish", { name: name.trim(), description: description.trim(), withBackground: canIncludeBg && withBackground, video });
       toast(t.published);
       void client.invalidateQueries({ queryKey: ["ws"] });
     } catch (err) {
-      toast(errorCode(err) === "subscription" ? t.errSubscription : err instanceof Error && err.message && !/^HTTP/.test(err.message) ? err.message : t.serverOffline);
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("subscription_limit_reached")) toast(t.wsLimitFreeReached);
+      else if (msg.includes("theme_limit_reached")) toast(t.wsLimitMaxReached);
+      else toast(errorCode(err) === "subscription" ? t.errSubscription : msg && !/^HTTP/.test(msg) ? msg : t.serverOffline);
     }
   };
 
   return (
-    <Modal label={t.publishLook} onClose={onClose} width="w-[30rem]">
-      <form onSubmit={submit} className="p-5">
-        <h2 className="text-lg font-semibold text-text">{t.publishLook}</h2>
-        <p className="mt-1 text-sm leading-relaxed text-muted">{t.publishHint}</p>
-        <label className="field sketch sketch-thin paper-fill mt-4 flex rounded-md">
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t.themeName} aria-label={t.themeName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
-        </label>
-        <label className="field sketch sketch-thin paper-fill mt-2 flex rounded-md">
-          <textarea value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} rows={3} placeholder={t.themeDescription} aria-label={t.themeDescription} className="min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
-        </label>
-        {hasOwnBg && (
-          <label className="mt-3 flex items-center gap-2 text-sm text-text">
-            <input type="checkbox" checked={withBackground} onChange={(e) => setWithBackground(e.target.checked)} />
-            {t.includeBackground}
+    <>
+      <Modal label={t.publishLook} onClose={() => { if (!steam) onClose(); }} width="w-[30rem]">
+        <form onSubmit={submit} className="p-5">
+          <h2 className="text-lg font-semibold text-text">{t.publishLook}</h2>
+          <p className="mt-1 text-sm leading-relaxed text-muted">{t.publishHint}</p>
+          <label className="field sketch sketch-thin paper-fill mt-4 flex rounded-md">
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t.themeName} aria-label={t.themeName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
           </label>
-        )}
-        {needsFit && fitting === null && <p className="mt-2 text-xs leading-relaxed text-muted">{t.fitNote(Math.round(bgSize / 1048576))}</p>}
-        {fitting !== null && (
-          <div className="mt-3">
-            <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
-              <div className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${Math.round(fitting * 100)}%` }} />
+          <label className="field sketch sketch-thin paper-fill mt-2 flex rounded-md">
+            <textarea value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} rows={3} placeholder={t.themeDescription} aria-label={t.themeDescription} className="min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
+          </label>
+          {hasOwnBg && (
+            <label className={`mt-3 flex items-center gap-2 text-sm ${canIncludeBg ? "text-text" : "text-muted opacity-60"}`}>
+              <input type="checkbox" checked={canIncludeBg && withBackground} disabled={!canIncludeBg} onChange={(e) => setWithBackground(e.target.checked)} />
+              {t.includeBackground}
+            </label>
+          )}
+          {look.bg === "file" && !isSteamBg && (
+            <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <p className="text-xs leading-relaxed text-muted">{t.wsSteamOnlyWarning}</p>
+              <button type="button" onClick={() => setSteam(true)} className="paper-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-medium text-text">
+                {t.bgSteam}
+              </button>
             </div>
-            <p className="mt-2 text-xs text-muted">{t.fittingVideo(Math.round(fitting * 100))}</p>
+          )}
+          {needsFit && fitting === null && <p className="mt-2 text-xs leading-relaxed text-muted">{t.fitNote(Math.round(bgSize / 1048576))}</p>}
+          {fitting !== null && (
+            <div className="mt-3">
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                <div className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${Math.round(fitting * 100)}%` }} />
+              </div>
+              <p className="mt-2 text-xs text-muted">{t.fittingVideo(Math.round(fitting * 100))}</p>
+            </div>
+          )}
+          <div className="mt-5 flex justify-end gap-2">
+            <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-sm text-muted hover:text-text">
+              {t.cancel}
+            </button>
+            <button type="submit" disabled={!name.trim() || fitting !== null} className="marker-fill sketch sketch-thin rounded-md px-4 py-1.5 text-sm font-semibold disabled:opacity-50">
+              {t.publish}
+            </button>
           </div>
-        )}
-        <div className="mt-5 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-sm text-muted hover:text-text">
-            {t.cancel}
-          </button>
-          <button type="submit" disabled={!name.trim() || fitting !== null} className="marker-fill sketch sketch-thin rounded-md px-4 py-1.5 text-sm font-semibold disabled:opacity-50">
-            {t.publish}
-          </button>
-        </div>
-        <p className="mt-4 text-xs leading-relaxed text-muted/80">{t.publishRules}</p>
-      </form>
-    </Modal>
+          <p className="mt-4 text-xs leading-relaxed text-muted/80">{t.publishRules}</p>
+        </form>
+      </Modal>
+      {steam && <SteamImport onClose={() => setSteam(false)} />}
+    </>
   );
 }
 
-function Grid({ tab, q, onOpen }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void }) {
+function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void; onQuota?: (mineCount: number, maxOnline: number) => void }) {
   const t = useT();
   const open = useNav((s) => s.open);
   const query = useInfiniteQuery({
@@ -278,6 +321,12 @@ function Grid({ tab, q, onOpen }: { tab: WsSort | "mine"; q: string; onOpen: (id
     getNextPageParam: (last, all) => (last.more ? all.length : undefined),
     staleTime: 60_000,
   });
+  const first = query.data?.pages[0];
+  useEffect(() => {
+    if (first?.mineCount !== undefined && first?.maxOnline !== undefined) {
+      onQuota?.(first.mineCount, first.maxOnline);
+    }
+  }, [first?.mineCount, first?.maxOnline, onQuota]);
   const themes = query.data?.pages.flatMap((p) => p.themes) ?? [];
   if (query.isPending) return <Loading />;
   if (query.isError && !themes.length) {
@@ -430,6 +479,11 @@ export default function Workshop() {
   const [q, setQ] = useState("");
   const [opened, setOpened] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [steam, setSteam] = useState(false);
+  const [quota, setQuota] = useState<{ mineCount: number; maxOnline: number } | null>(null);
+  const handleQuota = useCallback((mineCount: number, maxOnline: number) => {
+    setQuota((prev) => (prev && prev.mineCount === mineCount && prev.maxOnline === maxOnline ? prev : { mineCount, maxOnline }));
+  }, []);
   const moderator = useModRoles().workshop;
   const reports = useQuery({ queryKey: ["ws-reports"], queryFn: () => call("ws:reports"), enabled: moderator, staleTime: 30_000 }).data;
 
@@ -453,18 +507,47 @@ export default function Workshop() {
     <Screen label={t.workshop}>
       <header className="mb-5 flex flex-wrap items-end gap-4">
         <div className="min-w-0 flex-1">
-          <h1 className="display-heading text-5xl leading-none text-text">{t.workshop.toLowerCase()}</h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="display-heading text-5xl leading-none text-text">{t.workshop.toLowerCase()}</h1>
+            {joined && quota && (
+              <span className="paper-fill sketch sketch-thin rounded-md px-2.5 py-0.5 font-type text-xs text-muted">
+                {t.wsQuota(quota.mineCount, quota.maxOnline)}
+              </span>
+            )}
+            {joined && quota?.maxOnline === 2 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "premium");
+                  open("settings", { name: "settings" });
+                }}
+                className="font-type text-xs text-glow underline-offset-2 hover:underline"
+              >
+                {t.wsUpgradePremium}
+              </button>
+            )}
+          </div>
           <p className="mt-2 text-sm text-muted">{t.workshopHint}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => (joined ? setPublishing(true) : open("inbox", { name: "inbox" }))}
-          title={joined ? undefined : t.publishNeedsCode}
-          className="marker-fill sketch sketch-thin flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm font-semibold"
-        >
-          <Icon name="brush" size={15} />
-          {t.publishLook}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSteam(true)}
+            className="paper-fill sketch sketch-thin flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm font-medium text-text"
+          >
+            <Icon name="image" size={15} />
+            {t.wsSteamImport}
+          </button>
+          <button
+            type="button"
+            onClick={() => (joined ? setPublishing(true) : open("inbox", { name: "inbox" }))}
+            title={joined ? undefined : t.publishNeedsCode}
+            className="marker-fill sketch sketch-thin flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm font-semibold"
+          >
+            <Icon name="brush" size={15} />
+            {t.publishLook}
+          </button>
+        </div>
       </header>
       <div className="mb-5 flex flex-wrap items-center gap-2">
         <Tabs options={tabs} value={tab} onChange={setTab} />
@@ -475,11 +558,12 @@ export default function Workshop() {
           </label>
         )}
       </div>
-      {tab === "reports" && moderator ? <Reports /> : <Grid tab={tab === "reports" ? "top" : tab} q={tab === "mine" ? "" : q} onOpen={setOpened} />}
+      {tab === "reports" && moderator ? <Reports /> : <Grid tab={tab === "reports" ? "top" : tab} q={tab === "mine" ? "" : q} onOpen={setOpened} onQuota={handleQuota} />}
       <AnimatePresence>
         {opened && <ThemeDialog key={opened} id={opened} onClose={() => setOpened(null)} />}
         {publishing && <PublishDialog key="publish" onClose={() => setPublishing(false)} />}
       </AnimatePresence>
+      {steam && <SteamImport onClose={() => setSteam(false)} />}
     </Screen>
   );
 }

@@ -99,6 +99,19 @@ export interface Look {
   accent: string;
   /** the interface's own colour "#rrggbb" — panels, menus, the window behind them — kept dark; "" = graphite */
   surface: string;
+  /** where the custom file background came from */
+  bgSource?: "local" | "steam" | "workshop" | "";
+  /** Steam Workshop item id when bgSource is "steam" or installed from Workshop */
+  steamWorkshopId?: string;
+}
+
+export interface LocalTheme {
+  id: string;
+  name: string;
+  look: Look;
+  created: number;
+  updated: number;
+  workshopId?: string;
 }
 export type PopupCorner = "bottom-right" | "top-right" | "bottom-left" | "top-left";
 
@@ -165,7 +178,7 @@ export interface Prefs {
   restingPlayer: boolean;
   /** ♥ is kept on this computer (main/local-likes) instead of going to SoundCloud; its SoundCloud likes still show */
   localLikes: boolean;
-  /** the interface's language; "auto" follows Windows (Russian for a Russian system, English otherwise) */
+  /** the interface's language; "auto" follows the system (Ukrainian, Russian, or English) */
   language: Language;
   /**
    * Memory saver: no graphics card (Chromium draws on the processor), lighter effects and the cover instead of the
@@ -174,7 +187,7 @@ export interface Prefs {
   memorySaver: boolean;
 }
 
-export type Language = "auto" | "en" | "ru";
+export type Language = "auto" | "en" | "ru" | "uk";
 
 export const EQ_BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
@@ -202,7 +215,7 @@ export const PREFS_DEFAULTS: Prefs = {
   substituteTolerance: 3,
   noSubstitute: [],
   proxy: { mode: "auto", url: "", username: "", v: 2 },
-  look: { design: "studio", bg: "liquid", bgFile: "", bgFileType: "", bgBlur: 14, bgDim: 72, bgReact: 40, panelOpacity: 58, panelBlur: 30, lite: false, accent: "", surface: "" },
+  look: { design: "studio", bg: "liquid", bgFile: "", bgFileType: "", bgBlur: 14, bgDim: 72, bgReact: 40, panelOpacity: 58, panelBlur: 30, lite: false, accent: "", surface: "", bgSource: "", steamWorkshopId: "" },
   spectrum: { place: "cover", style: "bars", height: 120, color: "accent", mirror: true },
   socialPopups: true,
   countMe: true,
@@ -273,6 +286,12 @@ export const RENDERER_DEFAULTS: RendererState = {
 export interface InvokeMap {
   "auth:status": () => AuthStatus;
   "auth:logout": () => AuthStatus;
+  /** sign in inside a SoundCloud window in the app; resolves when oauth_token lands or the window closes */
+  "auth:window": () => Promise<AuthStatus>;
+  /** sign in from a pasted oauth_token, cookie string, or callback URL */
+  "auth:token": (raw: string) => Promise<AuthStatus>;
+  /** read the clipboard once on click, extract oauth_token, sign in, and clear clipboard on success */
+  "auth:paste": () => Promise<AuthStatus>;
   /** sign in through the user's own browser: opens the helper page and waits for its link (15 min) */
   "auth:browser": () => void;
   /** Settings: show the track popup now, with the current track */
@@ -487,6 +506,11 @@ export interface InvokeMap {
   "ws:report": (id: string, reason: string) => void;
   /** `moderator`: someone else's theme, with the moderator's key */
   "ws:delete": (id: string, moderator?: boolean) => void;
+  /** locally saved themes (main/local-themes) */
+  "themes:list": () => LocalTheme[];
+  "themes:save": (input: { id?: string; name: string; look: Look; workshopId?: string }) => LocalTheme[];
+  "themes:delete": (id: string) => LocalTheme[];
+  "themes:apply": (id: string) => Look;
   /** what this computer's moderator key may do (none without a key) */
   "mod:roles": () => ModRoles;
   /** checks the key with the server and keeps it (null forgets it); what it may do */
@@ -568,6 +592,10 @@ export const INVOKE_CHANNELS = [
   "mod:setKey",
   "ws:reports",
   "ws:moderate",
+  "themes:list",
+  "themes:save",
+  "themes:delete",
+  "themes:apply",
   "sub:status",
   "sub:activate",
   "sub:disconnect",
@@ -598,6 +626,9 @@ export const INVOKE_CHANNELS = [
   "bg:size",
   "auth:status",
   "auth:logout",
+  "auth:window",
+  "auth:token",
+  "auth:paste",
   "auth:browser",
   "auth:check",
   "popup:preview",

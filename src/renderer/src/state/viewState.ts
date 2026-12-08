@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { useNav } from "./nav";
 
 /**
- * What each page looked like when you left it — the chosen tab, filter, search text, scroll position — kept for this
+ * What each page looked like when you left it (chosen tab, filter, search text, scroll position), kept for this
  * run of the app, so coming back to a page shows it exactly as it was. Keyed by the page (its route) plus a name.
  * Scroll positions change on every scroll frame, so they live in a plain map and never re-render anything.
  */

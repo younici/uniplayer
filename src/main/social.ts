@@ -72,7 +72,7 @@ export async function api<T>(
 ): Promise<T> {
   if (!BASE) throw new ScError("unavailable", "no server in this build");
   // what this app can do: the server sends room invitations only to apps that can join
-  const headers: Record<string, string> = { "user-agent": `scplayer/${app.getVersion()}`, "x-sc-features": "rooms" };
+  const headers: Record<string, string> = { "user-agent": `uniplayer/${app.getVersion()}`, "x-sc-features": "rooms" };
   const secret = getSecret("socialSecret");
   if (!opts.admin) {
     if (opts.auth !== false && secret) {
@@ -98,7 +98,7 @@ export async function api<T>(
       signal: AbortSignal.timeout(opts.timeout ?? 15_000),
     });
   } catch {
-    throw new ScError("offline", "sc player's server didn't answer");
+    throw new ScError("offline", "UniPlayer's server didn't answer");
   }
   // the backup's sealed bytes
   if (opts.binary && res.ok) return (await res.arrayBuffer()) as T;
@@ -314,7 +314,7 @@ function invitePopup(inv: RoomInvite) {
   if (!prefs().socialPopups || !Notification.isSupported() || (w?.isVisible() && w.isFocused())) return;
   const n = new Notification({
     title: `${inv.name || inv.by} invites you to listen together`,
-    body: inv.track ? `Now: ${inv.track.title} — ${inv.track.artist}` : "Open sc player to join",
+    body: inv.track ? `Now: ${inv.track.title} — ${inv.track.artist}` : "Open UniPlayer to join",
     icon: appIcon(),
   });
   n.on("click", () => {
@@ -398,7 +398,18 @@ export async function wsGet(id: string): Promise<WsThemeFull> {
 }
 
 function themeLook(l: Look): ThemeLook {
-  return { design: l.design, bg: l.bg, bgBlur: l.bgBlur, bgDim: l.bgDim, bgReact: l.bgReact, panelOpacity: l.panelOpacity, panelBlur: l.panelBlur, accent: l.accent, surface: l.surface };
+  return {
+    design: l.design,
+    bg: l.bg,
+    bgBlur: l.bgBlur,
+    bgDim: l.bgDim,
+    bgReact: l.bgReact,
+    panelOpacity: l.panelOpacity,
+    panelBlur: l.panelBlur,
+    accent: l.accent,
+    surface: l.surface,
+    steamWorkshopId: l.bg === "file" && l.bgSource === "steam" ? (l.steamWorkshopId ?? "") : "",
+  };
 }
 
 /** The picture of the look a theme is shown with: taken while the page has stepped aside (the background shows). */
@@ -414,13 +425,22 @@ export async function wsCapture() {
 export async function wsPublish(t: { name: string; description: string; withBackground: boolean; video?: Uint8Array }): Promise<string> {
   needProfile();
   const look = prefs().look;
+  if (t.withBackground && look.bg === "file") {
+    if (look.bgSource !== "steam" || !/^\d{5,15}$/.test(look.steamWorkshopId ?? "")) {
+      throw new ScError("unknown", "Online Workshop themes only allow Steam Wallpaper Engine backgrounds");
+    }
+  }
   // a big video comes fitted to 25 MB by the page (2K, shortened to a smooth loop when needed)
   const bg = !t.withBackground || look.bg !== "file" ? null : t.video ? { data: Buffer.from(t.video), ext: "mp4" } : readBackground(look.bgFile);
   if (bg && bg.data.length > 25 * 1024 * 1024) throw new ScError("unknown", "The background is too big for the workshop (25 MB at most)");
   const picture = preview;
   if (!picture) throw new ScError("unknown", "no picture of the look");
   preview = null;
-  const { id } = await api<{ id: string }>("POST", "/v1/themes", { body: { name: t.name, description: t.description, look: { ...themeLook(look), bg: look.bg === "file" && !bg ? "liquid" : look.bg }, css: "" } });
+  const publishedLook: ThemeLook = {
+    ...themeLook(look),
+    ...(look.bg === "file" && !bg ? { bg: "liquid", steamWorkshopId: "" } : {}),
+  };
+  const { id } = await api<{ id: string }>("POST", "/v1/themes", { body: { name: t.name, description: t.description, look: publishedLook, css: "" } });
   if (bg) await api("PUT", `/v1/themes/${id}/background`, { raw: bg.data, timeout: 120_000 });
   await api("PUT", `/v1/themes/${id}/preview`, { raw: picture, timeout: 60_000 });
   return id;
@@ -432,12 +452,17 @@ const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "
 export async function wsInstall(id: string): Promise<Look> {
   const t = await wsGet(id);
   const current = prefs().look;
-  let file = { bgFile: current.bgFile, bgFileType: current.bgFileType };
+  let file: Pick<Look, "bgFile" | "bgFileType" | "bgSource" | "steamWorkshopId"> = {
+    bgFile: current.bgFile,
+    bgFileType: current.bgFileType,
+    bgSource: current.bgSource ?? "",
+    steamWorkshopId: current.steamWorkshopId ?? "",
+  };
   let bg = t.look.bg;
   if (t.background && EXT[t.background]) {
     const bytes = await api<ArrayBuffer>("GET", `/v1/themes/${encodeURIComponent(id)}/background`, { binary: true, timeout: 180_000 });
     const saved = saveBackground(Buffer.from(bytes), EXT[t.background]!);
-    file = { bgFile: saved.file, bgFileType: saved.type };
+    file = { bgFile: saved.file, bgFileType: saved.type, bgSource: "workshop", steamWorkshopId: t.look.steamWorkshopId ?? "" };
   } else if (bg === "file") bg = "liquid";
   if (joined()) void api("POST", `/v1/themes/${encodeURIComponent(id)}/install`).catch(() => undefined);
   // themes from the old night design come in as studio ones

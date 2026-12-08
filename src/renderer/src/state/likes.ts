@@ -80,7 +80,7 @@ export async function toggleLike(track: Track) {
   }
 }
 
-/** After the check: try again; if it's still refused, maybe it was done on the site — read the likes again. */
+/** After the check: try again; if it's still refused, maybe it was done on the site, so read the likes again. */
 async function retryLike(track: Track, liked: boolean): Promise<boolean> {
   let done = false;
   try {

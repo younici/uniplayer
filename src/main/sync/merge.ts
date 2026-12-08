@@ -34,7 +34,7 @@ const SCHEMA: Record<string, { maps: string[]; regs: string[] }> = {
   likes: { maps: ["tracks", "hidden", "lists", "hiddenLists"], regs: [] },
   playlist: { maps: ["items"], regs: ["title", "deleted"] },
   lyrics: { maps: ["byTrack"], regs: [] },
-  secrets: { maps: [], regs: ["friend"] },
+  secrets: { maps: [], regs: ["friend", "scToken"] },
   follows: { maps: ["users"], regs: [] },
 };
 

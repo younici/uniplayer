@@ -133,7 +133,7 @@ export function initSocial() {
     if (!useSocial.getState().status?.profile?.shareNow) return;
     void call("social:now", t && s.status !== "paused" && s.status !== "idle" ? toSocial(t) : null).catch(() => undefined);
   });
-  // a track heard for half a minute (or half of a short one) counts for "Listening on sc player" — once per play; main
+  // a track heard for half a minute (or half of a short one) counts for "Listening on sc player", once per play; main
   // sends it only with sc player's server in the build and "Share what I play" on
   let counted = "";
   window.setInterval(() => {

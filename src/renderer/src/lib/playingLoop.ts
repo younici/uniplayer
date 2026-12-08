@@ -3,7 +3,7 @@ import { getActivity, subscribeActivity } from "@/lib/activity";
 import { usePlayer } from "@/state/player";
 
 /**
- * runs `fn` 30 times a second while music plays and the window is in front — and `blurredMs` apart while it is
+ * runs `fn` 30 times a second while music plays and the window is in front, and `blurredMs` apart while it is
  * visible behind another window, when given; `idle` once whenever it stops
  */
 export function usePlayingLoop(fn: () => void, idle: () => void, deps: unknown[], blurredMs = 0) {

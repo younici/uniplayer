@@ -5,9 +5,9 @@ import { getActivity, subscribeActivity } from "./activity";
 
 /**
  * Sound → sky. While music plays and the window is in front, the output is measured 25 times a second: the bass,
- * the top end, the energy of the middle (voice, guitars, synths — slow to swell and slower to fade), and the kick
+ * the top end, the energy of the middle (voice, guitars, synths: slow to swell and slower to fade), and the kick
  * drum's hits (a jump in the bass over its recent average). The numbers go to the few
- * decorative elements that listen (stars, the edge glow) as CSS variables on those elements only — never on the
+ * decorative elements that listen (stars, the edge glow) as CSS variables on those elements only, never on the
  * root, which would restyle the whole page each frame. Nothing runs in the background, when paused, or when the
  * "Sound-reactive sky" setting is off; the listeners then fall back to their resting look.
  */
