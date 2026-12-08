@@ -8,7 +8,7 @@ name: Build macOS and Linux
 
 on:
   push:
-    branches: [v2, platforms]
+    branches: [main, v2, platforms]
   workflow_dispatch:
 
 permissions:

@@ -45,7 +45,11 @@ export function SiteProvider({ children }: { children: ReactNode }) {
   }, [os]);
 
   const setLang = (l: Lang) => {
-    localStorage.setItem("lang", l);
+    try {
+      localStorage.setItem("lang", l);
+    } catch {
+      /* storage unavailable */
+    }
     setLangState(l);
   };
 

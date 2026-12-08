@@ -6,6 +6,7 @@
 
 **A SoundCloud music player for Windows, macOS and Linux: no ads, lyrics word by word, and friends to listen with.**
 
+[Website](https://uniplayer.org) •
 [Download](../../releases/latest) •
 [Features](#features) •
 [Install](#install) •
@@ -45,9 +46,9 @@
     </tr>
     <tr>
       <td align="center" colspan="2">
-        <img src=".github/assets/appearance.jpg" alt="Settings → Appearance with an own interface colour and accent" width="50%" />
+        <img src=".github/assets/appearance.jpg" alt="Themes tab with saved local presets and appearance settings" width="50%" />
         <br/>
-        <sub><b>Make it yours</b></sub>
+        <sub><b>Themes & Workshop</b></sub>
       </td>
     </tr>
   </table>
@@ -78,10 +79,11 @@
   they're sung.
 
 **The look**
-- Dark glass over a living background that takes the colours of the cover, or uses the cover itself, your own image, GIF
-  or video.
+- Dark glass over a living background that takes the colours of the cover, or uses the cover itself, your own image, GIF, video or **Steam Wallpaper Engine** wallpaper.
 - Your own interface colour and accent, blur, dim, panel opacity; lighter effects for slow PCs.
-- **Workshop:** publish your look and install other people's.
+- **Themes tab:** save up to **10 local themes** (including persistent copies of your custom backgrounds) and switch between them in one click.
+- **Online Workshop:** browse, like, apply and save community themes into your local collection. Free users can download up to **2** themes and publish up to **2** themes; **Premium** (via `@uniplayer_music_bot` with Telegram Stars, entered in **Settings → Premium**) unlocks unlimited Workshop downloads, up to **10** published themes and Listening Rooms. For content safety, online Workshop backgrounds are restricted to **Steam Wallpaper Engine**.
+- **Languages:** English, Ukrainian (`Українська`) and Russian (`Русский`).
 
 **Your music**
 - Likes, playlists, albums, stations, history, the feed of people you follow, any public profile; pin playlists and

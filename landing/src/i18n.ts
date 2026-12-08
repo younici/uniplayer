@@ -53,8 +53,9 @@ const en = {
       },
       {
         title: "Make it look like yours",
-        body: "A living background picks up the colours of the cover, or shows your own image, GIF or video. Set your interface colour and accent, then share the look in the Workshop or install someone else's.",
-        alt: "Appearance settings with a custom interface colour and accent",
+        body: "Save up to 10 local themes with your own colors, panel opacity, blur and custom image, GIF, video or Steam Wallpaper Engine background. Browse the online Workshop, save and like community looks, or publish yours with Steam Wallpaper Engine backgrounds.",
+        note: "Free tier includes 10 local themes, 2 Workshop downloads and 2 published themes; Premium unlocks unlimited downloads and up to 10 published themes.",
+        alt: "Themes tab with saved local presets and appearance controls",
       },
     ],
     small: [
@@ -70,7 +71,7 @@ const en = {
     title: "Listening in three steps",
     steps: [
       { title: "Download the app", body: "Pick the build for your system below. It installs like any other app and keeps your settings across updates." },
-      { title: "Sign in with your browser", body: "Log in on soundcloud.com as usual and click one bookmark. Your sign in reaches the app and goes nowhere else." },
+      { title: "Sign in to SoundCloud", body: "Sign in right inside the app, or use the one click browser helper. Your sign in stays on your computer and syncs encrypted if you use a UniPlayer account." },
       { title: "Your music is already there", body: "Likes, playlists, albums, stations and the feed of people you follow open right away. You can also listen without signing in." },
     ],
   },
@@ -115,7 +116,7 @@ const en = {
     eyebrow: "FAQ",
     title: "Questions people ask",
     items: [
-      { q: "Is UniPlayer free?", a: "Yes. Playback, likes, playlists, lyrics, friends and sync cost nothing and show no ads. Listening rooms and the theme Workshop need a subscription paid with Telegram Stars." },
+      { q: "Is UniPlayer free?", a: "Yes. Playback, likes, playlists, lyrics, sync, up to 10 local themes, 2 Workshop downloads and 2 published Workshop themes cost nothing and show no ads. Premium via Telegram Stars unlocks unlimited Workshop downloads, up to 10 published themes and listening rooms." },
       { q: "Is it an official SoundCloud app?", a: "No. UniPlayer is an independent app and isn't made by or affiliated with SoundCloud. It talks to SoundCloud the way soundcloud.com does, so SoundCloud has to be reachable on your network." },
       { q: "Do I need a SoundCloud account?", a: "No. Without signing in you can search, listen, make playlists on your computer and open any public profile. Sign in to see your own likes and playlists." },
       { q: "Why does Windows or macOS warn me before the first launch?", a: "The builds aren't code signed. On Windows, click More info and then Run anyway. On macOS, run xattr -cr \"/Applications/UniPlayer.app\" in Terminal once, or press Open Anyway in System Settings, Privacy and Security." },
@@ -193,8 +194,9 @@ const ru: Dict = {
       },
       {
         title: "Оформление под себя",
-        body: "Живой фон берёт цвета обложки или показывает вашу картинку, GIF или видео. Задайте свой цвет интерфейса и акцент, поделитесь оформлением в Мастерской или поставьте чужое.",
-        alt: "Настройки оформления со своим цветом интерфейса и акцентом",
+        body: "Сохраняйте до 10 локальных тем со своими цветами, прозрачностью панелей, размытием и фоном из файла или Steam Wallpaper Engine. В онлайн Мастерской можно лайкать, сохранять чужие темы и публиковать свои с фонами из Steam Wallpaper Engine.",
+        note: "Бесплатно доступны 10 локальных тем, 2 скачивания и 2 публикации в Мастерской; Премиум снимает лимит скачиваний и расширяет публикации до 10.",
+        alt: "Вкладка «Темы» с локальными пресетами и настройками оформления",
       },
     ],
     small: [
@@ -210,7 +212,7 @@ const ru: Dict = {
     title: "Три шага до музыки",
     steps: [
       { title: "Скачайте приложение", body: "Выберите сборку для своей системы ниже. Ставится как обычное приложение, настройки сохраняются при обновлениях." },
-      { title: "Войдите через браузер", body: "Войдите на soundcloud.com как обычно и нажмите одну закладку. Вход попадает в приложение и больше никуда." },
+      { title: "Войдите в SoundCloud", body: "Войдите прямо в приложении или через помощник в браузере в один клик. Данные входа остаются на компьютере и шифруются при синхронизации." },
       { title: "Музыка уже на месте", body: "Лайки, плейлисты, альбомы, станции и лента подписок открываются сразу. Слушать можно и без входа." },
     ],
   },
@@ -255,7 +257,7 @@ const ru: Dict = {
     eyebrow: "Вопросы",
     title: "Частые вопросы",
     items: [
-      { q: "UniPlayer бесплатный?", a: "Да. Воспроизведение, лайки, плейлисты, тексты, друзья и синхронизация бесплатны и без рекламы. Для комнат прослушивания и Мастерской тем нужна подписка, она оплачивается в Telegram Stars." },
+      { q: "UniPlayer бесплатный?", a: "Да. Воспроизведение, лайки, плейлисты, тексты, синхронизация, до 10 локальных тем, 2 скачивания и 2 публикации в Мастерской бесплатны и без рекламы. Премиум через Telegram Stars открывает безлимитные скачивания из Мастерской, до 10 публикаций и комнаты прослушивания." },
       { q: "Это официальное приложение SoundCloud?", a: "Нет. UniPlayer является независимым приложением, оно не создано SoundCloud и не связано с ним. Оно обращается к SoundCloud так же, как soundcloud.com, поэтому SoundCloud должен открываться в вашей сети." },
       { q: "Нужен ли аккаунт SoundCloud?", a: "Нет. Без входа можно искать, слушать, собирать плейлисты на компьютере и открывать любой публичный профиль. Войдите, чтобы видеть свои лайки и плейлисты." },
       { q: "Почему Windows или macOS предупреждает при первом запуске?", a: "Сборки не подписаны сертификатом. В Windows нажмите «Подробнее», затем «Выполнить в любом случае». На macOS один раз выполните в Терминале xattr -cr \"/Applications/UniPlayer.app\" или нажмите «Всё равно открыть» в Системных настройках, раздел «Конфиденциальность и безопасность»." },
@@ -331,8 +333,9 @@ const uk: Dict = {
       },
       {
         title: "Оформлення під себе",
-        body: "Живий фон бере кольори обкладинки або показує вашу картинку, GIF чи відео. Налаштуйте власний колір інтерфейсу та акцент, поділіться оформленням у Майстерні або встановіть чуже.",
-        alt: "Налаштування оформлення зі своїм кольором інтерфейсу та акцентом",
+        body: "Зберігайте до 10 локальних тем зі своїми кольорами, прозорістю панелей, розмиттям та фоном із файлу або Steam Wallpaper Engine. В онлайн Майстерні можна лайкати, зберігати чужі теми та публікувати власні з фонами зі Steam Wallpaper Engine.",
+        note: "Безкоштовно доступні 10 локальних тем, 2 завантаження та 2 публікації в Майстерні; Преміум відкриває безлімітні завантаження та до 10 публікацій.",
+        alt: "Вкладка «Теми» з локальними пресетами та налаштуваннями оформлення",
       },
     ],
     small: [
@@ -348,7 +351,7 @@ const uk: Dict = {
     title: "Три кроки до музики",
     steps: [
       { title: "Завантажте застосунок", body: "Оберіть збірку для своєї системи нижче. Встановлюється як звичайна програма, налаштування зберігаються під час оновлень." },
-      { title: "Увійдіть через браузер", body: "Увійдіть на soundcloud.com як зазвичай і натисніть одну закладку. Вхід потрапляє у застосунок і більше нікуди." },
+      { title: "Увійдіть у SoundCloud", body: "Увійдіть прямо в застосунку або через помічник у браузері в один клік. Дані входу залишаються на комп'ютері та шифруються під час синхронізації." },
       { title: "Музика вже на місці", body: "Лайки, плейлисти, альбоми, станції та стрічка підписок відкриваються одразу. Слухати можна і без входу." },
     ],
   },
@@ -393,7 +396,7 @@ const uk: Dict = {
     eyebrow: "Питання",
     title: "Часті запитання",
     items: [
-      { q: "UniPlayer безкоштовний?", a: "Так. Відтворення, лайки, плейлисти, тексти, друзі та синхронізація безкоштовні й без реклами. Для кімнат прослуховування та Майстерні тем потрібна підписка, вона оплачується через Telegram Stars." },
+      { q: "UniPlayer безкоштовний?", a: "Так. Відтворення, лайки, плейлисти, тексти, синхронізація, до 10 локальних тем, 2 завантаження й 2 публікації в Майстерні безкоштовні та без реклами. Преміум через Telegram Stars відкриває безлімітні завантаження з Майстерні, до 10 публікацій і кімнати прослуховування." },
       { q: "Це офіційний застосунок SoundCloud?", a: "Ні. UniPlayer є незалежним застосунком, він не створений SoundCloud і не пов'язаний із ним. Він звертається до SoundCloud так само, як soundcloud.com, тому SoundCloud має відкриватися у вашій мережі." },
       { q: "Чи потрібен акаунт SoundCloud?", a: "Ні. Без входу можна шукати, слухати, збирати плейлисти на комп'ютері та відкривати кожен публічний профіль. Увійдіть, щоб бачити свої лайки та плейлисти." },
       { q: "Чому Windows або macOS попереджає перед першим запуском?", a: "Збірки не підписані сертифікатом. У Windows натисніть «Докладніше», далі «Виконати в будь якому разі». На macOS один раз виконайте в Терміналі xattr -cr \"/Applications/UniPlayer.app\" або натисніть «Все одно відкрити» у Системних налаштуваннях, розділ «Приватність і безпека»." },
@@ -430,8 +433,12 @@ export const dicts: Record<Lang, Dict> = { en, uk, ru };
 
 /** The visitor's language on the first visit: Ukrainian, Russian or English. */
 export function initialLang(): Lang {
-  const saved = localStorage.getItem("lang");
-  if (saved === "en" || saved === "uk" || saved === "ru") return saved;
+  try {
+    const saved = localStorage.getItem("lang");
+    if (saved === "en" || saved === "uk" || saved === "ru") return saved;
+  } catch {
+    /* storage unavailable in restricted contexts */
+  }
   if (/^uk\b/i.test(navigator.language)) return "uk";
   return /^(ru|be)\b/i.test(navigator.language) ? "ru" : "en";
 }
