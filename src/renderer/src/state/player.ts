@@ -1,10 +1,12 @@
 import { create } from "zustand";
 import type { PlayerSnapshot, RepeatMode } from "@shared/ipc";
-import type { ErrorCode, Page, QueueSource, Track } from "@shared/types";
+import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
+import { isAlteredVersion, normalizeTrackKey, pickAutopilotSeeds, rankAutopilotCandidates } from "@/lib/autopilot";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
+import { artistKey, balancedShuffle, spaceBatch } from "@/lib/smart-shuffle";
 import { useSettings } from "./settings";
 import { useUi } from "./ui";
 
@@ -149,7 +151,37 @@ function shuffled<T>(list: T[]): T[] {
 /** Tracks added by hand ("play next", "add to queue"): they stay put when the queue is rebuilt. */
 const manual = new WeakSet<Track>();
 
+const RECENT_PLAYED_LIMIT = 60;
+const recentPlayedIds: number[] = [];
+
+/** Session signals driving multi-seed autopilot: anchor track, last 3 completed tracks, and skipped artists. */
+let anchorTrack: Track | null = null;
+const completedIds: number[] = [];
+const skippedArtists = new Map<string, number>();
+
+function resetSessionSignals(anchor: Track | null) {
+  anchorTrack = anchor;
+  completedIds.length = 0;
+  skippedArtists.clear();
+}
+
+function recordCompleted(track: Track | null, natural: boolean) {
+  if (!track || isLocalTrack(track.id)) return;
+  const pos = currentPlaybackPosition();
+  const dur = get().duration || track.durationMs / 1000;
+  const qualified = natural || pos >= 45 || (dur > 0 && pos / dur >= 0.6);
+  if (!qualified) return;
+  const idx = completedIds.indexOf(track.id);
+  if (idx >= 0) completedIds.splice(idx, 1);
+  completedIds.push(track.id);
+  if (completedIds.length > 3) completedIds.shift();
+}
+
 function remember(track: Track) {
+  const idx = recentPlayedIds.indexOf(track.id);
+  if (idx >= 0) recentPlayedIds.splice(idx, 1);
+  recentPlayedIds.push(track.id);
+  if (recentPlayedIds.length > RECENT_PLAYED_LIMIT) recentPlayedIds.shift();
   const { history, save } = useSettings.getState();
   save({ history: [track, ...history.filter((t) => t.id !== track.id)].slice(0, HISTORY_LIMIT) });
 }
@@ -207,17 +239,22 @@ export function holdTrack(): () => void {
 
 /** bumped on every start: a substitute found late for a track that is no longer current is not played */
 let starts = 0;
+/** false while resolving a substitute before engine.load() replaces the previous track's audio element */
+let trackLoadedInEngine = false;
+const currentPlaybackPosition = () => (trackLoadedInEngine ? engine.currentTime() : usePosition.getState().position);
 
 function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {}) {
   const track = get().queue[index];
   if (!track) return;
   const gen = ++starts;
+  trackLoadedInEngine = false;
   const autoplay = opts.autoplay ?? true;
   set({ index, error: null, duration: track.durationMs / 1000 });
   usePosition.setState({ position: opts.startAt ?? 0 });
   if (autoplay) remember(track);
   void topUp();
   if (!needsSub(track)) {
+    trackLoadedInEngine = true;
     void engine.load(track, { autoplay, startAt: opts.startAt });
     prefetchNextSub();
     return;
@@ -228,8 +265,10 @@ function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {
     if (gen !== starts) return;
     if (alt) {
       set({ duration: alt.durationMs / 1000 });
+      trackLoadedInEngine = true;
       void engine.load(track, { autoplay, startAt: opts.startAt, streamId: alt.id });
     } else if (track.playability === "preview") {
+      trackLoadedInEngine = true;
       void engine.load(track, { autoplay, startAt: opts.startAt });
     } else {
       set({ status: "error", error: "unavailable" });
@@ -285,13 +324,14 @@ async function shuffleWholeList() {
   if (gen !== rebuild || !now.shuffle || !ids.length) return;
   const played = new Set(now.queue.slice(0, now.index + 1).map((t) => t.id));
   const keep = now.queue.slice(now.index + 1).filter((t) => manual.has(t));
+  engine.clearPrefetch();
   set({ queue: [...now.queue.slice(0, now.index + 1), ...keep], pending: shuffled(ids.filter((id) => !played.has(id))), autoFrom: -1 });
   await topUp(true);
 }
 
 // ---- keeping the queue filled -------------------------------------------------------------------------------------
 
-let toppingUp = false;
+let activeTopUp: Promise<void> | null = null;
 
 async function fetchPage(source: QueueSource): Promise<Page<Track> | null> {
   switch (source.kind) {
@@ -323,55 +363,89 @@ const append = (tracks: Track[]) => {
  * repeat off the autopilot continues with similar tracks. The autopilot never steps in while any of the list is left.
  */
 async function topUp(force = false) {
-  if (toppingUp || remote) return;
+  if (remote) return;
+  while (activeTopUp) {
+    await activeTopUp;
+    if (remote) return;
+  }
   if (!force && get().queue.length - get().index > AHEAD) return;
-  toppingUp = true;
-  const gen = rebuild;
-  try {
-    for (let guard = 0; guard < 6 && get().queue.length - get().index <= AHEAD; guard++) {
-      const s = get();
-      if (s.pending.length) {
-        const take = s.pending.slice(0, FILL);
-        const tracks = await call("data:tracks", take);
-        if (gen !== rebuild) return;
-        set({ pending: get().pending.slice(take.length) });
-        append(tracks);
-        continue;
-      }
-      if (s.source.kind !== "static" && s.source.cursor) {
-        const page = await fetchPage(s.source);
-        if (gen !== rebuild) return;
-        if (!page) break;
-        const have = new Set(get().queue.map((t) => t.id));
-        set({ source: { ...s.source, cursor: page.next } });
-        append(page.items.filter((t) => !have.has(t.id)));
-        continue;
-      }
-      // the list is over
-      if (s.repeat === "all") {
-        if (s.shuffle && s.source.kind !== "static") {
-          const ids = await sourceIds(s.source);
+  const run = (async () => {
+    const gen = rebuild;
+    try {
+      for (let guard = 0; guard < 6 && get().queue.length - get().index <= AHEAD; guard++) {
+        const s = get();
+        if (s.pending.length) {
+          const take = s.pending.slice(0, FILL);
+          const tracks = await call("data:tracks", take);
           if (gen !== rebuild) return;
-          const current = s.queue[s.index]?.id;
-          set({ pending: shuffled(ids.filter((id) => id !== current)) });
+          const now = get();
+          set({ pending: now.pending.slice(take.length) });
+          const ordered = now.shuffle ? spaceBatch(tracks, now.queue.slice(-4).map(artistKey), artistKey) : tracks;
+          append(ordered);
           continue;
         }
-        break; // in order: advance() wraps around to the first track
+        if (s.source.kind !== "static" && s.source.cursor) {
+          const page = await fetchPage(s.source);
+          if (gen !== rebuild) return;
+          if (!page) break;
+          const have = new Set(get().queue.map((t) => t.id));
+          set({ source: { ...s.source, cursor: page.next } });
+          append(page.items.filter((t) => !have.has(t.id)));
+          continue;
+        }
+        // the list is over
+        if (s.repeat === "all") {
+          if (s.shuffle && s.source.kind !== "static") {
+            const ids = await sourceIds(s.source);
+            if (gen !== rebuild) return;
+            const current = s.queue[s.index]?.id;
+            set({ pending: shuffled(ids.filter((id) => id !== current)) });
+            continue;
+          }
+          break; // in order: advance() wraps around to the first track
+        }
+        if (!useSettings.getState().prefs.autopilot) break;
+        const last = s.queue[s.queue.length - 1];
+        if (!last) break;
+        const seeds = pickAutopilotSeeds(
+          anchorTrack && !isLocalTrack(anchorTrack.id) ? anchorTrack.id : null,
+          completedIds.filter((id) => !isLocalTrack(id)),
+          !isLocalTrack(last.id) ? last.id : null,
+        );
+        if (!seeds.length) break;
+        const settled = await Promise.allSettled(seeds.map((id) => call("data:related", id)));
+        if (gen !== rebuild) return;
+        const seedLists = settled
+          .filter((r): r is PromiseFulfilledResult<Track[]> => r.status === "fulfilled")
+          .map((r) => r.value.filter(playable));
+        if (!seedLists.length) break;
+        const qNow = get().queue;
+        const tail = qNow.slice(-200);
+        const recentIds = new Set<number>([...tail.map((t) => t.id), ...recentPlayedIds]);
+        const recentTitleKeys = new Set<string>(tail.map((t) => normalizeTrackKey(t.artist, t.title)).filter(Boolean));
+        const tailArtists = qNow.slice(-4).map(artistKey);
+        const picks = rankAutopilotCandidates(seedLists, {
+          recentIds,
+          recentTitleKeys,
+          tailArtists,
+          skippedArtists,
+          keyOf: artistKey,
+          anchorDurationMs: anchorTrack?.durationMs,
+          anchorAltered: anchorTrack ? isAlteredVersion(anchorTrack.title) : false,
+        });
+        const from = get().queue.length;
+        if (!append(picks)) break;
+        if (get().autoFrom < 0) set({ autoFrom: from });
       }
-      if (!useSettings.getState().prefs.autopilot) break;
-      const last = s.queue[s.queue.length - 1];
-      if (!last) break;
-      const related = await call("data:related", last.id);
-      if (gen !== rebuild) return;
-      const recent = new Set(get().queue.slice(-200).map((t) => t.id));
-      const from = get().queue.length;
-      if (!append(related.filter((t) => !recent.has(t.id)))) break;
-      if (get().autoFrom < 0) set({ autoFrom: from });
+    } catch {
+      /* can't grow right now: the queue just ends here */
     }
-  } catch {
-    /* can't grow right now: the queue just ends here */
+  })();
+  activeTopUp = run;
+  try {
+    await run;
   } finally {
-    toppingUp = false;
+    if (activeTopUp === run) activeTopUp = null;
   }
 }
 
@@ -417,6 +491,7 @@ engine.bindEngine({
       engine.play();
       return;
     }
+    recordCompleted(currentTrack(), true);
     void advance(true);
   },
   peekNext: () => {
@@ -449,7 +524,9 @@ engine.bindEngine({
     if (at < 0) at = queue.indexOf(track);
     if (at < 0) at = queue.findIndex((t) => t.id === track.id);
     if (at < 0) return;
+    recordCompleted(queue[index] ?? null, true);
     starts++;
+    trackLoadedInEngine = true;
     const alt = needsSub(track) ? substituteFor(track) : null;
     set({ index: at, error: null, duration: (alt ?? track).durationMs / 1000 });
     usePosition.setState({ position: 0 });
@@ -469,7 +546,7 @@ engine.bindEngine({
 });
 
 subscribeActivity(() => {
-  if (getActivity() !== "hidden") usePosition.setState({ position: engine.currentTime() });
+  if (getActivity() !== "hidden" && trackLoadedInEngine) usePosition.setState({ position: engine.currentTime() });
 });
 
 async function advance(auto: boolean) {
@@ -493,8 +570,13 @@ export const player = {
     if (!target) return;
     if (remote) return remote.playFrom(tracks, index, source);
     rebuild++;
+    engine.clearPrefetch();
+    resetSessionSignals(target);
     if (get().shuffle) {
-      const rest = shuffled(tracks.filter((t, i) => i !== index && playable(t)));
+      const rest = balancedShuffle(
+        tracks.filter((t, i) => i !== index && playable(t)),
+        { keyOf: artistKey, idOf: (t) => t.id, recentIds: new Set(recentPlayedIds) },
+      );
       set({ queue: [target, ...rest], original: [...tracks], pending: [], source, autoFrom: -1 });
       start(0);
       void shuffleWholeList();
@@ -509,7 +591,11 @@ export const player = {
     if (remote) return remote.playFrom(tracks, 0, source, true);
     const gen = ++rebuild;
     set({ shuffle: true });
-    let first = shuffled(tracks.filter(playable))[0];
+    let first = balancedShuffle(tracks.filter(playable), {
+      keyOf: artistKey,
+      idOf: (t) => t.id,
+      recentIds: new Set(recentPlayedIds),
+    })[0];
     try {
       // a whole-list pick when the ids come quickly (a playlist always does; huge likes may take longer)
       const ids = await Promise.race([sourceIds(source), new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
@@ -529,7 +615,10 @@ export const player = {
   },
   jumpTo(index: number) {
     if (remote) return;
-    if (playable(get().queue[index])) start(index);
+    if (playable(get().queue[index])) {
+      recordCompleted(currentTrack(), false);
+      start(index);
+    }
   },
   toggle() {
     if (remote) return remote.toggle();
@@ -541,16 +630,32 @@ export const player = {
   },
   play: () => (remote ? remote.play() : engine.play()),
   pause: () => (remote ? remote.pause() : engine.pause()),
-  next: () => (remote ? remote.next() : void advance(false)),
+  next() {
+    if (remote) return remote.next();
+    const { autoFrom, index } = get();
+    const cur = currentTrack();
+    const pos = currentPlaybackPosition();
+    recordCompleted(cur, false);
+    if (cur && autoFrom >= 0 && index >= autoFrom && pos < 15) {
+      const key = artistKey(cur);
+      if (key) skippedArtists.set(key, (skippedArtists.get(key) ?? 0) + 1);
+    }
+    void advance(false);
+  },
   /** Back to the start if more than 3 s in, otherwise the previous playable track. */
   prev() {
     if (remote) return remote.prev();
     const { index, queue } = get();
-    if (engine.currentTime() > 3) {
+    if (currentPlaybackPosition() > 3) {
       engine.seek(0);
       return;
     }
-    for (let i = index - 1; i >= 0; i--) if (playable(queue[i])) return start(i);
+    for (let i = index - 1; i >= 0; i--) {
+      if (playable(queue[i])) {
+        recordCompleted(currentTrack(), false);
+        return start(i);
+      }
+    }
     engine.seek(0);
   },
   seek(seconds: number) {
@@ -559,7 +664,7 @@ export const player = {
     usePosition.setState({ position: seconds });
   },
   seekBy(delta: number) {
-    player.seek(Math.min(get().duration, Math.max(0, engine.currentTime() + delta)));
+    player.seek(Math.min(get().duration, Math.max(0, currentPlaybackPosition() + delta)));
   },
   setVolume(volume: number) {
     const v = Math.max(0, Math.min(1, volume));
@@ -586,8 +691,12 @@ export const player = {
     const upcoming = s.queue.slice(s.index + 1);
     const keep = upcoming.filter((t) => manual.has(t));
     rebuild++;
+    engine.clearPrefetch();
     if (!s.shuffle) {
-      const rest = shuffled(upcoming.filter((t) => !manual.has(t)));
+      const rest = balancedShuffle(
+        upcoming.filter((t) => !manual.has(t)),
+        { keyOf: artistKey, idOf: (t) => t.id, recentIds: new Set(recentPlayedIds) },
+      );
       set({ shuffle: true, original: s.original ?? s.queue.filter((t) => !manual.has(t)), queue: [...played, ...keep, ...rest], pending: shuffled(s.pending), autoFrom: -1 });
       void shuffleWholeList();
       return;
@@ -607,6 +716,7 @@ export const player = {
   cycleRepeat() {
     if (remote) return;
     const order: RepeatMode[] = ["off", "all", "one"];
+    engine.clearPrefetch();
     set({ repeat: order[(order.indexOf(get().repeat) + 1) % order.length] });
   },
   playNext(track: Track) {
@@ -620,6 +730,7 @@ export const player = {
     let at = index + 1;
     while (at < q.length && manual.has(q[at]!)) at++;
     q.splice(at, 0, item);
+    if (at === index + 1) engine.clearPrefetch();
     set({ queue: q, autoFrom: autoFrom >= at ? autoFrom + 1 : autoFrom });
   },
   addToQueue(track: Track) {
@@ -632,25 +743,34 @@ export const player = {
     const q = [...queue];
     const at = autoFrom >= 0 ? autoFrom : q.length;
     q.splice(at, 0, item);
+    if (at === index + 1) engine.clearPrefetch();
     set({ queue: q, autoFrom: autoFrom >= 0 ? autoFrom + 1 : -1 });
   },
   removeAt(i: number) {
     const { queue, index, autoFrom } = get();
     if (remote || i === index || i < 0 || i >= queue.length) return;
+    if (i === index + 1) engine.clearPrefetch();
     set({ queue: queue.filter((_, k) => k !== i), index: i < index ? index - 1 : index, autoFrom: autoFrom > i ? autoFrom - 1 : autoFrom });
   },
   /** Drag in the queue panel: move upcoming item `from` to `to` (queue indexes). */
   move(from: number, to: number) {
-    const { queue, index } = get();
+    const { queue, index, autoFrom } = get();
     if (remote || from === to || from === index || to <= index) return;
     const q = [...queue];
     const [item] = q.splice(from, 1);
     q.splice(to, 0, item!);
-    set({ queue: q });
+    let nextAutoFrom = autoFrom;
+    if (autoFrom >= 0) {
+      if (from < autoFrom && to >= autoFrom) nextAutoFrom = autoFrom - 1;
+      else if (from >= autoFrom && to < autoFrom) nextAutoFrom = autoFrom + 1;
+    }
+    if (from === index + 1 || to === index + 1) engine.clearPrefetch();
+    set({ queue: q, autoFrom: nextAutoFrom });
   },
   clearUpcoming() {
     if (remote) return;
     rebuild++;
+    engine.clearPrefetch();
     const { queue, index } = get();
     set({ queue: queue.slice(0, index + 1), pending: [], source: { kind: "static" }, autoFrom: -1 });
   },
@@ -716,16 +836,19 @@ export const roomPlayer = {
     rebuild++;
     engine.pause();
     if (!b || b.index < 0) {
+      resetSessionSignals(null);
       set({ queue: [], index: -1, original: null, pending: [], source: { kind: "static" }, autoFrom: -1, status: "idle" });
       engine.stop();
       return;
     }
+    resetSessionSignals(b.queue[b.index] ?? null);
     set({ queue: b.queue, index: b.index, source: b.source, original: b.original, pending: b.pending, autoFrom: b.autoFrom, shuffle: b.shuffle, repeat: b.repeat });
     start(b.index, { autoplay: false, startAt: b.position });
   },
   /** The room's track, from `at` seconds, playing or waiting. */
   load(track: Track, at: number, playing: boolean) {
     rebuild++;
+    resetSessionSignals(null);
     set({ queue: [track], index: -1, original: null, pending: [], source: { kind: "static" }, autoFrom: -1 });
     start(0, { autoplay: playing, startAt: at });
   },

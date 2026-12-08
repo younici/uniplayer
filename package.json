@@ -1,7 +1,7 @@
 {
   "name": "uniplayer",
   "productName": "UniPlayer",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "UniPlayer Music — a SoundCloud desktop music player for Windows, macOS and Linux",
   "author": "younici",

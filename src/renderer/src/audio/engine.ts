@@ -116,6 +116,7 @@ class Deck {
     on("timeupdate", () => {
       events?.time(this.audio.currentTime);
       maybeCrossfade();
+      maybePrefetch();
     });
     this.audio.addEventListener("error", () => {
       if (!this.hls && this.track) void this.recover("offline");
@@ -209,7 +210,13 @@ class Deck {
     this.starting = opts.autoplay;
     this.teardown();
     try {
-      const info = await call("data:stream", this.streamId);
+      let info = consumePrefetched(this.streamId);
+      if (!info && prefetchingId === this.streamId && prefetchPromise) {
+        await prefetchPromise;
+        if (gen !== this.gen) return false;
+        info = consumePrefetched(this.streamId);
+      }
+      if (!info) info = await call("data:stream", this.streamId);
       if (info.protocol === "hls") await loadHls();
       if (gen !== this.gen) return false;
       this.attach(info, opts.startAt ?? 0, opts.autoplay);
@@ -235,6 +242,64 @@ class Deck {
 const decks = [new Deck(), new Deck()] as const;
 let active: Deck = decks[0];
 const other = () => (active === decks[0] ? decks[1] : decks[0]);
+
+// ---- stream prefetching -------------------------------------------------------------------------------------------
+
+const PREFETCH_TTL = 90_000;
+let prefetched: { streamId: number; info: StreamInfo; at: number } | null = null;
+let prefetchingId = 0;
+let prefetchGen = 0;
+let prefetchPromise: Promise<void> | null = null;
+
+/** Drops any cached or in-flight stream prefetch (for example when playback stops or the queue changes). */
+export function clearPrefetch() {
+  prefetchGen++;
+  prefetched = null;
+  prefetchingId = 0;
+  prefetchPromise = null;
+}
+
+function consumePrefetched(streamId: number): StreamInfo | null {
+  if (!prefetched) return null;
+  if (prefetched.streamId !== streamId) {
+    prefetched = null;
+    return null;
+  }
+  const hit = Date.now() - prefetched.at < PREFETCH_TTL ? prefetched.info : null;
+  prefetched = null;
+  return hit;
+}
+
+/** Resolves the upcoming track's signed stream URL near the end of playback so the next transition is gapless. */
+function maybePrefetch() {
+  if (active.audio.paused) return;
+  const duration = active.audio.duration;
+  const remaining = duration - active.audio.currentTime;
+  if (!Number.isFinite(duration) || !Number.isFinite(remaining)) return;
+  if (!(duration > 20 && remaining <= Math.max(15, crossfade + 5) && remaining > crossfade + 1)) return;
+  const next = events?.peekNext();
+  if (!next) return;
+  const id = next.streamId;
+  if (prefetchingId === id) return;
+  if (prefetched && prefetched.streamId === id && Date.now() - prefetched.at < PREFETCH_TTL) return;
+  const gen = ++prefetchGen;
+  prefetchingId = id;
+  prefetchPromise = call("data:stream", id)
+    .then((info) => {
+      if (gen !== prefetchGen) return;
+      prefetched = { streamId: id, info, at: Date.now() };
+      return info.protocol === "hls" ? loadHls().then(() => undefined) : undefined;
+    })
+    .catch(() => {
+      /* prefetching is best-effort; Deck.load fetches normally if it fails */
+    })
+    .finally(() => {
+      if (gen === prefetchGen) {
+        prefetchingId = 0;
+        prefetchPromise = null;
+      }
+    });
+}
 
 // ---- crossfade ----------------------------------------------------------------------------------------------------
 
@@ -306,6 +371,8 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
   endFade();
   preparing = false;
   other().stop();
+  const targetStreamId = opts.streamId ?? track.id;
+  if (prefetched?.streamId !== targetStreamId && prefetchingId !== targetStreamId) clearPrefetch();
   active.level = 1;
   active.applyLevel();
   events?.loading();
@@ -315,6 +382,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
 
 export function stop() {
   endFade();
+  clearPrefetch();
   decks.forEach((d) => d.stop());
 }
 
