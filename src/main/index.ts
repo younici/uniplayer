@@ -103,6 +103,11 @@ const status = async (): Promise<AuthStatus> => (DEMO ? { mode: "session", user:
 const modulesLoadedMs = Math.round(process.uptime() * 1000);
 const memorySaver = prefs().memorySaver;
 if (memorySaver) app.disableHardwareAcceleration();
+// Windows portable builds unpack into %TEMP% (and per-user installs may lack AppContainer ACLs), causing Chromium's
+// AudioServiceSandbox to crash with STATUS_BREAKPOINT (-2147483645) on playback; disable only the audio sandbox on Windows.
+if (process.platform === "win32" && app.isPackaged) {
+  app.commandLine.appendSwitch("disable-features", "AudioServiceSandbox");
+}
 /** the system for a report and the log: Windows 10.0.19045, macOS 15.1, Linux 6.8.0-49-generic */
 const systemName = () => (process.platform === "darwin" ? `macOS ${process.getSystemVersion()}` : process.platform === "linux" ? `Linux ${release()}` : `Windows ${release()}`);
 // the graphics process failing is what leaves an empty window; Chromium retries and then draws without it
