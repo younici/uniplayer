@@ -96,7 +96,7 @@ export async function passwordKeys(password: string, salt: Uint8Array, kdf: Kdf,
   if (salt.length !== 16) throw new Error("salt must be 16 bytes");
   const master = Buffer.from(await argon2(passwordBytes(password), salt, checkKdf(kdf)));
   const hkdf = (info: string) => Buffer.from(hkdfSync("sha256", master, Buffer.alloc(0), Buffer.from(info, "utf8"), 32));
-  const keys = { authKey: hkdf("uni player/v1/auth"), kek: hkdf("uni player/v1/kek") };
+  const keys = { authKey: hkdf("sc player/v1/auth"), kek: hkdf("sc player/v1/kek") };
   master.fill(0);
   return keys;
 }
