@@ -11,7 +11,7 @@ import { PaperButton } from "../ui/Buttons";
 import { Row, Section } from "./Controls";
 
 /**
- * Settings → Account → sc player account and sync: likes, own playlists and lyrics the same on every device. Signed
+ * Settings → Account → uni player account and sync: likes, own playlists and lyrics the same on every device. Signed
  * out, the transfer key still syncs (as the backup did); an account replaces it with a login and a password, and the
  * key becomes its recovery code, which signing up makes the person write down (two groups typed back).
  */

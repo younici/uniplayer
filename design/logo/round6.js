@@ -61,7 +61,7 @@ document.getElementById("grid").innerHTML = CONCEPTS.map(
     <div class="stage">${big()}</div>
     <div class="sizes">${big().replace("<svg ", '<svg width="64" height="64" ')}${small().replace("<svg ", '<svg width="32" height="32" ')}${small().replace("<svg ", '<svg width="16" height="16" ')}<span class="lbl">dark</span></div>
     <div class="sizes light">${big().replace("<svg ", '<svg width="64" height="64" ')}${small().replace("<svg ", '<svg width="32" height="32" ')}${small().replace("<svg ", '<svg width="16" height="16" ')}<span class="lbl">light</span></div>
-    <div class="meta"><b>${name}<span>${k}</span></b><p>${text}</p><div class="word">${small()}sc player</div></div>
+    <div class="meta"><b>${name}<span>${k}</span></b><p>${text}</p><div class="word">${small()}uni player</div></div>
   </div>`,
 ).join("");
 document.fonts.ready.then(() => (window.__ready = true));

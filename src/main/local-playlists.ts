@@ -165,7 +165,7 @@ export function importLocal(text: string): number {
     throw new ScError("unknown", "This isn't a playlists file from UniPlayer");
   }
   const d = data as { app?: unknown; kind?: unknown; playlists?: unknown };
-  if ((d.app !== "UniPlayer" && d.app !== "sc player") || d.kind !== "playlists" || !Array.isArray(d.playlists)) throw new ScError("unknown", "This isn't a playlists file from UniPlayer");
+  if ((d.app !== "UniPlayer" && d.app !== "uni player") || d.kind !== "playlists" || !Array.isArray(d.playlists)) throw new ScError("unknown", "This isn't a playlists file from UniPlayer");
   const have = new Set(lists().map((l) => key(l.title, l.items)));
   const added: LocalList[] = [];
   for (const raw of d.playlists.slice(0, 1000) as Record<string, unknown>[]) {

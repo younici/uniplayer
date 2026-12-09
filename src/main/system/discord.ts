@@ -5,8 +5,8 @@ import { artwork, isLocalTrack } from "@shared/types";
 import { log } from "./log";
 
 /**
- * "Listening to sc player" on the Discord profile (Settings → Notifications): the track, artist, cover and time, sent
- * to the Discord app on this computer over its local pipe — nothing goes through sc player's server. Discord closed or
+ * "Listening to uni player" on the Discord profile (Settings → Notifications): the track, artist, cover and time, sent
+ * to the Discord app on this computer over its local pipe — nothing goes through uni player's server. Discord closed or
  * started later: tried again every 15 s, quietly. Paused or stopped: the status is cleared, as music apps do.
  */
 const CLIENT_ID = "1565037878671843408";

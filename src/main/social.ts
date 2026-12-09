@@ -14,7 +14,7 @@ import { appIcon, showWindow } from "./system/tray";
 import { send } from "./windows/main-window";
 
 /**
- * sc player's own server (server/README.md): the messenger, the workshop, the user count. The address comes with the
+ * uni player's own server (server/README.md): the messenger, the workshop, the user count. The address comes with the
  * build (server.local.json); in development SC_API may point at a local one. The device's secret is kept encrypted;
  * the page never sees it or the server's address beyond picture links.
  */
@@ -326,7 +326,7 @@ function invitePopup(inv: RoomInvite) {
   n.show();
 }
 
-// ---- what sc player is playing --------------------------------------------------------------------------------------
+// ---- what uni player is playing --------------------------------------------------------------------------------------
 
 /** A track played for a while: its id to the server, anonymously (no device secret goes with it). */
 export async function listened(trackId: number) {
@@ -680,7 +680,7 @@ export async function subDisconnect(): Promise<SubscriptionStatus> {
 
 // ---- start --------------------------------------------------------------------------------------------------------
 
-/** "Still on", every 5 minutes while the app runs (Count me as a user): how many people use sc player at once. */
+/** "Still on", every 5 minutes while the app runs (Count me as a user): how many people use uni player at once. */
 function stillOn() {
   if (!counted()) return;
   void api("POST", "/v1/online", { body: { install: loc().install }, auth: false, timeout: 10_000 }).catch(() => undefined);

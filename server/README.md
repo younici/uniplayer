@@ -1,4 +1,4 @@
-# sc player server
+# uni player server
 
 One small VPS runs everything the app needs from its own side:
 

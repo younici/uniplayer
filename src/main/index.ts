@@ -53,12 +53,12 @@ let quitting = false;
 let playerInfo: PlayerInfo = { track: null, playing: false };
 const command = (c: PlayerCommand) => send(main, "player:command", c);
 
-// The app was called "sc player" and "sky player" before: move its data (settings, sign-in) to the new folder once. If
+// The app was called "uni player" and "sky player" before: move its data (settings, sign-in) to the new folder once. If
 // the new folder already exists without settings (a first start that couldn't move the old one), it is set aside, not deleted.
 {
   const current = app.getPath("userData");
   const has = (dir: string) => existsSync(join(dir, "settings.json"));
-  for (const prev of ["sc player", "sky player"]) {
+  for (const prev of ["uni player", "sky player"]) {
     const old = join(app.getPath("appData"), prev);
     if (old !== current && has(old) && !has(current)) {
       try {

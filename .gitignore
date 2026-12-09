@@ -33,3 +33,7 @@ server/tg-bot
 server/docker-compose.yml
 
 app-builds/
+
+.agents
+
+promo-video

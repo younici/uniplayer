@@ -142,7 +142,7 @@ export default function StudioPlayerBar() {
   const setFullTab = useUi((s) => s.setFullTab);
   const canSend = useSocial((s) => !!s.status?.profile);
   const openSend = useSocial((s) => s.openSend);
-  // listening rooms: with sc player's server in this build
+  // listening rooms: with uni player's server in this build
   const rooms = useSocial((s) => !!s.status?.available);
   const inRoom = useRoom((s) => !!s.room);
   const roomMember = useRoom((s) => !!s.room && s.room.host !== s.me);

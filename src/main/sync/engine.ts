@@ -137,7 +137,7 @@ export interface Answer {
   headers: Headers;
 }
 
-/** A request to sc player's server; any HTTP status comes back (the caller decides), no answer throws Offline. */
+/** A request to uni player's server; any HTTP status comes back (the caller decides), no answer throws Offline. */
 export async function request(method: string, path: string, o: { json?: unknown; raw?: Buffer; headers?: Record<string, string>; binary?: boolean; timeout?: number } = {}): Promise<Answer> {
   const base = serverBase();
   if (!base) throw new Offline("no server in this build");
@@ -192,7 +192,7 @@ export function vaultEntry(name: string, field: string, key: string): "live" | "
 /** A playlist copied from this SoundCloud playlist is (or was, deleted since) in the vault. */
 export const vaultHasPlaylistFrom = (from: string) => Object.values(state().docs).some((d) => d.name.startsWith("pl:") && (d.server ?? d.shadow)?.from === from);
 
-/** Signed in to an sc player account on this computer (the import needs one). */
+/** Signed in to an uni player account on this computer (the import needs one). */
 export const accountReady = () => !!state().account && !!getSecret("accountSession");
 
 export function syncStatus(): SyncStatus {

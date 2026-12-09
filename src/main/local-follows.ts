@@ -4,7 +4,7 @@ import type { FollowShape } from "./sync/docs";
 import { JsonFile } from "./store/json-file";
 
 /**
- * Artists the person follows, kept in sc player (follows.json) and synced to their other devices: filled from
+ * Artists the person follows, kept in uni player (follows.json) and synced to their other devices: filled from
  * SoundCloud by the account import (main/sync/sc-import), so the phone knows them without a SoundCloud sign-in. The
  * PC's "Subscriptions" page still reads SoundCloud for now; this list is what the phone shows.
  */

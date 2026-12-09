@@ -1,10 +1,10 @@
 /**
- * Moving a SoundCloud library into the sc player account (design §11): track likes, own playlists, albums and
+ * Moving a SoundCloud library into the uni player account (design §11): track likes, own playlists, albums and
  * playlists liked from others, followed artists. Pure: SoundCloud (`source`), where things go (`sink`) and what was
  * imported before (`memory`) come in, so it is tested without SoundCloud or Electron (main/sync/sc-import runs it).
  *
  * Additive only. An item goes in when this computer never imported it for this SoundCloud account (`memory.seen`) and
- * the vault never had it, not even as a tombstone (`sink.has…`): what the person removed in sc player stays removed,
+ * the vault never had it, not even as a tombstone (`sink.has…`): what the person removed in uni player stays removed,
  * on every device. SoundCloud lists likes newest first, so a later run stops at the first page with nothing new.
  * Gentle on SoundCloud: one request at a time with a pause between, waiting on 429, stopping on its bot check.
  */
@@ -38,7 +38,7 @@ export interface ScSource {
   followings(cursor: string | null): Promise<ScPage<ScUser>>;
 }
 
-/** Where things go, and whether sc player has (or had) them. */
+/** Where things go, and whether uni player has (or had) them. */
 export interface Sink {
   hasLike(id: number): boolean;
   /** newest first; `now` is the time of the first */

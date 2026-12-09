@@ -64,9 +64,9 @@ export interface AppInfo {
   portable: boolean;
   packaged: boolean;
   logsDir: string;
-  /** the build carries sc player's own proxy */
+  /** the build carries uni player's own proxy */
   builtinProxy: boolean;
-  /** in the "auto" proxy mode: SoundCloud goes over the user's own connection or through sc player's proxy */
+  /** in the "auto" proxy mode: SoundCloud goes over the user's own connection or through uni player's proxy */
   proxyRoute: "own" | "ours" | null;
   /** this run started without the graphics card (Memory saver as it was at start) */
   memorySaver: boolean;
@@ -128,7 +128,7 @@ export interface Prefs {
   notifications: boolean;
   /** a small card with the cover, title and artist in a corner of the screen for a few seconds on a track change */
   trackPopup: boolean;
-  /** "Listening to sc player" with the track on the Discord profile (the Discord app on this computer) */
+  /** "Listening to uni player" with the track on the Discord profile (the Discord app on this computer) */
   discordPresence: boolean;
   /** the night design's clouds drifting behind the window */
   skyClouds: boolean;
@@ -156,16 +156,16 @@ export interface Prefs {
   substituteTolerance: number;
   /** tracks the user told not to substitute */
   noSubstitute: number[];
-  /** proxy: system settings, none, an address (for everything), or sc player's own (SoundCloud only) */
+  /** proxy: system settings, none, an address (for everything), or uni player's own (SoundCloud only) */
   proxy: { mode: "auto" | "system" | "direct" | "custom" | "builtin"; url: string; username: string; v?: number };
   look: Look;
   /** the full screen player's spectrum */
   spectrum: SpectrumLook;
   /** a pop-up when a friend sends a track while the window isn't in front */
   socialPopups: boolean;
-  /** once a day: an anonymous "one more app is running" to sc player's server (a random install id + the version) */
+  /** once a day: an anonymous "one more app is running" to uni player's server (a random install id + the version) */
   countMe: boolean;
-  /** tracks played for a while go to sc player's server for everyone's "Listening on sc player" — the id only */
+  /** tracks played for a while go to uni player's server for everyone's "Listening on uni player" — the id only */
   shareListening: boolean;
   /** plain words (no times anywhere) are matched to the song on this computer (Whisper; the model is downloaded once) */
   autoSyncLyrics: boolean;
@@ -449,12 +449,12 @@ export interface InvokeMap {
   "update:download": () => void;
   "update:install": () => void;
 
-  /** sc player's own server: the messenger (friend codes, tracks only) */
+  /** uni player's own server: the messenger (friend codes, tracks only) */
   "social:status": () => SocialStatus;
   /** "Get my code": a new profile on the server with this name */
   "social:join": (name: string) => SocialStatus;
   "social:profile": (patch: { name?: string; shareNow?: boolean }) => SocialStatus;
-  /** the link that adds me as a friend (a page on sc player's server that opens the app); "" without a code */
+  /** the link that adds me as a friend (a page on uni player's server that opens the app); "" without a code */
   "social:inviteLink": () => string;
   /** forget the profile here and on the server (friends, tracks, themes) */
   "social:leave": () => SocialStatus;
@@ -479,7 +479,7 @@ export interface InvokeMap {
   "social:poll": () => void;
   /** a track played for a while (sent anonymously when "Share what I play" is on) */
   "social:listened": (trackId: number) => void;
-  /** what was played in sc player lately: SoundCloud ids, newest first */
+  /** what was played in uni player lately: SoundCloud ids, newest first */
   "social:listening": () => { id: number; at: number; plays: number }[];
   /** listening rooms (main/rooms.ts): the state now (after a reload of the page) */
   "room:state": () => RoomState;

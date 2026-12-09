@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, ran
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 /**
- * The keys and the sealing of sc player accounts and sync (design: "sc player — аккаунты и синхронизация", §4). Pure
+ * The keys and the sealing of uni player accounts and sync (design: "uni player — аккаунты и синхронизация", §4). Pure
  * Node crypto with no Electron in it, so the tests and the test vectors (server/api/test/vectors.json) run on this very
  * code. Argon2id is passed in: Electron's BoringSSL has none (main/sync/argon2 brings a WASM one), Node 24 has it.
  *
@@ -96,7 +96,7 @@ export async function passwordKeys(password: string, salt: Uint8Array, kdf: Kdf,
   if (salt.length !== 16) throw new Error("salt must be 16 bytes");
   const master = Buffer.from(await argon2(passwordBytes(password), salt, checkKdf(kdf)));
   const hkdf = (info: string) => Buffer.from(hkdfSync("sha256", master, Buffer.alloc(0), Buffer.from(info, "utf8"), 32));
-  const keys = { authKey: hkdf("sc player/v1/auth"), kek: hkdf("sc player/v1/kek") };
+  const keys = { authKey: hkdf("uni player/v1/auth"), kek: hkdf("uni player/v1/kek") };
   master.fill(0);
   return keys;
 }

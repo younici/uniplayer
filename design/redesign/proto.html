@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8" />
-<title>sc player 2.0 — living prototype</title>
+<title>uni player 2.0 — living prototype</title>
 <!--
   The 2.0 redesign as a living prototype (not app code): ?screen=home|full|custom|workshop|inbox|send
   - live:   npx electron design/redesign/proto.cjs <screen>  → plays a track, everything reacts through an AnalyserNode
@@ -580,7 +580,7 @@ const av = (f, cls = "av", live = false) => `<span class="${cls}${live ? " live"
 function shell(active) {
   const nav = (id, icon, label, extra = "") => `<div class="nav ${active === id ? "on" : ""}">${I(icon)}${label}${extra}</div>`;
   return `<div class="tb">
-    <div class="brand"><span class="mark"><i></i></span>sc player</div>
+    <div class="brand"><span class="mark"><i></i></span>uni player</div>
     <div class="hist"><span>${I("back", "ico sm")}</span><span style="opacity:.4">${I("fwd", "ico sm")}</span></div>
     <div class="search glass">${I("search", "ico sm")}Search tracks, artists, playlists<kbd>Ctrl K</kbd></div>
     <div class="right">
@@ -707,7 +707,7 @@ function inbox() {
 const THEMES = [
   { name: "og · night sky", by: "skythemontage", c: "#cfc7e6", kind: "IMAGE", acc: "#f2dc1a", ink: "#ece7ff", glass: "rgba(12,8,24,0.6)",
     bg: "url(../../../sc-media/public/textures/stipple-night.webp) center / cover, #07050d", likes: "3.4k", dl: "21.7k", off: true },
-  { name: "Liquid", by: "sc player", c: "#e0705f", kind: "LIQUID", acc: "#e0705f", ink: "#ececef", glass: "rgba(14,14,17,0.6)",
+  { name: "Liquid", by: "uni player", c: "#e0705f", kind: "LIQUID", acc: "#e0705f", ink: "#ececef", glass: "rgba(14,14,17,0.6)",
     bg: "radial-gradient(60% 70% at 25% 30%, #5a2a26, transparent 70%), radial-gradient(50% 60% at 80% 25%, #3a2350, transparent 70%), #0b0a0c", likes: "5.1k", dl: "48.1k", off: true },
   { name: "Paper", by: "mira", c: "#d9a28f", kind: "LIGHT", acc: "#c4552c", ink: "#2a2420", glass: "rgba(255,255,255,0.65)",
     bg: "linear-gradient(180deg, #f3eee6, #e4ddd1)", likes: "1.9k", dl: "9.8k" },

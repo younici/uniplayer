@@ -8,7 +8,7 @@ import { accountInfo, request, setAccount, syncNow, type Answer } from "./engine
 import { maybeImport } from "./sc-import";
 
 /**
- * sc player accounts on this computer (design §5–7): a login and a password instead of the 32-letter key. The
+ * uni player accounts on this computer (design §5–7): a login and a password instead of the 32-letter key. The
  * password runs through Argon2id here and never leaves; the server gets one derived key (to check) and keeps the data
  * key wrapped with the other. The recovery code is today's transfer key, and making it is part of signing up: the
  * page doesn't let anyone through until two groups of it are typed back.

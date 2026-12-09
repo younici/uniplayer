@@ -35,7 +35,20 @@ export default function Footer() {
             ))}
           </ul>
         </div>
-        <p className="caption-5 text-muted">{t.footer.unofficial}</p>
+        <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <p className="caption-5 text-muted">{t.footer.unofficial}</p>
+          <p className="shrink-0 caption-5 text-muted">
+            forked and modified by{" "}
+            <a
+              href="https://younici.com"
+              target="_blank"
+              rel="noreferrer"
+              className="text-ink underline decoration-line-strong underline-offset-4 transition duration-300 ease-out-soft hover:decoration-ink"
+            >
+              younici
+            </a>
+          </p>
+        </div>
       </div>
     </footer>
   );

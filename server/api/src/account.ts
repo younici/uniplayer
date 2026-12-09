@@ -7,7 +7,7 @@ import { fail, limit, readJson, send, text } from "./http.ts";
 import { accountOfVault, makeVault, sessionOf, sha } from "./vault.ts";
 
 /**
- * sc player accounts (design §5–6): a login and a password, no e-mail or phone. The password never reaches the
+ * uni player accounts (design §5–6): a login and a password, no e-mail or phone. The password never reaches the
  * server: the device runs Argon2id on it and sends `authKey`, one of two keys it gives; the server keeps only an
  * HMAC of that under a pepper from .env (not in the database). The other key stays on the device and unwraps the data
  * key, which the server keeps wrapped. Forgetting the password leaves the recovery code (= the transfer key), whose

@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8" />
-<title>sc player 2.0 — redesign mockups</title>
+<title>uni player 2.0 — redesign mockups</title>
 <!-- Mockups of the 2.0 redesign, rendered to PNG by render.cjs: ?v=a|b|c &screen=home|full. Made-up tracks and
      generated covers only. Fonts from the app's own @fontsource packages. -->
 <link rel="stylesheet" href="../../node_modules/@fontsource/onest/400.css" />
@@ -295,7 +295,7 @@ function home() {
       <div class="right">${I.lyrics}${I.queue}${I.vol}<div class="vol"></div>${I.full}</div>
     </footer>`;
   return `<div class="app">${aura(NOW)}<div class="grain"></div>
-    <div class="titlebar"><div class="name"><span class="logo"><i></i></span>sc player</div><div class="wc"><span>—</span><span>☐</span><span>✕</span></div></div>
+    <div class="titlebar"><div class="name"><span class="logo"><i></i></span>uni player</div><div class="wc"><span>—</span><span>☐</span><span>✕</span></div></div>
     ${side}<main class="main">${body}</main>${bar}</div>`;
 }
 
@@ -310,7 +310,7 @@ function full() {
     </div>`;
   const [t, s] = TRACKS[NOW % TRACKS.length];
   return `<div class="full">${field}<div class="shade"></div><div class="grain" style="opacity:.09"></div>
-    <div class="tb"><span class="logo"><i></i></span>sc player<div class="x"><span>—</span><span>☐</span><span>✕</span></div></div>
+    <div class="tb"><span class="logo"><i></i></span>uni player<div class="x"><span>—</span><span>☐</span><span>✕</span></div></div>
     <div class="stage">
       <div class="left">
         <div class="bigcv" style="${cover(NOW)}"></div>

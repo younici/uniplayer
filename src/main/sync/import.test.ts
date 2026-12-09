@@ -34,7 +34,7 @@ function fakeSc(o: { likes: number; own: number; liked: number; follows: number;
   return { source, state };
 }
 
-/** sc player as the import sees it: what it has (live) and had (tombstones), and what was added. */
+/** uni player as the import sees it: what it has (live) and had (tombstones), and what was added. */
 function fakeSink() {
   const s = { created: [] as [string, number][], likes: [] as number[], own: new Map<string, number>(), saved: new Set<string>(), follows: new Set<number>(), gone: new Set<string>() };
   const sink: Sink = {
@@ -82,7 +82,7 @@ test("own playlists keep SoundCloud's order in lists that show the newest first"
   assert.ok(s.created.every(([, t], i) => i === 0 || s.created[i - 1]![1] - t === 1000));
 });
 
-test("what the person removed in sc player doesn't come back, even on another computer (a new memory)", async () => {
+test("what the person removed in uni player doesn't come back, even on another computer (a new memory)", async () => {
   const sc = fakeSc({ likes: 10, own: 2, liked: 2, follows: 2 });
   const { sink, s } = fakeSink();
   for (const g of ["t1010", "p500", "s900", "f70000"]) s.gone.add(g);

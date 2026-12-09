@@ -135,7 +135,7 @@ export interface LyricWord {
 
 /**
  * "own": words the user typed or pasted for this track (kept on this computer); "community": someone's timed words,
- * approved by the moderator on sc player's server
+ * approved by the moderator on uni player's server
  */
 export type LyricsSource = "lrclib" | "betterlyrics" | "unison" | "own" | "community";
 
@@ -145,7 +145,7 @@ export type SteamWallpaper =
   | { found: false; id: string; reason: "link" | "missing" | "not-video" };
 
 /**
- * Sync of likes, own playlists and lyrics between devices (main/sync): through an sc player account, or (without one)
+ * Sync of likes, own playlists and lyrics between devices (main/sync): through an uni player account, or (without one)
  * the transfer key, which is also the account's recovery code.
  */
 export interface SyncStatus {
@@ -171,7 +171,7 @@ export interface SyncStatus {
   scImport: ScImportStatus | null;
 }
 
-/** The SoundCloud → sc player import (main/sync/sc-import): what it added so far and where it is. */
+/** The SoundCloud → uni player import (main/sync/sc-import): what it added so far and where it is. */
 export interface ScImportStatus {
   state: "running" | "done" | "stopped";
   /** the SoundCloud account it imports */

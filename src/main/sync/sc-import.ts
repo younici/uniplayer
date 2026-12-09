@@ -11,7 +11,7 @@ import { accountReady, setImportStatus, syncNow, vaultEntry, vaultHasPlaylistFro
 import { ImportStopped, newMemory, runImport, type Memory, type Sink } from "./import-core";
 
 /**
- * The SoundCloud library moves into the sc player account by itself (design §11, automatic): whenever this computer
+ * The SoundCloud library moves into the uni player account by itself (design §11, automatic): whenever this computer
  * is signed in to both — right after either sign-in, at start, and every 6 hours while both stay — the import runs in
  * the background (main/sync/import-core) and sync carries the result to the other devices. Settings → Account shows
  * its progress. Nothing here asks SoundCloud for more than reading the person's own library.
@@ -41,7 +41,7 @@ let provider: MusicProvider | null = null;
 let scSignedIn: () => boolean = () => false;
 let running: Promise<void> | null = null;
 
-/** sc player has it, had it (a tombstone: removed somewhere), or the person hid it from SoundCloud's list here. */
+/** uni player has it, had it (a tombstone: removed somewhere), or the person hid it from SoundCloud's list here. */
 const sink: Sink = {
   hasLike: (id) => {
     const l = likesData();

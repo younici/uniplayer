@@ -1,7 +1,7 @@
 /**
  * The latest UniPlayer release, read from GitHub's public API in the browser. One request lists recent releases: the
  * newest published one gives the download links, and the asset counters of all of them give the download total. The
- * answer is kept in sessionStorage for 10 minutes, so moving around the page or reloading doesn't spend the visitor's
+ * answer is kept in sessionStorage for 1 minute, so moving around the page or reloading doesn't spend the visitor's
  * 60 unauthenticated GitHub requests per hour.
  */
 export const REPO = "younici/uniplayer";
@@ -52,7 +52,7 @@ interface GhRelease {
 }
 
 const CACHE_KEY = "uniplayer-release";
-const CACHE_MS = 10 * 60_000;
+const CACHE_MS = 60_000;
 
 export async function fetchRelease(signal?: AbortSignal): Promise<Release> {
   try {
@@ -63,6 +63,7 @@ export async function fetchRelease(signal?: AbortSignal): Promise<Release> {
   }
   const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, {
     headers: { Accept: "application/vnd.github+json" },
+    cache: "no-cache",
     signal,
   });
   if (!res.ok) throw new Error(`GitHub answered ${res.status}`);

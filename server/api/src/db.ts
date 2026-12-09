@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_recipient ON messages (recipient, id);
 CREATE INDEX IF NOT EXISTS messages_pair ON messages (sender, recipient, id);
--- what sc player is playing, for everyone's home screen: SoundCloud track ids only (the apps read titles and covers from
+-- what uni player is playing, for everyone's home screen: SoundCloud track ids only (the apps read titles and covers from
 -- SoundCloud itself), when last played and how often lately; nothing about who played them
 CREATE TABLE IF NOT EXISTS listening (
   track_id INTEGER PRIMARY KEY,

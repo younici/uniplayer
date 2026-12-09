@@ -4,7 +4,7 @@ import { all, db, one, run, tx, type Row } from "./db.ts";
 import { fail, limit, readBody, readJson, send } from "./http.ts";
 
 /**
- * Two-way sync (design "sc player — аккаунты и синхронизация", §8–9). A vault is a set of documents an app sealed on
+ * Two-way sync (design "uni player — аккаунты и синхронизация", §8–9). A vault is a set of documents an app sealed on
  * its side (likes, a playlist, own lyrics…): the server keeps bytes it can't read, under names it can't read either
  * (an HMAC of the real one). Each write bumps the vault's sequence, and a document's version is the sequence at its
  * write: apps ask for what changed since the version they saw, and write with If-Match, so two devices never silently

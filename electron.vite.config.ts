@@ -51,7 +51,7 @@ function builtinProxy() {
   }
 }
 
-/** sc player's own server (server/README.md): server.local.json next to package.json — { "api": "https://…" }. */
+/** uni player's own server (server/README.md): server.local.json next to package.json — { "api": "https://…" }. */
 function serverApi() {
   try {
     const c = JSON.parse(readFileSync("server.local.json", "utf8")) as Record<string, unknown>;

@@ -159,7 +159,7 @@ function Proxy() {
   const [user, setUser] = useState(proxy.username);
   const [password, setPassword] = useState("");
   const [hasPassword, setHasPassword] = useState(false);
-  // sc player's own proxy is offered only when the build carries one
+  // uni player's own proxy is offered only when the build carries one
   const [builtin, setBuiltin] = useState(false);
   const [route, setRoute] = useState<"own" | "ours" | null>(null);
   useEffect(() => {
@@ -169,7 +169,7 @@ function Proxy() {
       setRoute(i.proxyRoute);
     });
   }, [proxy.mode]);
-  // without sc player's proxy in the build "auto" is just Windows settings
+  // without uni player's proxy in the build "auto" is just Windows settings
   const mode = proxy.mode === "auto" && !builtin ? "system" : proxy.mode;
   const valid = PROXY_RE.test(url.trim());
   const socks = /^socks/i.test(url.trim());

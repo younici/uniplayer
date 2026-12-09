@@ -47,7 +47,7 @@ const en = {
       },
       {
         title: "Listen together",
-        body: "In a listening room everyone hears the same track at the same second, and pause is shared. Send tracks to friends by a short code, no account needed, and see what they play right now.",
+        body: "In a listening room everyone hears the same track at the same second, with shared play, pause and seek. Create a room in one click and share the link so friends can join right away.",
         note: "Listening rooms need a subscription paid with Telegram Stars.",
         alt: "A listening room with friends next to the home screen",
       },
@@ -108,7 +108,7 @@ const en = {
     title: "What leaves your computer",
     items: [
       { title: "Synced data is sealed", body: "Your likes, playlists and lyrics are encrypted on the device. UniPlayer's server stores them but can't read them." },
-      { title: "The messenger keeps little", body: "The server keeps your friend code, the name you type, your friends and the tracks you send. Opening Settings, Messenger lets you delete all of it." },
+      { title: "Workshop stays safe", body: "Online themes store only your chosen colors, panel settings and a Steam Wallpaper Engine link. Custom local images and videos never leave your computer." },
       { title: "Sound stays local", body: "Lyrics timing runs on your computer. Discord status goes to the Discord app over a local connection, not through the server." },
     ],
   },
@@ -188,7 +188,7 @@ const ru: Dict = {
       },
       {
         title: "Слушайте вместе",
-        body: "В комнате все слышат один трек в одну и ту же секунду, пауза общая. Отправляйте друзьям треки по короткому коду без регистрации и смотрите, что они слушают прямо сейчас.",
+        body: "В комнате все слышат один трек в одну и ту же секунду, с общими паузой и перемоткой. Создайте комнату в один клик и поделитесь ссылкой, чтобы друзья сразу подключились.",
         note: "Для комнат нужна подписка, она оплачивается в Telegram Stars.",
         alt: "Комната прослушивания с друзьями рядом с главным экраном",
       },
@@ -249,7 +249,7 @@ const ru: Dict = {
     title: "Что уходит с вашего компьютера",
     items: [
       { title: "Синхронизация зашифрована", body: "Лайки, плейлисты и тексты шифруются на устройстве. Сервер UniPlayer их хранит, но прочитать не может." },
-      { title: "Мессенджер хранит немного", body: "Сервер хранит ваш код, имя, которое вы введёте, друзей и отправленные треки. В Настройки, Мессенджер всё это можно удалить." },
+      { title: "Мастерская безопасна", body: "Онлайн темы хранят только выбранные цвета, настройки панелей и ссылку на Steam Wallpaper Engine. Локальные картинки и видео не покидают ваш компьютер." },
       { title: "Звук остаётся у вас", body: "Разметка текста работает на компьютере. Статус в Discord идёт в приложение Discord по локальному каналу, мимо сервера." },
     ],
   },
@@ -327,7 +327,7 @@ const uk: Dict = {
       },
       {
         title: "Слухайте разом",
-        body: "У кімнаті всі чують один трек в одну секунду, а пауза спільна. Надсилайте друзям треки за коротким кодом без реєстрації та дивіться, що вони слухають зараз.",
+        body: "У кімнаті всі чують один трек в одну секунду, зі спільними паузою та перемоткою. Створіть кімнату в один клік і поділіться посиланням, щоб друзі одразу підключилися.",
         note: "Для кімнат потрібна підписка, вона оплачується через Telegram Stars.",
         alt: "Кімната прослуховування з друзями поруч із головним екраном",
       },
@@ -388,7 +388,7 @@ const uk: Dict = {
     title: "Що виходить із вашого комп'ютера",
     items: [
       { title: "Синхронізація зашифрована", body: "Лайки, плейлисти та тексти шифруються на пристрої. Сервер UniPlayer зберігає їх, але прочитати не може." },
-      { title: "Месенджер зберігає небагато", body: "Сервер тримає ваш код, ім'я, яке ви вкажете, друзів і надіслані треки. У Налаштування, Месенджер усе це можна видалити." },
+      { title: "Майстерня безпечна", body: "Онлайн теми зберігають лише обрані кольори, налаштування панелей і посилання на Steam Wallpaper Engine. Локальні картинки та відео не покидають ваш комп'ютер." },
       { title: "Звук лишається у вас", body: "Розмітка тексту працює на комп'ютері. Статус у Discord іде до програми Discord локальним каналом, повз сервер." },
     ],
   },

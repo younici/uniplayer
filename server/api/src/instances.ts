@@ -7,7 +7,7 @@ import { fail } from "./http.ts";
  * document). Each app sends `X-Instance: <tag>`, a random tag of its own install, with every request that carries the
  * code's secret. Per instance: "now playing", what the app can do (`features`) and room membership; per code, as
  * before: the name, friends, the inbox, message states and room invitations. No header: today's behaviour, so older
- * apps keep working unchanged. The contract: Desktop\sc player notes\x-instance.md.
+ * apps keep working unchanged. The contract: Desktop\uni player notes\x-instance.md.
  */
 
 const MIN = 60_000;

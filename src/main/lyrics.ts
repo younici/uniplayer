@@ -336,7 +336,7 @@ export function mergeOwnLyrics(from: Record<string, { text: string; at: number }
 /** The user's own words for a track, as typed (sent for review from here). */
 export const ownText = (trackId: number) => ownFile().get().byTrack[String(trackId)]?.text ?? null;
 
-// ---- lyrics people made (approved by the moderator, on sc player's server) ----------------------------------------
+// ---- lyrics people made (approved by the moderator, on uni player's server) ----------------------------------------
 
 type Community = (trackId: number) => Promise<{ lrc: string; by: string } | null>;
 let community: Community | null = null;

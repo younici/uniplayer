@@ -1,4 +1,4 @@
-# sc player's server, one name for everything (values from .env via docker-compose):
+# uni player's server, one name for everything (values from .env via docker-compose):
 #  - the proxy: only SoundCloud (site, API, audio, artwork), its bot protection and LRCLIB (lyrics: some mobile
 #    networks stall its answers, so the phone app falls back to the proxy when direct fails) go through; anything
 #    else is refused, so it can't be used as an open proxy;
