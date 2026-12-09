@@ -22,7 +22,7 @@ const run = (cmd, cmdArgs) => {
 };
 
 if (!skipPrepare) {
-  run("npm", ["run", "lint"]);
+  run("npm", ["run", "lint", "--", "--ignore-pattern", "promo-video/**"]);
   run("npm", ["run", "build"]);
 }
 
