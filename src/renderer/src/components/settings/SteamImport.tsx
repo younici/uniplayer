@@ -17,24 +17,33 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
   const toast = useUi((s) => s.showToast);
   const [link, setLink] = useState("");
   const [found, setFound] = useState<SteamWallpaper | null>(null);
+  const [searching, setSearching] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const [original, setOriginal] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
-  const find = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!link.trim()) return;
+  const lookup = async (raw: string) => {
+    const value = raw.trim();
+    if (!value) return;
+    setSearching(true);
     try {
-      setFound(await call("bg:steamFind", link.trim()));
+      setFound(await call("bg:steamFind", value));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSearching(false);
     }
   };
 
-  // subscribed in Steam: looked for again every few seconds until Steam has downloaded it
+  const find = async (e?: FormEvent) => {
+    e?.preventDefault();
+    await lookup(link);
+  };
+
+  // subscribed in Steam (before or after clicking Open in Steam): re-check every few seconds until Steam finishes downloading
   useEffect(() => {
-    if (!waiting || !found || found.found) return;
+    if (!found || found.found || found.reason !== "missing") return;
     const timer = setInterval(() => {
       void call("bg:steamFind", found.id).then((r) => {
         if (r.found || r.reason === "not-video") {
@@ -44,7 +53,7 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
       });
     }, 3000);
     return () => clearInterval(timer);
-  }, [waiting, found]);
+  }, [found]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && progress === null && onClose();
@@ -92,12 +101,18 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
                 setFound(null);
                 setWaiting(false);
               }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData("text").trim();
+                if (pasted && (pasted.includes("steamcommunity.com") || pasted.startsWith("steam://") || /^\d{5,15}$/.test(pasted))) {
+                  setTimeout(() => void lookup(pasted), 0);
+                }
+              }}
               placeholder="https://steamcommunity.com/sharedfiles/filedetails/?id=…"
               aria-label={t.steamLink}
               className="min-w-0 flex-1 px-3 py-2 text-sm text-text placeholder:text-muted/60"
             />
           </label>
-          <button type="submit" disabled={!link.trim() || progress !== null} className="s-btn">
+          <button type="submit" disabled={!link.trim() || searching || progress !== null} className="s-btn">
             {t.steamFind}
           </button>
         </form>

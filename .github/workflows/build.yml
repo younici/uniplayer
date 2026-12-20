@@ -1,18 +1,26 @@
-# UniPlayer for macOS (Apple Silicon + Intel: .dmg, .zip) and Linux (x64: .AppImage, .deb), built on GitHub's
-# machines — nobody here has a Mac. Windows is still built locally (npm run dist). The files come out as the run's
-# artifacts and are attached to the release by hand, with latest-mac.yml and latest-linux.yml (the update check).
+# Build UniPlayer for Windows (nsis + portable .exe), macOS (Apple Silicon + Intel: .dmg, .zip), and Linux (x64:
+# .AppImage, .deb), and automatically publish a GitHub Release when a tag matching `v*` is pushed (or when a
+# `release_tag` is supplied to a manual workflow run).
 #
-# The built-in proxy and the server address are not in git: the repository secrets SC_PROXY_JSON and SC_SERVER_JSON
-# hold proxy.local.json and server.local.json (a build without them simply has neither).
-name: Build macOS and Linux
+# The built-in proxy and server address are injected from repository secrets SC_PROXY_JSON and SC_SERVER_JSON
+# (written to proxy.local.json and server.local.json before building).
+name: Build & Release
 
 on:
   push:
     branches: [main, v2, platforms]
+    tags:
+      - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag (e.g. v3.1.2) to automatically publish a GitHub Release; leave empty for artifacts only"
+        required: false
+        default: ""
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -24,12 +32,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: windows-latest
+            name: windows
           - os: macos-15
             name: macos
           - os: ubuntu-24.04
             name: linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -89,11 +99,40 @@ jobs:
         with:
           name: uniplayer-${{ matrix.name }}
           path: |
+            dist/*.exe
             dist/*.dmg
             dist/*.zip
             dist/*.AppImage
             dist/*.deb
             dist/*.blockmap
+            dist/latest.yml
             dist/latest-*.yml
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: uniplayer-*
+          merge-multiple: true
+          path: release-files
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ls -la release-files
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" release-files/* --repo "$REPO" --title "$TAG" --target "$COMMIT" --generate-notes
+          fi
