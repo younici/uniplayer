@@ -343,9 +343,11 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
           {look.bg === "file" && !isSteamBg && (
             <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
               <p className="text-xs leading-relaxed text-muted">{t.wsSteamOnlyWarning}</p>
-              <button type="button" onClick={() => setSteam(true)} className="paper-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-medium text-text">
-                {t.bgSteam}
-              </button>
+              {window.sky.platform === "win32" && (
+                <button type="button" onClick={() => setSteam(true)} className="paper-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-medium text-text">
+                  {t.bgSteam}
+                </button>
+              )}
             </div>
           )}
           {needsFit && fitting === null && <p className="mt-2 text-xs leading-relaxed text-muted">{t.fitNote(Math.round(bgSize / 1048576))}</p>}
@@ -608,14 +610,16 @@ export default function Workshop() {
           <p className="mt-2 text-sm text-muted">{t.workshopHint}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSteam(true)}
-            className="paper-fill sketch sketch-thin flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm font-medium text-text"
-          >
-            <Icon name="image" size={15} />
-            {t.wsSteamImport}
-          </button>
+          {window.sky.platform === "win32" && (
+            <button
+              type="button"
+              onClick={() => setSteam(true)}
+              className="paper-fill sketch sketch-thin flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm font-medium text-text"
+            >
+              <Icon name="image" size={15} />
+              {t.wsSteamImport}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => (joined ? setPublishing(true) : open("inbox", { name: "inbox" }))}

@@ -27,6 +27,7 @@ export default function Appearance() {
   const set = (patch: Partial<Look>) => setPref("look", { ...useSettings.getState().prefs.look, ...patch });
   const colorLabels = { hue: t.colorHue, saturation: t.colorSaturation, lightness: t.colorLightness, code: t.colorCode };
   const [steam, setSteam] = useState(false);
+  const isWin = window.sky.platform === "win32";
 
   const pick = async () => {
     try {
@@ -50,10 +51,14 @@ export default function Appearance() {
           options={[["liquid", t.bgLiquid], ["cover", t.bgCover], ["file", t.bgFile], ["none", t.bgNone]]}
         />
         {look.bg === "file" && <PaperButton onClick={() => void pick()}>{t.bgChoose}</PaperButton>}
-        <PaperButton onClick={() => setSteam(true)} title={t.steamImport}>
-          {t.bgSteam}
-        </PaperButton>
-        {steam && <SteamImport onClose={() => setSteam(false)} />}
+        {isWin && (
+          <>
+            <PaperButton onClick={() => setSteam(true)} title={t.steamImport}>
+              {t.bgSteam}
+            </PaperButton>
+            {steam && <SteamImport onClose={() => setSteam(false)} />}
+          </>
+        )}
       </Row>
       <Row label={t.bgBlur} hint={`${look.bgBlur} px`}>
         <Slider value={look.bgBlur} min={0} max={40} step={1} onChange={(v) => set({ bgBlur: v })} label={t.bgBlur} />
