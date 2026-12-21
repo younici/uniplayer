@@ -41,7 +41,7 @@ export default function History() {
   }, [client]);
 
   const history: ListeningHistory = q.data ?? {
-    tracks: fallbackTracks.map((tr) => ({ track: tr, at: Date.now() })),
+    tracks: fallbackTracks.map((tr) => ({ track: tr, at: 0 })),
     playlists: [],
     stations: [],
   };

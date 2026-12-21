@@ -35,11 +35,11 @@ export default function ConnectSheet() {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
+      if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  }, [open, setOpen]);
 
   const onlineDevices = state.devices.filter((d) => d.online);
   const remoteActive = state.connected && state.activeDevice !== null && state.selfId !== null && state.activeDevice !== state.selfId;
