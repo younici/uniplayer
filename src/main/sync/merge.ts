@@ -36,6 +36,7 @@ const SCHEMA: Record<string, { maps: string[]; regs: string[] }> = {
   lyrics: { maps: ["byTrack"], regs: [] },
   secrets: { maps: [], regs: ["friend", "scToken"] },
   follows: { maps: ["users"], regs: [] },
+  history: { maps: ["tracks", "playlists", "stations"], regs: [] },
 };
 
 /** `a` wins over `b`: a later stamp, or the same time and the bigger tag. */

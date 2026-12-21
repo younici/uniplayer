@@ -9,12 +9,13 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell, t
 import { PREFS_DEFAULTS, RENDERER_DEFAULTS, type AuthStatus, type InvokeChannel, type InvokeMap, type Look, type PlayerCommand, type PlayerInfo, type RendererState, type Result } from "@shared/ipc";
 import type { MusicProvider, SearchKind } from "@shared/provider";
 import type { RoomOp, SocialTrack } from "@shared/social";
-import type { ImportItem, QueueSource, SyncRequest, Track, LyricsSuggestionState } from "@shared/types";
+import type { ConnectCommand, ConnectPlayback, ImportItem, QueueSource, SyncRequest, Track, LyricsSuggestionState } from "@shared/types";
 import { DemoProvider } from "./demo";
 import * as accounts from "./sync/accounts";
 import { ignoreScToken, initSync, syncNow, syncStatus as dataSyncStatus, useCode } from "./sync/engine";
 import { initScImport, maybeImport } from "./sync/sc-import";
 import { flushFollows } from "./local-follows";
+import { clearHistory, flushLocalHistory, historyData, recordPlaylistHistory, recordStationHistory, recordTrackHistory, seedHistoryFromLegacy } from "./local-history";
 import { flushLocalLikes, savedPlaylists, setPlaylistSaved, visiblePlaylists, withLocalLikes } from "./local-likes";
 import { addDroppedFiles, addLocalFiles, flushLocalTracks, isLocalTrack, localLibrary, removeLocalTrack, serveLocalTracks, showLocalTrack, withLocalTracks } from "./local-tracks";
 import { addLocal, copiesOf, copyLocal, createLocal, deleteLocal, exportLocal, importLocal, flushLocalPlaylists, isLocal, localIds, localPlaylist, localPlaylists, localTracks, MAX_TRACKS, renameLocal, setLocalTracks } from "./local-playlists";
@@ -26,6 +27,7 @@ import { flushAlternatives } from "./soundcloud/alternatives";
 import { m } from "./i18n";
 import { readImport, resolveItem } from "./import/sources";
 import { openVkBookmark, readVk } from "./import/vk";
+import * as connect from "./connect";
 import * as rooms from "./rooms";
 import * as social from "./social";
 import { patchRenderer, prefs, store } from "./store";
@@ -250,6 +252,119 @@ function socialTrack(v: unknown): SocialTrack {
     permalinkUrl: str(t.permalinkUrl, "link"),
     durationMs: typeof t.durationMs === "number" ? Math.max(0, Math.round(t.durationMs)) : 0,
   };
+}
+const finiteNum = (v: unknown, what: string) => (typeof v === "number" && Number.isFinite(v) ? v : bad(what));
+const repeatMode = (v: unknown): "off" | "all" | "one" => (v === "all" || v === "one" ? v : "off");
+const safeHttpsUrl = (v: unknown, maxLen = 500): string => {
+  if (typeof v !== "string" || !v || v.length > maxLen) return "";
+  try {
+    return new URL(v).protocol === "https:" ? v : "";
+  } catch {
+    return "";
+  }
+};
+const safeHttpsOrNull = (v: unknown, maxLen = 500): string | null => safeHttpsUrl(v, maxLen) || null;
+const safeHistoryArtwork = (v: unknown, local: boolean, maxLen = 500): string | null => {
+  if (typeof v !== "string" || !v || v.length > maxLen) return null;
+  if (local && /^sclocal:\/\/cover\/\d+$/.test(v)) return v;
+  return safeHttpsOrNull(v, maxLen);
+};
+function sanitizeTrack(v: unknown, allowLocal: boolean): Track {
+  const t = (typeof v === "object" && v !== null ? v : bad("track")) as Record<string, unknown>;
+  const u = (typeof t.user === "object" && t.user !== null ? t.user : bad("user")) as Record<string, unknown>;
+  const tid = id(t.id);
+  const local = isLocalTrack(tid);
+  if (local && !allowLocal) bad("local track");
+  const playability = t.playability === "preview" || t.playability === "blocked" || t.playability === "drm" ? t.playability : "ok";
+  return {
+    id: tid,
+    title: str(t.title, "title").slice(0, 300),
+    artist: str(t.artist, "artist").slice(0, 200),
+    user: {
+      id: typeof u.id === "number" && Number.isSafeInteger(u.id) && u.id >= 0 ? u.id : 0,
+      username: typeof u.username === "string" ? u.username.slice(0, 200) : "",
+      permalinkUrl: safeHttpsUrl(u.permalinkUrl),
+    },
+    durationMs: typeof t.durationMs === "number" && Number.isFinite(t.durationMs) ? Math.max(0, Math.round(t.durationMs)) : 0,
+    artworkUrl: safeHistoryArtwork(t.artworkUrl, local),
+    waveformUrl: safeHttpsOrNull(t.waveformUrl),
+    permalinkUrl: safeHttpsUrl(t.permalinkUrl),
+    playability,
+  };
+}
+const connectTrack = (v: unknown): Track => sanitizeTrack(v, false);
+const historyTrack = (v: unknown): Track => sanitizeTrack(v, true);
+function connectPlayback(v: unknown): ConnectPlayback {
+  const o = (typeof v === "object" && v !== null ? v : bad("playback")) as Record<string, unknown>;
+  const rawTrack = o.track;
+  const track =
+    rawTrack === null || rawTrack === undefined || isLocalTrack(Number((rawTrack as { id?: unknown })?.id))
+      ? null
+      : connectTrack(rawTrack);
+  const queue = Array.isArray(o.queue)
+    ? o.queue
+        .filter((item) => item && typeof item === "object" && !isLocalTrack(Number((item as { id?: unknown }).id)))
+        .slice(0, 50)
+        .map(connectTrack)
+    : [];
+  const rawIdx = typeof o.index === "number" && Number.isFinite(o.index) ? Math.floor(o.index) : -1;
+  return {
+    track,
+    queue,
+    index: Math.max(-1, Math.min(queue.length - 1, rawIdx)),
+    position: Math.max(0, finiteNum(o.position ?? 0, "position")),
+    playing: o.playing === true,
+    volume: Math.max(0, Math.min(1, finiteNum(o.volume ?? 0.8, "volume"))),
+    muted: o.muted === true,
+    shuffle: o.shuffle === true,
+    repeat: repeatMode(o.repeat),
+    at: typeof o.at === "number" && Number.isFinite(o.at) && o.at >= 0 ? o.at : Date.now(),
+  };
+}
+function connectCommand(v: unknown): ConnectCommand {
+  const o = (typeof v === "object" && v !== null ? v : bad("command")) as Record<string, unknown>;
+  switch (o.op) {
+    case "play":
+    case "pause":
+    case "toggle":
+    case "next":
+    case "prev":
+      return { op: o.op };
+    case "seek":
+      return { op: "seek", position: Math.max(0, finiteNum(o.position, "position")) };
+    case "volume":
+      return {
+        op: "volume",
+        volume: Math.max(0, Math.min(1, finiteNum(o.volume, "volume"))),
+        ...(o.muted !== undefined ? { muted: o.muted === true } : {}),
+      };
+    case "shuffle":
+      return { op: "shuffle", shuffle: o.shuffle === true };
+    case "repeat":
+      return { op: "repeat", repeat: repeatMode(o.repeat) };
+    case "playTrack": {
+      const track = connectTrack(o.track);
+      const queue = Array.isArray(o.queue)
+        ? o.queue
+            .filter((item) => item && typeof item === "object" && !isLocalTrack(Number((item as { id?: unknown }).id)))
+            .slice(0, 50)
+            .map(connectTrack)
+        : undefined;
+      const maxIdx = queue ? Math.max(0, queue.length - 1) : 0;
+      const index = o.index !== undefined ? Math.max(0, Math.min(maxIdx, Math.floor(finiteNum(o.index, "index")))) : undefined;
+      return { op: "playTrack", track, ...(queue ? { queue } : {}), ...(index !== undefined ? { index } : {}) };
+    }
+    case "queueAdd":
+      return { op: "queueAdd", track: connectTrack(o.track), ...(o.next !== undefined ? { next: o.next === true } : {}) };
+    case "transfer":
+      return {
+        op: "transfer",
+        playback: connectPlayback(o.playback),
+        fromDevice: o.fromDevice === null || o.fromDevice === undefined ? null : id(o.fromDevice),
+      };
+    default:
+      return bad("command");
+  }
 }
 /** a queue source from the page: only the fields each kind needs, type-checked */
 function queueSource(v: unknown): QueueSource {
@@ -494,14 +609,30 @@ function registerIpc() {
   const secret = (v: unknown, what: string) => (typeof v === "string" && v.length > 0 && v.length <= 256 ? v : bad(what));
   handle("account:newCode", () => accounts.recoveryCodeForSignUp());
   handle("account:available", (_e, login) => accounts.loginFree(str(login, "login").slice(0, 64)));
-  handle("account:register", (_e, login, password, code) => accounts.register(str(login, "login").slice(0, 64), secret(password, "password"), str(code, "code").slice(0, 80)));
-  handle("account:signIn", (_e, login, password) => accounts.signIn(str(login, "login").slice(0, 64), secret(password, "password")));
-  handle("account:recover", (_e, code, password) => accounts.recover(str(code, "code").slice(0, 80), secret(password, "password")));
+  handle("account:register", async (_e, login, password, code) => {
+    await accounts.register(str(login, "login").slice(0, 64), secret(password, "password"), str(code, "code").slice(0, 80));
+    connect.reconnectConnect();
+  });
+  handle("account:signIn", async (_e, login, password) => {
+    await accounts.signIn(str(login, "login").slice(0, 64), secret(password, "password"));
+    connect.reconnectConnect();
+  });
+  handle("account:recover", async (_e, code, password) => {
+    const login = await accounts.recover(str(code, "code").slice(0, 80), secret(password, "password"));
+    connect.reconnectConnect();
+    return login;
+  });
   handle("account:password", (_e, old, password, others) => accounts.changePassword(secret(old, "password"), secret(password, "password"), others !== false));
   handle("account:devices", () => accounts.devices());
   handle("account:revoke", (_e, sid) => accounts.revoke(sid === null ? null : id(sid)));
-  handle("account:signOut", () => accounts.signOut());
-  handle("account:delete", (_e, password) => accounts.deleteAccount(secret(password, "password")));
+  handle("account:signOut", async () => {
+    await accounts.signOut();
+    connect.reconnectConnect();
+  });
+  handle("account:delete", async (_e, password) => {
+    await accounts.deleteAccount(secret(password, "password"));
+    connect.reconnectConnect();
+  });
   handle("account:saveCode", async (_e, code) => {
     const r = await dialog.showSaveDialog(...((main ? [main] : []) as [BrowserWindow]), {
       defaultPath: join(app.getPath("documents"), "UniPlayer recovery code.txt"),
@@ -587,6 +718,10 @@ ${str(code, "code").slice(0, 80)}
   handle("room:leave", () => rooms.leaveRoom());
   handle("room:do", (_e, op) => rooms.act(roomOp(op)));
   handle("room:history", () => rooms.history());
+  handle("connect:state", () => connect.connectState());
+  handle("connect:push", (_e, playback, claim) => connect.pushConnectState(connectPlayback(playback), claim === true));
+  handle("connect:command", (_e, cmd, targetDevice) => connect.sendConnectCommand(connectCommand(cmd), targetDevice === undefined ? undefined : id(targetDevice)));
+  handle("connect:transfer", (_e, targetDevice) => connect.transferConnect(targetDevice === undefined ? undefined : id(targetDevice)));
   handle("social:recent", () => social.recent());
   handle("ws:list", (_e, sort, page, q, mine) => social.wsList(sort === "top" ? "top" : "new", typeof page === "number" && page >= 0 && page < 1000 ? Math.floor(page) : 0, str(q ?? "", "query").slice(0, 40), mine === true));
   handle("ws:get", (_e, t) => social.wsGet(themeId(t)));
@@ -623,6 +758,33 @@ ${str(code, "code").slice(0, 80)}
   handle("sub:status", () => social.subStatus());
   handle("sub:activate", (_e, token) => social.subActivate(str(token, "token")));
   handle("sub:disconnect", () => social.subDisconnect());
+  handle("history:get", () => historyData());
+  handle("history:recordTrack", (_e, raw) => {
+    recordTrackHistory(historyTrack(raw));
+    send(main, "history:changed", historyData());
+  });
+  handle("history:recordPlaylist", (_e, raw) => {
+    const p = (typeof raw === "object" && raw !== null ? raw : bad("playlist")) as Record<string, unknown>;
+    recordPlaylistHistory({
+      id: str(p.id, "playlist id").slice(0, 80),
+      title: str(p.title ?? "", "title").slice(0, 200),
+      artworkUrl: safeHttpsOrNull(p.artworkUrl),
+      userName: str(p.userName ?? "", "userName").slice(0, 200),
+      trackCount: typeof p.trackCount === "number" && Number.isFinite(p.trackCount) ? Math.max(0, Math.floor(p.trackCount)) : 0,
+      isAlbum: p.isAlbum === true,
+      permalinkUrl: safeHttpsUrl(p.permalinkUrl),
+    });
+    send(main, "history:changed", historyData());
+  });
+  handle("history:recordStation", (_e, raw) => {
+    recordStationHistory(historyTrack(raw));
+    send(main, "history:changed", historyData());
+  });
+  handle("history:clear", (_e, kind) => {
+    const k = kind === "tracks" || kind === "playlists" || kind === "stations" ? kind : "all";
+    clearHistory(k);
+    send(main, "history:changed", historyData());
+  });
   handle("win:minimize", () => main?.minimize());
   handle("win:toggleMaximize", () => {
     if (main?.isMaximized()) main.unmaximize();
@@ -859,6 +1021,7 @@ app.on("before-quit", () => {
   flushLocalPlaylists();
   flushLocalTracks();
   flushLocalLikes();
+  flushLocalHistory();
   flushFollows();
   setDiscordEnabled(false);
 });
@@ -918,6 +1081,7 @@ void app.whenReady().then(async () => {
   serveBackgrounds();
   serveLocalTracks();
   initLocalThemes(() => prefs().look.bgFile);
+  seedHistoryFromLegacy(store().get().renderer.history);
   // backgrounds left over from a change while the old one was still playing
   dropBackgrounds(prefs().look.bgFile);
   registerIpc();
@@ -1027,6 +1191,7 @@ void app.whenReady().then(async () => {
   initSync(() => main, { token: () => auth.token(), adopt: adoptScToken });
   initScImport(sc, signedIn);
   rooms.initRooms(() => main);
+  connect.initConnect(() => main);
   // back in front: the messenger catches up at once
   main.on("focus", () => void social.poll());
 });

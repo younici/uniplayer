@@ -317,3 +317,84 @@ export interface ImportMatch {
   found: Track | null;
   options: Track[];
 }
+
+/** One track entry in the listening history, with the timestamp it was last played. */
+export interface HistoryTrackEntry {
+  track: Track;
+  at: number;
+}
+
+/** One playlist or album entry in the listening history, with the timestamp it was last played. */
+export interface HistoryPlaylistEntry {
+  id: string;
+  title: string;
+  artworkUrl: string | null;
+  userName: string;
+  trackCount: number;
+  isAlbum: boolean;
+  permalinkUrl: string;
+  at: number;
+}
+
+/** One station (radio seed track) entry in the listening history, with the timestamp it was last started. */
+export interface HistoryStationEntry {
+  seed: Track;
+  at: number;
+}
+
+/** Listening history across tracks, playlists/albums, and stations, newest first. */
+export interface ListeningHistory {
+  tracks: HistoryTrackEntry[];
+  playlists: HistoryPlaylistEntry[];
+  stations: HistoryStationEntry[];
+}
+
+/** One device signed into the same UniPlayer account for Spotify Connect–style remote control. */
+export interface ConnectDevice {
+  id: number;
+  name: string;
+  platform: string;
+  online: boolean;
+  lastSeen: number;
+}
+
+/** Synchronized playback snapshot of the currently active Connect device. */
+export interface ConnectPlayback {
+  track: Track | null;
+  queue: Track[];
+  index: number;
+  /** playback position in seconds at timestamp `at` */
+  position: number;
+  playing: boolean;
+  volume: number;
+  muted: boolean;
+  shuffle: boolean;
+  repeat: "off" | "all" | "one";
+  /** server timestamp (ms) when `position` was recorded */
+  at: number;
+}
+
+/** Live Connect hub state delivered over SSE to every signed-in device of the account. */
+export interface ConnectState {
+  connected: boolean;
+  selfId: number | null;
+  activeDevice: number | null;
+  devices: ConnectDevice[];
+  playback: ConnectPlayback | null;
+  now: number;
+}
+
+/** Remote playback control command sent from one device to another. */
+export type ConnectCommand =
+  | { op: "play" }
+  | { op: "pause" }
+  | { op: "toggle" }
+  | { op: "next" }
+  | { op: "prev" }
+  | { op: "seek"; position: number }
+  | { op: "volume"; volume: number; muted?: boolean }
+  | { op: "shuffle"; shuffle: boolean }
+  | { op: "repeat"; repeat: "off" | "all" | "one" }
+  | { op: "playTrack"; track: Track; queue?: Track[]; index?: number }
+  | { op: "queueAdd"; track: Track; next?: boolean }
+  | { op: "transfer"; playback: ConnectPlayback; fromDevice: number | null };

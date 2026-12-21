@@ -990,4 +990,28 @@ export const uk: Dict = {
   wsLimitFreeReached: "Досягнуто безкоштовного ліміту (2 опубліковані теми). Із Преміумом — до 10.",
   wsLimitMaxReached: "Досягнуто ліміту онлайн-тем (10 тем). Видаліть стару тему, щоб опублікувати нову.",
   wsInstallLimitReached: "Досягнуто безкоштовного ліміту завантажень (максимум 2 теми з Майстерні). Із Преміумом — без обмежень.",
+
+  // listening history & sync
+  historyTracks: "Треки",
+  historyPlaylists: "Плейлисти",
+  historyStations: "Станції",
+  historyClear: "Очистити",
+  historyClearConfirm: "Очистити цю історію прослуховування?",
+  historyCleared: "Історію очищено",
+  emptyHistoryPlaylists: "Ви ще не слухали плейлисти",
+  emptyHistoryStations: "Ви ще не запускали станції",
+  syncHistory: "Синхронізувати історію прослуховування",
+  syncHistoryHint: "Одразу надсилати треки, плейлисти та станції на сервер після ввімкнення",
+
+  // connect devices (Spotify Connect–style remote control)
+  connectDevices: "Пристрої",
+  connectThisDevice: "Цей пристрій",
+  connectPlayingOn: (name: string) => `Грає на ${name}`,
+  connectTransferHere: "Перенести сюди",
+  connectPlayHere: "Грає тут",
+  connectOnline: "У мережі",
+  connectNoOtherDevices: "Відкрийте UniPlayer на іншому пристрої з тим самим акаунтом, щоб керувати відтворенням.",
+  connectSignInHint: "Увійдіть в акаунт UniPlayer у Налаштуваннях, щоб керувати музикою між пристроями.",
+  connectFailed: "Не вдалося зв'язатися з іншим пристроєм",
+  connectTransferred: (name: string) => `Відтворення перенесено на ${name}`,
 };

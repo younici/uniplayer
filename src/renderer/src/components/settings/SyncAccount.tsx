@@ -8,7 +8,8 @@ import { ask } from "@/state/dialog";
 import { useNav } from "@/state/nav";
 import { useUi } from "@/state/ui";
 import { PaperButton } from "../ui/Buttons";
-import { Row, Section } from "./Controls";
+import { Row, Section, Toggle } from "./Controls";
+import { useSettings } from "@/state/settings";
 
 /**
  * Settings → Account → uni player account and sync: likes, own playlists and lyrics the same on every device. Signed
@@ -80,6 +81,7 @@ function SoundCloudRow({ s }: { s: SyncStatus }) {
 
 function Home({ s, go, signInAs, justMade, dismiss }: { s: SyncStatus; go: (v: View) => void; signInAs: (login: string) => void; justMade: boolean; dismiss: () => void }) {
   const scOn = useAuth((x) => x.status?.mode === "session");
+  const syncHistory = useSettings((st) => st.prefs.syncHistory);
   const t = useT();
   const toast = useUi((x) => x.showToast);
   const [shown, setShown] = useState(false);
@@ -125,6 +127,16 @@ function Home({ s, go, signInAs, justMade, dismiss }: { s: SyncStatus; go: (v: V
         </Note>
       )}
 
+      <Row label={t.syncHistory} hint={t.syncHistoryHint}>
+        <Toggle
+          on={syncHistory}
+          onChange={(v) => {
+            useSettings.getState().setPref("syncHistory", v);
+            if (v) void call("sync:now");
+          }}
+          label={t.syncHistory}
+        />
+      </Row>
       {s.mode === "account" ? (
         <>
           <Row label={t.accSignedIn(s.login ?? "")} hint={line}>

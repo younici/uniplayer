@@ -1,4 +1,5 @@
 import { diffMap, live, orderOf, placeOrder, SCHEMA_V, spread, type Doc, type Entry, type Map, type Stamp, type Want } from "./merge.ts";
+import { isLocalTrack, type HistoryPlaylistEntry, type HistoryStationEntry, type HistoryTrackEntry, type ListeningHistory } from "../../shared/types.ts";
 
 /**
  * This computer's data as sync documents and back (design §8.4): likes, own playlists, own lyrics and the friend
@@ -204,3 +205,146 @@ export const scTokenFrom = (doc: Doc | null): string | null => {
   const v = (doc?.scToken as Entry | undefined)?.v;
   return typeof v === "string" && v.length >= 8 && v.length <= 4096 ? v : null;
 };
+
+// ---- listening history ---------------------------------------------------------------------------------------------
+
+export type HistoryShape = ListeningHistory;
+
+const playabilityOf = (v: unknown): "ok" | "preview" | "blocked" | "drm" =>
+  v === "ok" || v === "preview" || v === "blocked" || v === "drm" ? v : "ok";
+
+export function historyChanges(d: HistoryShape, shadow: Doc | null, stamp: () => Stamp, first: boolean): Doc {
+  const atMap = new globalThis.Map<string, number>();
+
+  const wantTracks: Record<string, Want> = {};
+  for (const item of d.tracks ?? []) {
+    if (!item?.track || !trackId(String(item.track.id)) || isLocalTrack(item.track.id)) continue;
+    const tid = String(item.track.id);
+    wantTracks[tid] = {
+      on: true,
+      id: item.track.id,
+      title: typeof item.track.title === "string" ? item.track.title.slice(0, 200) : "",
+      artist: typeof item.track.artist === "string" ? item.track.artist.slice(0, 100) : "",
+      userId: Number(item.track.user?.id) || 0,
+      artworkUrl: scArtwork(item.track.artworkUrl),
+      permalinkUrl: typeof item.track.permalinkUrl === "string" && /^https:\/\/soundcloud\.com\//.test(item.track.permalinkUrl) ? item.track.permalinkUrl : "",
+      durationMs: Math.max(0, Number(item.track.durationMs) || 0),
+      playability: playabilityOf(item.track.playability),
+      playedAt: Number(item.at) || Date.now(),
+    };
+    atMap.set(`t${tid}`, hlc(item.at));
+  }
+
+  const wantPlaylists: Record<string, Want> = {};
+  for (const item of d.playlists ?? []) {
+    if (!item || typeof item.id !== "string") continue;
+    const pid = item.id.slice(0, 80);
+    if (!pid) continue;
+    wantPlaylists[pid] = {
+      on: true,
+      id: pid,
+      title: typeof item.title === "string" ? item.title.slice(0, 100) : "",
+      artworkUrl: scArtwork(item.artworkUrl),
+      userName: typeof item.userName === "string" ? item.userName.slice(0, 100) : "",
+      trackCount: Number(item.trackCount) || 0,
+      isAlbum: !!item.isAlbum,
+      permalinkUrl: typeof item.permalinkUrl === "string" && /^https:\/\/soundcloud\.com\//.test(item.permalinkUrl) ? item.permalinkUrl : "",
+      playedAt: Number(item.at) || Date.now(),
+    };
+    atMap.set(`l${pid}`, hlc(item.at));
+  }
+
+  const wantStations: Record<string, Want> = {};
+  for (const item of d.stations ?? []) {
+    if (!item?.seed || !trackId(String(item.seed.id)) || isLocalTrack(item.seed.id)) continue;
+    const sid = String(item.seed.id);
+    wantStations[sid] = {
+      on: true,
+      seed: {
+        id: item.seed.id,
+        title: typeof item.seed.title === "string" ? item.seed.title.slice(0, 200) : "",
+        artist: typeof item.seed.artist === "string" ? item.seed.artist.slice(0, 100) : "",
+        userId: Number(item.seed.user?.id) || 0,
+        artworkUrl: scArtwork(item.seed.artworkUrl),
+        permalinkUrl: typeof item.seed.permalinkUrl === "string" && /^https:\/\/soundcloud\.com\//.test(item.seed.permalinkUrl) ? item.seed.permalinkUrl : "",
+        durationMs: Math.max(0, Number(item.seed.durationMs) || 0),
+        playability: playabilityOf(item.seed.playability),
+      },
+      playedAt: Number(item.at) || Date.now(),
+    };
+    atMap.set(`s${sid}`, hlc(item.at));
+  }
+
+  const firstAt = (p: string) => (first ? (k: string) => atMap.get(p + k) ?? 1000 : undefined);
+
+  return {
+    ...emptyDoc("history", "history"),
+    tracks: diffMap(wantTracks, map(shadow, "tracks"), stamp, { on: false }, firstAt("t")),
+    playlists: diffMap(wantPlaylists, map(shadow, "playlists"), stamp, { on: false }, firstAt("l")),
+    stations: diffMap(wantStations, map(shadow, "stations"), stamp, { on: false }, firstAt("s")),
+  };
+}
+
+export function historyFrom(doc: Doc): HistoryShape {
+  const tracks: HistoryTrackEntry[] = byAt(map(doc, "tracks"))
+    .filter(([k, e]) => trackId(k) && !isLocalTrack(Number(k)) && e.id === Number(k))
+    .map(([, e]) => {
+      const artist = typeof e.artist === "string" ? e.artist : "";
+      return {
+        track: {
+          id: Number(e.id),
+          title: typeof e.title === "string" ? e.title : "",
+          artist,
+          user: { id: Number(e.userId) || 0, username: artist, permalinkUrl: "" },
+          durationMs: Number(e.durationMs) || 0,
+          artworkUrl: scArtwork(e.artworkUrl),
+          waveformUrl: null,
+          permalinkUrl: typeof e.permalinkUrl === "string" ? e.permalinkUrl : "",
+          playability: playabilityOf(e.playability),
+        },
+        at: typeof e.playedAt === "number" ? e.playedAt : ms(e.at),
+      };
+    })
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 300);
+
+  const playlists: HistoryPlaylistEntry[] = byAt(map(doc, "playlists"))
+    .filter(([k, e]) => typeof e.id === "string" && e.id === k)
+    .map(([, e]) => ({
+      id: String(e.id),
+      title: typeof e.title === "string" ? e.title : "",
+      artworkUrl: scArtwork(e.artworkUrl),
+      userName: typeof e.userName === "string" ? e.userName : "",
+      trackCount: Number(e.trackCount) || 0,
+      isAlbum: !!e.isAlbum,
+      permalinkUrl: typeof e.permalinkUrl === "string" ? e.permalinkUrl : "",
+      at: typeof e.playedAt === "number" ? e.playedAt : ms(e.at),
+    }))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 100);
+
+  const stations: HistoryStationEntry[] = byAt(map(doc, "stations"))
+    .filter(([k, e]) => trackId(k) && !isLocalTrack(Number(k)) && (e.seed as { id?: unknown } | undefined)?.id === Number(k))
+    .map(([, e]) => {
+      const seed = e.seed as Record<string, unknown>;
+      const artist = typeof seed.artist === "string" ? seed.artist : "";
+      return {
+        seed: {
+          id: Number(seed.id),
+          title: typeof seed.title === "string" ? seed.title : "",
+          artist,
+          user: { id: Number(seed.userId) || 0, username: artist, permalinkUrl: "" },
+          durationMs: Number(seed.durationMs) || 0,
+          artworkUrl: scArtwork(seed.artworkUrl),
+          waveformUrl: null,
+          permalinkUrl: typeof seed.permalinkUrl === "string" ? seed.permalinkUrl : "",
+          playability: playabilityOf(seed.playability),
+        },
+        at: typeof e.playedAt === "number" ? e.playedAt : ms(e.at),
+      };
+    })
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 100);
+
+  return { tracks, playlists, stations };
+}

@@ -1,4 +1,5 @@
 import CoverRing from "./CoverRing";
+import ConnectSheet from "./ConnectSheet";
 import { useSettings } from "@/state/settings";
 import { useState, type CSSProperties } from "react";
 import { isLocalTrack, artwork, type Track } from "@shared/types";
@@ -6,6 +7,7 @@ import { errorText, useT } from "@/i18n";
 import { duration } from "@/lib/format";
 import { useNav } from "@/state/nav";
 import { call } from "@/lib/sky";
+import { useConnectBar } from "@/lib/useConnectBar";
 import { player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
 import { useRoom, useRoomSheet } from "@/state/room";
 import { useSocial } from "@/state/social";
@@ -18,9 +20,10 @@ import Icon from "../ui/Icon";
 import Waveform from "./Waveform";
 import SleepTimer from "./SleepTimer";
 
-export function Time() {
+export function Time({ override }: { override?: number }) {
   const position = usePosition((s) => s.position);
-  return <span className="w-12 shrink-0 text-right font-type text-xs tabular-nums text-muted">{duration(position * 1000)}</span>;
+  const shown = override !== undefined ? override : position;
+  return <span className="w-12 shrink-0 text-right font-type text-xs tabular-nums text-muted">{duration(shown * 1000)}</span>;
 }
 
 /** "via an upload by …" under a substituted track, and the button that switches to another upload of it. */
@@ -76,16 +79,18 @@ export function AddToPlaylistButton({ track }: { track: Track }) {
   return <IconButton icon="playlistAdd" label={t.addToPlaylist} onClick={() => openPicker(track)} />;
 }
 
-export function PlayButton() {
+export function PlayButton({ active: activeOverride, disabled: disabledOverride, onClick: onClickOverride }: { active?: boolean; disabled?: boolean; onClick?: () => void } = {}) {
   const t = useT();
   const status = usePlayer((s) => s.status);
   const hasTrack = usePlayer((s) => s.index >= 0);
-  const active = status === "playing" || status === "loading";
+  const active = activeOverride !== undefined ? activeOverride : status === "playing" || status === "loading";
+  const disabled = disabledOverride !== undefined ? disabledOverride : !hasTrack;
+  const onClick = onClickOverride ?? player.toggle;
   return (
     <button
       type="button"
-      onClick={player.toggle}
-      disabled={!hasTrack}
+      onClick={onClick}
+      disabled={disabled}
       aria-label={active ? t.pause : t.play}
       title={active ? t.pause : t.play}
       className="sketch sketch-thin marker-fill mx-1 grid h-11 w-11 shrink-0 place-items-center rounded-full transition-transform hover:rotate-6 disabled:opacity-50"
@@ -95,14 +100,12 @@ export function PlayButton() {
   );
 }
 
-function Volume() {
+function Volume({ volume, muted, onSetVolume, onToggleMute }: { volume: number; muted: boolean; onSetVolume: (next: number) => void; onToggleMute: () => void }) {
   const t = useT();
-  const volume = usePlayer((s) => s.volume);
-  const muted = usePlayer((s) => s.muted);
   const shown = muted ? 0 : volume;
   return (
     <div className="flex items-center gap-1">
-      <IconButton icon={muted || volume === 0 ? "mute" : "volume"} label={muted ? t.unmute : t.mute} onClick={player.toggleMute} />
+      <IconButton icon={muted || volume === 0 ? "mute" : "volume"} label={muted ? t.unmute : t.mute} onClick={onToggleMute} />
       <input
         type="range"
         min={0}
@@ -110,8 +113,8 @@ function Volume() {
         step={0.01}
         value={shown}
         aria-label={t.volume}
-        onChange={(e) => player.setVolume(Number(e.target.value))}
-        onWheel={(e) => player.setVolume(volume + (e.deltaY < 0 ? 0.05 : -0.05))}
+        onChange={(e) => onSetVolume(Number(e.target.value))}
+        onWheel={(e) => onSetVolume(volume + (e.deltaY < 0 ? 0.05 : -0.05))}
         className="vol-range w-24"
         style={{ "--fill": `${shown * 100}%` } as CSSProperties}
       />
@@ -122,15 +125,14 @@ function Volume() {
 /** The player along the bottom: what's playing, transport, the waveform seek bar, volume and the queue. */
 export default function PlayerBar() {
   const t = useT();
-  const track = useCurrentTrack();
+  const localTrack = useCurrentTrack();
   // a protected track plays from another upload: its waveform and link
-  const sound = useStreamTrack(track);
-  const substituted = !!track && !!sound && sound.id !== track.id;
+  const sound = useStreamTrack(localTrack);
   const go = useNav((s) => s.go);
-  const repeat = usePlayer((s) => s.repeat);
-  const shuffle = usePlayer((s) => s.shuffle);
+  const localRepeat = usePlayer((s) => s.repeat);
+  const localShuffle = usePlayer((s) => s.shuffle);
   const error = usePlayer((s) => (s.status === "error" ? s.error : null));
-  const durationS = usePlayer((s) => s.duration);
+  const localDurationS = usePlayer((s) => s.duration);
   const queueOpen = useUi((s) => s.queueOpen);
   const toggleQueue = useUi((s) => s.toggleQueue);
   const lyricsOpen = useUi((s) => s.lyricsOpen);
@@ -142,16 +144,74 @@ export default function PlayerBar() {
   const inRoom = useRoom((s) => !!s.room);
   const roomMember = useRoom((s) => !!s.room && s.room.host !== s.me);
 
+  const {
+    connectOpen,
+    setConnectOpen,
+    remoteActive,
+    remoteDevice,
+    remotePlayback,
+    showRemote,
+    shownRemote,
+    remoteDurationS,
+    remotePos,
+    remoteVolume,
+    remoteMuted,
+    sendToRemote,
+    onTransferHere,
+    onToggle,
+    onPrev,
+    onNext,
+    onShuffle,
+    onRepeat,
+    onRemoteSeek,
+    onSetVolume,
+    onToggleMute,
+  } = useConnectBar();
+
+  const track = shownRemote ? shownRemote.track : localTrack;
+  const substituted = !showRemote && !!localTrack && !!sound && sound.id !== localTrack.id;
+  const durationS = showRemote ? remoteDurationS : localDurationS;
+  const repeat = shownRemote ? shownRemote.repeat : localRepeat;
+  const shuffle = shownRemote ? shownRemote.shuffle : localShuffle;
   const repeatLabel = repeat === "off" ? t.repeatOff : repeat === "all" ? t.repeatAll : t.repeatOne;
 
   return (
-    <footer className="panel relative z-30 grid h-[88px] grid-cols-[minmax(220px,300px)_minmax(0,1fr)_minmax(280px,320px)] items-center gap-6 px-4">
-      <MarkerEdge side="top" seed="c" />
+    <>
+      <footer className="panel relative z-30 grid h-[88px] grid-cols-[minmax(220px,300px)_minmax(0,1fr)_minmax(280px,320px)] items-center gap-6 px-4">
+        <MarkerEdge side="top" seed="c" />
+
+      {remoteActive && remoteDevice && (
+        <div className="float-card paper-fill sketch sketch-thin absolute -top-8 right-4 z-40 flex items-center gap-2 rounded-full border border-glow/40 px-3 py-1 font-type text-[11px] text-glow shadow-[0_6px_20px_rgba(0,0,0,0.35)]">
+          <span className={`inline-block h-1.5 w-1.5 rounded-full bg-glow ${remotePlayback?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
+          <button type="button" onClick={() => setConnectOpen(true)} className="max-w-[14rem] truncate hover:underline">
+            {t.connectPlayingOn(remoteDevice.name)}
+          </button>
+          <div className="flex items-center gap-0.5 pl-0.5">
+            <button
+              type="button"
+              onClick={() => sendToRemote({ op: "toggle" })}
+              disabled={!remotePlayback?.track}
+              aria-label={remotePlayback?.playing ? t.pause : t.play}
+              title={remotePlayback?.playing ? t.pause : t.play}
+              className="grid h-5 w-5 place-items-center rounded-full text-glow hover:bg-glow/15 disabled:opacity-40"
+            >
+              <Icon name={remotePlayback?.playing ? "pause" : "play"} size={12} />
+            </button>
+            <button type="button" onClick={() => sendToRemote({ op: "next" })} aria-label={t.next} title={t.next} className="grid h-5 w-5 place-items-center rounded-full text-glow hover:bg-glow/15">
+              <Icon name="next" size={12} />
+            </button>
+          </div>
+          <button type="button" onClick={onTransferHere} className="rounded-full border border-glow/40 px-2 py-px text-[10.5px] font-medium text-glow hover:bg-glow/15">
+            {t.connectTransferHere}
+          </button>
+        </div>
+      )}
+
       {/* now playing */}
       <div className="flex min-w-0 items-center gap-3">
         <div className="relative h-14 w-14 shrink-0">
           {studio && <CoverRing size={56} />}
-          <button type="button" onClick={openFull} disabled={!track} aria-label={t.fullPlayer} title={t.fullPlayer} className="player-cover block h-14 w-14 overflow-hidden rounded-sm bg-[var(--paper)] shadow-[3px_4px_0_rgba(0,0,0,0.35)] enabled:cursor-zoom-in">
+          <button type="button" onClick={openFull} disabled={!track || showRemote} aria-label={t.fullPlayer} title={t.fullPlayer} className="player-cover block h-14 w-14 overflow-hidden rounded-sm bg-[var(--paper)] shadow-[3px_4px_0_rgba(0,0,0,0.35)] enabled:cursor-zoom-in">
             {track?.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
           </button>
         </div>
@@ -176,16 +236,35 @@ export default function PlayerBar() {
       <div className="flex min-w-0 flex-col items-stretch gap-1">
         <div className="flex items-center justify-center gap-2">
           {/* in a listening room: no shuffle or repeat (the host's queue), tracks changed by the host only */}
-          <IconButton icon="shuffle" label={t.shuffle} on={shuffle && !inRoom} aria-pressed={shuffle} onClick={player.toggleShuffle} disabled={inRoom} />
-          <IconButton icon="prev" label={t.previous} onClick={player.prev} disabled={roomMember} />
-          <PlayButton />
-          <IconButton icon="next" label={t.next} onClick={player.next} disabled={roomMember} />
-          <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off" && !inRoom} onClick={player.cycleRepeat} disabled={inRoom} />
+          <IconButton icon="shuffle" label={t.shuffle} on={shuffle && !inRoom} aria-pressed={shuffle} onClick={onShuffle} disabled={inRoom} />
+          <IconButton icon="prev" label={t.previous} onClick={onPrev} disabled={roomMember} />
+          <PlayButton active={showRemote ? !!shownRemote?.playing : undefined} disabled={showRemote ? !shownRemote?.track : undefined} onClick={onToggle} />
+          <IconButton icon="next" label={t.next} onClick={onNext} disabled={roomMember} />
+          <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off" && !inRoom} onClick={onRepeat} disabled={inRoom} />
         </div>
         <div className="flex items-center gap-2">
-          <Time />
+          <Time override={showRemote ? remotePos : undefined} />
           <div className="min-w-0 flex-1">
-            {sound ? <Waveform key={sound.id} track={sound} height={34} /> : <div className="h-[34px]" />}
+            {showRemote ? (
+              <div className="flex h-[34px] items-center">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, remoteDurationS)}
+                  step={0.5}
+                  value={Math.min(remotePos, Math.max(1, remoteDurationS))}
+                  disabled={!shownRemote?.track}
+                  aria-label={t.seek}
+                  onChange={(e) => onRemoteSeek(Number(e.target.value))}
+                  className="vol-range w-full"
+                  style={{ "--fill": `${remoteDurationS > 0 ? Math.min(100, (remotePos / remoteDurationS) * 100) : 0}%` } as CSSProperties}
+                />
+              </div>
+            ) : sound ? (
+              <Waveform key={sound.id} track={sound} height={34} />
+            ) : (
+              <div className="h-[34px]" />
+            )}
           </div>
           <span className="w-12 shrink-0 font-type text-xs tabular-nums text-muted">{duration((durationS || 0) * 1000)}</span>
         </div>
@@ -193,7 +272,7 @@ export default function PlayerBar() {
 
       {/* volume, queue */}
       <div className="flex items-center justify-end gap-2">
-        {error && (
+        {error && !showRemote && (
           <button type="button" onClick={player.retry} title={errorText(t, error)} className="max-w-[9rem] truncate rounded-md px-2 py-1 font-type text-xs text-text hover:bg-[var(--row-hover)]">
             <span className="mr-1 text-blood">✖</span>
             {t.retry}
@@ -201,11 +280,18 @@ export default function PlayerBar() {
         )}
         <SleepTimer />
         {rooms && <IconButton icon="users" label={t.listenTogether} on={inRoom} aria-pressed={inRoom} onClick={() => (inRoom ? !queueOpen && toggleQueue() : useRoomSheet.setState({ open: true }))} />}
-        <Volume />
+        <div className="relative">
+          <IconButton icon="device" label={t.connectDevices} on={remoteActive || connectOpen} aria-pressed={connectOpen} onClick={() => setConnectOpen(!connectOpen)} />
+          {remoteActive && <span aria-hidden="true" className="pointer-events-none absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-glow shadow-[0_0_6px_var(--glow)]" />}
+        </div>
+        <Volume volume={remoteVolume} muted={remoteMuted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
         <IconButton icon="lyrics" label={t.lyrics} on={lyricsOpen} aria-pressed={lyricsOpen} onClick={toggleLyrics} />
         <IconButton icon="queue" label={t.queue} on={queueOpen} aria-pressed={queueOpen} onClick={toggleQueue} />
-        <IconButton icon="expand" label={t.fullPlayer} onClick={openFull} disabled={!track} />
+        <IconButton icon="expand" label={t.fullPlayer} onClick={openFull} disabled={!track || showRemote} />
       </div>
-    </footer>
+
+      </footer>
+      <ConnectSheet />
+    </>
   );
 }

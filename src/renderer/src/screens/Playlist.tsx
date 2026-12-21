@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { artwork, type QueueSource } from "@shared/types";
 import { usePlaylist, usePlaylistTracks } from "@/api/queries";
 import PlaylistEditor from "@/components/playlists/PlaylistEditor";
@@ -17,7 +17,7 @@ import { canEdit, copyPlaylist, deletePlaylist, isLocal, usePlaylistLike } from 
 import { useUi } from "@/state/ui";
 import { useNav } from "@/state/nav";
 import { useSettings } from "@/state/settings";
-import { player } from "@/state/player";
+import { player, usePlayer } from "@/state/player";
 import { room, useRoom } from "@/state/room";
 import { useSocial } from "@/state/social";
 
@@ -51,6 +51,28 @@ export default function Playlist({ id }: { id: string }) {
   // in a listening room, not hosting it: the whole list can be suggested to the host
   const member = useRoom((s) => !!s.room && s.room.host !== s.me);
   const openSendPlaylist = useSocial((s) => s.openSendPlaylist);
+  const playingSource = usePlayer((s) => s.source);
+  const playingIndex = usePlayer((s) => s.index);
+  const isPlayingThis = playingIndex >= 0 && playingSource.kind === "playlist" && playingSource.playlistId === id;
+  const recordedForId = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isPlayingThis) {
+      recordedForId.current = null;
+      return;
+    }
+    if (!p || recordedForId.current === id) return;
+    recordedForId.current = id;
+    void call("history:recordPlaylist", {
+      id: p.id,
+      title: p.title,
+      artworkUrl: p.artworkUrl,
+      userName: p.user.username,
+      trackCount: p.trackCount,
+      isAlbum: p.isAlbum,
+      permalinkUrl: p.permalinkUrl,
+    }).catch(() => undefined);
+  }, [id, p, isPlayingThis]);
 
   const copy = async () => {
     if (!p) return;

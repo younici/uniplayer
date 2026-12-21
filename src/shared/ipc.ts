@@ -1,6 +1,6 @@
 import type { SearchKind } from "./provider";
 import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
-import type { AppErrorInfo, ImportItem, ImportList, ImportMatch, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
+import type { AppErrorInfo, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
  * The one contract between main and renderer. main registers a handler for every InvokeMap channel, preload exposes
@@ -185,6 +185,8 @@ export interface Prefs {
    * liquid background — about 100 MB less. The graphics card is chosen at start, so it takes a restart.
    */
   memorySaver: boolean;
+  /** sync listening history (tracks, playlists, stations) separately to the encrypted vault on playback start */
+  syncHistory: boolean;
 }
 
 export type Language = "auto" | "en" | "ru" | "uk";
@@ -226,6 +228,7 @@ export const PREFS_DEFAULTS: Prefs = {
   localLikes: true,
   language: "auto",
   memorySaver: false,
+  syncHistory: true,
 };
 
 /** Fills in anything missing from stored prefs (new options in a newer version). */
@@ -523,6 +526,17 @@ export interface InvokeMap {
   "sub:status": () => SubscriptionStatus;
   "sub:activate": (token: string) => SubscriptionStatus;
   "sub:disconnect": () => SubscriptionStatus;
+  /** listening history (tracks, playlists, stations) kept locally and synced separately when enabled */
+  "history:get": () => ListeningHistory;
+  "history:recordTrack": (track: Track) => void;
+  "history:recordPlaylist": (playlist: Omit<HistoryPlaylistEntry, "at">) => void;
+  "history:recordStation": (seed: Track) => void;
+  "history:clear": (kind?: "all" | "tracks" | "playlists" | "stations") => void;
+  /** Spotify Connect–style multi-device playback sync and remote control */
+  "connect:state": () => ConnectState;
+  "connect:push": (playback: ConnectPlayback, claim?: boolean) => void;
+  "connect:command": (cmd: ConnectCommand, targetDevice?: number) => void;
+  "connect:transfer": (targetDevice?: number) => void;
 }
 
 export interface EventMap {
@@ -547,6 +561,9 @@ export interface EventMap {
   "social:friendLink": string;
   "room:state": RoomState;
   "lyricsSync:status": LyricsSyncStatus;
+  "history:changed": ListeningHistory;
+  "connect:state": ConnectState;
+  "connect:command": ConnectCommand;
 }
 
 export type InvokeChannel = keyof InvokeMap;
@@ -708,8 +725,17 @@ export const INVOKE_CHANNELS = [
   "update:check",
   "update:download",
   "update:install",
+  "history:get",
+  "history:recordTrack",
+  "history:recordPlaylist",
+  "history:recordStation",
+  "history:clear",
+  "connect:state",
+  "connect:push",
+  "connect:command",
+  "connect:transfer",
 ] as const satisfies readonly InvokeChannel[];
-export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed"] as const satisfies readonly (keyof EventMap)[];
+export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed", "history:changed", "connect:state", "connect:command"] as const satisfies readonly (keyof EventMap)[];
 
 type MissingInvoke = Exclude<InvokeChannel, (typeof INVOKE_CHANNELS)[number]>;
 type MissingEvent = Exclude<keyof EventMap, (typeof EVENT_CHANNELS)[number]>;

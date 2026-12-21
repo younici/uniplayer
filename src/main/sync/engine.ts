@@ -2,17 +2,19 @@ import { createDecipheriv, randomBytes } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { app, net, type BrowserWindow } from "electron";
-import { isLocalTrack, type ScImportStatus, type SyncStatus } from "@shared/types";
+import { isLocalTrack, type ListeningHistory, type ScImportStatus, type SyncStatus, type Track } from "@shared/types";
 import { applyFollows, followsData, onFollowsChange } from "../local-follows";
+import { applyHistory, historyData, onHistoryChange } from "../local-history";
 import { applyLikes, likesData, mergeLikes, onLikesChange } from "../local-likes";
 import { applyPlaylists, importLocal, onPlaylistsChange, playlistsData, renamePlaylistId, type LocalList } from "../local-playlists";
 import { applyOwnLyrics, mergeOwnLyrics, onOwnLyricsChange, ownLyricsData } from "../lyrics";
 import { adoptFriendSecret, friendSecret, serverBase } from "../social";
+import { prefs } from "../store";
 import { getSecret, setSecret } from "../store/secrets";
 import { log } from "../system/log";
 import { send } from "../windows/main-window";
 import { cleanCode, codeKeys, docId, formatCode, newCode, openDoc, sealDoc } from "./crypto";
-import { emptyDoc, followsChanges, followsFrom, friendFrom, likesChanges, likesFrom, listKey, LYRICS_SHARDS, lyricsChanges, lyricsFrom, lyricsShard, playlistChanges, playlistFrom, scTokenFrom, secretsChanges } from "./docs";
+import { emptyDoc, followsChanges, followsFrom, friendFrom, historyChanges, historyFrom, likesChanges, likesFrom, listKey, LYRICS_SHARDS, lyricsChanges, lyricsFrom, lyricsShard, playlistChanges, playlistFrom, scTokenFrom, secretsChanges } from "./docs";
 import { canon, capFor, Clock, gcDoc, mergeDocs, SCHEMA_V, sameContent, stampsOf, TOMB_DAYS, type Doc } from "./merge";
 
 /**
@@ -27,9 +29,10 @@ import { canon, capFor, Clock, gcDoc, mergeDocs, SCHEMA_V, sameContent, stampsOf
  * also the recovery code. People without either get a key with their first like, as the backup did.
  */
 
-const DEBOUNCE_MS = 3000;
-const POLL_MS = 60_000;
-const POLL_HIDDEN_MS = 5 * 60_000;
+const DEBOUNCE_MS = 1500;
+const HISTORY_DEBOUNCE_MS = 400;
+const POLL_MS = 15_000;
+const POLL_HIDDEN_MS = 60_000;
 
 // ---- what this computer remembers ----------------------------------------------------------------------------------
 
@@ -228,7 +231,7 @@ function sessionEnded(why: string) {
 // ---- documents in and out ------------------------------------------------------------------------------------------
 
 /** The kind a name says, for the documents a device may know without having read them. */
-const knownName = (name: string) => name === "likes" || name === "secrets" || name === "follows" || /^pl:local-[0-9a-f]{16}$/.test(name) || /^lyrics:[0-9a-f]$/.test(name);
+const knownName = (name: string) => name === "likes" || name === "secrets" || name === "follows" || name === "history" || /^pl:local-[0-9a-f]{16}$/.test(name) || /^lyrics:[0-9a-f]$/.test(name);
 
 /** A sealed document from the server: its JSON, if it opens and its name (inside) matches the id it was stored under. */
 function readDoc(c: Creds, id: string, b64: string): Doc | null {
@@ -336,7 +339,7 @@ async function foldLegacy(c: Creds, updated: number | null) {
 // ---- one sync ------------------------------------------------------------------------------------------------------
 
 /** Changes here since the last read of each module; a sync applies only to modules that didn't change meanwhile. */
-const dirty = { likes: 0, playlists: 0, lyrics: 0, follows: 0 };
+const dirty = { likes: 0, playlists: 0, lyrics: 0, follows: 0, history: 0 };
 
 interface Plan {
   id: string;
@@ -399,6 +402,11 @@ function plan(c: Creds, clock: Clock): Plan[] {
 
   const follows = followsData();
   add("follows", (shadow) => followsChanges(follows, shadow, stamp, !shadow), "follows");
+
+  if (prefs().syncHistory) {
+    const history = historyData();
+    add("history", (shadow) => historyChanges(history, shadow, stamp, !shadow), "history");
+  }
 
   const tok = scHooks?.token() ?? null;
   const scToken = tok && tok !== ignoredScToken ? tok : null;
@@ -502,6 +510,15 @@ function apply(plans: Plan[], seen: typeof dirty): { likes: number; playlists: n
     if (canon(all) !== canon(followsData())) applyFollows(all);
     settle([followsP]);
   }
+  const historyP = plans.find((p) => p.name === "history");
+  if (historyP && prefs().syncHistory && seen.history === dirty.history) {
+    const all = historyFrom(docOf(historyP));
+    if (canon(historySyncView(all)) !== canon(historySyncView(historyData()))) {
+      applyHistory(all);
+      send(win(), "history:changed", historyData());
+    }
+    settle([historyP]);
+  }
   const secretsP = plans.find((p) => p.name === "secrets");
   if (secretsP) {
     const doc = docOf(secretsP);
@@ -581,22 +598,55 @@ async function run() {
   saveState();
   setStatus({ state: "idle", error: null, signedOut: false, ...(first && (brought.likes || brought.playlists || brought.lyrics) ? { brought } : {}) });
   if (brought.likes || brought.playlists || brought.lyrics || plans.length) send(win(), "sync:changed", null);
-  if (seen.likes !== dirty.likes || seen.playlists !== dirty.playlists || seen.lyrics !== dirty.lyrics || seen.follows !== dirty.follows) again = true;
+  if (seen.likes !== dirty.likes || seen.playlists !== dirty.playlists || seen.lyrics !== dirty.lyrics || seen.follows !== dirty.follows || seen.history !== dirty.history) again = true;
+}
+
+/** Projection of history matching what `historyFrom` keeps so local tracks and extra metadata don't trigger rewrites. */
+function historySyncView(h: ListeningHistory) {
+  const artwork = (v: unknown) => (typeof v === "string" && /^https:\/\/[\w.-]+\.sndcdn\.com\//.test(v) ? v : null);
+  const link = (v: unknown) => (typeof v === "string" && /^https:\/\/soundcloud\.com\//.test(v) ? v : "");
+  const trackView = (t: Track) => ({
+    id: t.id,
+    title: typeof t.title === "string" ? t.title.slice(0, 200) : "",
+    artist: typeof t.artist === "string" ? t.artist.slice(0, 100) : "",
+    userId: Number(t.user?.id) || 0,
+    artworkUrl: artwork(t.artworkUrl),
+    permalinkUrl: link(t.permalinkUrl),
+    durationMs: Math.max(0, Number(t.durationMs) || 0),
+    playability: t.playability,
+  });
+  return {
+    tracks: h.tracks.filter((x) => !isLocalTrack(x.track.id)).map((x) => ({ track: trackView(x.track), at: x.at })),
+    playlists: h.playlists.map((p) => ({
+      id: p.id.slice(0, 80),
+      title: typeof p.title === "string" ? p.title.slice(0, 100) : "",
+      artworkUrl: artwork(p.artworkUrl),
+      userName: typeof p.userName === "string" ? p.userName.slice(0, 100) : "",
+      trackCount: Number(p.trackCount) || 0,
+      isAlbum: !!p.isAlbum,
+      permalinkUrl: link(p.permalinkUrl),
+      at: p.at,
+    })),
+    stations: h.stations.filter((x) => !isLocalTrack(x.seed.id)).map((x) => ({ seed: trackView(x.seed), at: x.at })),
+  };
 }
 
 const hasData = () => {
   const l = likesData();
-  return l.liked.some((x) => !isLocalTrack(x.id)) || !!l.playlists?.length || playlistsData().length > 0 || Object.keys(ownLyricsData()).length > 0;
+  const h = prefs().syncHistory ? historyData() : null;
+  const hasHistory = !!h && (h.tracks.some((x) => !isLocalTrack(x.track.id)) || h.playlists.length > 0 || h.stations.some((x) => !isLocalTrack(x.seed.id)));
+  return l.liked.some((x) => !isLocalTrack(x.id)) || !!l.playlists?.length || playlistsData().length > 0 || Object.keys(ownLyricsData()).length > 0 || hasHistory;
 };
 
 // ---- when ----------------------------------------------------------------------------------------------------------
 
 let soon: ReturnType<typeof setTimeout> | null = null;
-/** A change here: a sync after 3 s of quiet. */
+/** A change here: a sync after a short quiet period (history pushes almost immediately). */
 function changed(kind: keyof typeof dirty) {
+  if (kind === "history" && !prefs().syncHistory) return;
   dirty[kind]++;
   if (soon) clearTimeout(soon);
-  soon = setTimeout(() => void syncNow(), DEBOUNCE_MS);
+  soon = setTimeout(() => void syncNow(), kind === "history" ? HISTORY_DEBOUNCE_MS : DEBOUNCE_MS);
 }
 
 /** Anything new on the server? (A cheap question; the full sync only when the answer is yes.) */
@@ -648,16 +698,17 @@ export function initSync(w: () => BrowserWindow | null, sc?: ScTokenSync) {
   onPlaylistsChange(() => changed("playlists"));
   onOwnLyricsChange(() => changed("lyrics"));
   onFollowsChange(() => changed("follows"));
-  setTimeout(() => void syncNow(), 5000);
+  onHistoryChange(() => changed("history"));
+  setTimeout(() => void syncNow(), 3000);
   let last = Date.now();
   setInterval(() => {
     const visible = win()?.isVisible() && !win()?.isMinimized();
     if (Date.now() - last < (visible ? POLL_MS : POLL_HIDDEN_MS) - 1000) return;
     last = Date.now();
     void poll();
-  }, 15_000).unref();
+  }, 5_000).unref();
   w()?.on("focus", () => {
-    if (Date.now() - last < 15_000) return;
+    if (Date.now() - last < 5_000) return;
     last = Date.now();
     void poll();
   });

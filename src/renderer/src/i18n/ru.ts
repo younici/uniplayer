@@ -990,4 +990,28 @@ export const ru: Dict = {
   wsLimitFreeReached: "Достигнут бесплатный лимит (2 опубликованные темы). С Премиумом — до 10.",
   wsLimitMaxReached: "Достигнут лимит онлайн-тем (10 тем). Удалите старую тему, чтобы опубликовать новую.",
   wsInstallLimitReached: "Достигнут бесплатный лимит скачиваний (максимум 2 темы из Мастерской). С Премиумом — без ограничений.",
+
+  // listening history & sync
+  historyTracks: "Треки",
+  historyPlaylists: "Плейлисты",
+  historyStations: "Станции",
+  historyClear: "Очистить",
+  historyClearConfirm: "Очистить эту историю прослушивания?",
+  historyCleared: "История очищена",
+  emptyHistoryPlaylists: "Вы ещё не слушали плейлисты",
+  emptyHistoryStations: "Вы ещё не запускали станции",
+  syncHistory: "Синхронизировать историю прослушивания",
+  syncHistoryHint: "Сразу отправлять треки, плейлисты и станции на сервер при включении",
+
+  // connect devices (Spotify Connect–style remote control)
+  connectDevices: "Устройства",
+  connectThisDevice: "Это устройство",
+  connectPlayingOn: (name: string) => `Играет на ${name}`,
+  connectTransferHere: "Перенести сюда",
+  connectPlayHere: "Играет здесь",
+  connectOnline: "В сети",
+  connectNoOtherDevices: "Откройте UniPlayer на другом устройстве с тем же аккаунтом, чтобы управлять воспроизведением.",
+  connectSignInHint: "Войдите в аккаунт UniPlayer в Настройках, чтобы управлять музыкой между устройствами.",
+  connectFailed: "Не удалось связаться с другим устройством",
+  connectTransferred: (name: string) => `Воспроизведение перенесено на ${name}`,
 };

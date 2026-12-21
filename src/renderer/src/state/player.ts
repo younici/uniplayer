@@ -184,6 +184,7 @@ function remember(track: Track) {
   if (recentPlayedIds.length > RECENT_PLAYED_LIMIT) recentPlayedIds.shift();
   const { history, save } = useSettings.getState();
   save({ history: [track, ...history.filter((t) => t.id !== track.id)].slice(0, HISTORY_LIMIT) });
+  void call("history:recordTrack", track).catch(() => undefined);
 }
 
 /**
@@ -677,6 +678,12 @@ export const player = {
     engine.setVolume(get().volume, get().muted);
     saveVolume();
   },
+  setMuted(muted: boolean) {
+    if (get().muted === muted) return;
+    set({ muted });
+    engine.setVolume(get().volume, muted);
+    saveVolume();
+  },
   /**
    * Shuffle on: the loaded tracks are shuffled at once (no pause in the music), then the whole list is fetched and
    * the rest of the queue becomes a uniform shuffle of all of it. Off: back to list order, right after the track
@@ -718,6 +725,28 @@ export const player = {
     const order: RepeatMode[] = ["off", "all", "one"];
     engine.clearPrefetch();
     set({ repeat: order[(order.indexOf(get().repeat) + 1) % order.length] });
+  },
+  setRepeat(repeat: RepeatMode) {
+    if (remote || get().repeat === repeat) return;
+    engine.clearPrefetch();
+    set({ repeat });
+  },
+  /** Replaces the queue and playback options from a Connect transfer without re-shuffling the incoming order. */
+  applyTransfer(queue: Track[], index: number, opts: { position: number; playing: boolean; volume: number; muted: boolean; shuffle: boolean; repeat: RepeatMode }) {
+    if (remote) return;
+    const v = Math.max(0, Math.min(1, opts.volume));
+    set({ volume: v, muted: opts.muted, shuffle: opts.shuffle, repeat: opts.repeat });
+    engine.setVolume(v, opts.muted);
+    saveVolume();
+    if (!queue.length || index < 0 || index >= queue.length) {
+      engine.pause();
+      return;
+    }
+    rebuild++;
+    engine.clearPrefetch();
+    resetSessionSignals(queue[index] ?? null);
+    set({ queue: [...queue], original: null, pending: [], source: { kind: "static" }, autoFrom: -1 });
+    start(index, { autoplay: opts.playing, startAt: Math.max(0, opts.position) });
   },
   playNext(track: Track) {
     if (remote) return remote.playNext(track);

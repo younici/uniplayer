@@ -11,6 +11,7 @@ import { queryClient } from "@/api/queries";
 import { initActivity, subscribeActivity } from "@/lib/activity";
 import { watchLyricsSync } from "@/lib/lyricsSync";
 import { initRoom, useRoom } from "@/state/room";
+import { initConnectStore } from "@/state/connect";
 import { initAnimationClock } from "@/lib/animClock";
 import { applyQuality } from "@/lib/quality";
 import { call } from "@/lib/sky";
@@ -40,6 +41,7 @@ async function boot() {
   initActivity();
   watchLyricsSync();
   initRoom();
+  initConnectStore();
   try {
     useSettings.getState().hydrate(await call("store:get"));
   } catch {

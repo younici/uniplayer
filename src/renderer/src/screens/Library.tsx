@@ -42,6 +42,7 @@ export function Albums() {
 /** Start a station: the seed track, then tracks like it; the autopilot keeps it going after that. */
 export async function startStation(seed: Track) {
   const related = await call("data:related", seed.id);
+  void call("history:recordStation", seed).catch(() => undefined);
   player.playFrom([seed, ...related.filter((r) => r.id !== seed.id)], 0, { kind: "static" });
 }
 

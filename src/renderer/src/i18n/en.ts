@@ -966,6 +966,30 @@ export const en = {
   wsLimitFreeReached: "Free limit reached (2 published themes). Upgrade to Premium for up to 10.",
   wsLimitMaxReached: "Online theme limit reached (10 themes). Delete an old theme to publish a new one.",
   wsInstallLimitReached: "Free download limit reached (2 themes from Online Workshop). Upgrade to Premium for unlimited downloads.",
+
+  // listening history & sync
+  historyTracks: "Tracks",
+  historyPlaylists: "Playlists",
+  historyStations: "Stations",
+  historyClear: "Clear",
+  historyClearConfirm: "Clear this listening history?",
+  historyCleared: "History cleared",
+  emptyHistoryPlaylists: "No playlists played yet",
+  emptyHistoryStations: "No stations played yet",
+  syncHistory: "Sync listening history",
+  syncHistoryHint: "Sync tracks, playlists, and stations immediately when playback starts",
+
+  // connect devices (Spotify Connect–style remote control)
+  connectDevices: "Devices",
+  connectThisDevice: "This device",
+  connectPlayingOn: (name: string) => `Playing on ${name}`,
+  connectTransferHere: "Play on this device",
+  connectPlayHere: "Playing here",
+  connectOnline: "Online",
+  connectNoOtherDevices: "Open UniPlayer on another device signed into the same account to control playback.",
+  connectSignInHint: "Sign in to a UniPlayer account in Settings to sync and control playback across devices.",
+  connectFailed: "Couldn't reach the other device",
+  connectTransferred: (name: string) => `Switched playback to ${name}`,
 };
 
 export type Dict = typeof en;
