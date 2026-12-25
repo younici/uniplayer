@@ -24,13 +24,15 @@ with its own small server (`server/`). These are the project's working rules. Th
 |---|---|
 | `src/main/` | Electron main process: SoundCloud client, lyrics, import, backup, social (messenger, rooms), system (tray, proxy, updates) |
 | `src/preload/` | the bridge: only the IPC channels listed in `src/shared/ipc.ts` |
-| `src/renderer/src/` | React UI (`screens/`, `components/`, `state/` stores, `i18n/en.ts` + `i18n/ru.ts`) |
+| `src/renderer/src/` | React UI (`screens/`, `components/`, `state/` stores, `i18n/en.ts`, `i18n/ru.ts`, `i18n/uk.ts`) |
 | `src/shared/` | types and the IPC contract shared by both sides |
 | `server/api/` | the API: Node 24, no dependencies, SQLite (`node:sqlite`) |
 | `server/caddy/` | HTTPS + a forward proxy limited to SoundCloud's domains (and LRCLIB for lyrics) |
 | `scripts/` | builds (`dist.mjs`), icons, stats |
 
 ## Running and checking
+
+Node **24.7+** is required (needed for `node:crypto` `argon2Sync` in sync tests and `node:sqlite` in `server/api`). See `.nvmrc` and `package.json` (`engines.node`).
 
 ```bash
 npm install
@@ -54,7 +56,7 @@ npm run typecheck && npm run lint && npm test
 
 ## Conventions
 
-- **Every user-facing string goes into both `i18n/en.ts` and `i18n/ru.ts`.** The UI is bilingual.
+- **Every user-facing string goes into `i18n/en.ts`, `i18n/ru.ts`, and `i18n/uk.ts`.** The UI is trilingual (English, Russian, Ukrainian).
 - **Comments say why, in full sentences.** Exported functions and components get a short doc comment that explains
   what they're for and any non-obvious behaviour. Follow the tone of the code around you.
 - **Commit messages are one descriptive sentence about what changed for the user or the code.** Use no

@@ -6,6 +6,9 @@
   "description": "UniPlayer Music — a SoundCloud desktop music player for Windows, macOS and Linux",
   "author": "younici",
   "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=24.7"
+  },
   "main": "out/main/index.js",
   "type": "module",
   "scripts": {

@@ -4,12 +4,19 @@ import type { SpectrumLook } from "@shared/ipc";
 import { analyser } from "@/audio/engine";
 import { useT } from "@/i18n";
 import { usePlayingLoop } from "@/lib/playingLoop";
+import { useReducedMotion } from "@/lib/reduced-motion";
 import { useSettings } from "@/state/settings";
 import { spectrum } from "./CoverRing";
 import Icon from "../ui/Icon";
 
 const BANDS = 48;
 const accentRgb = () => getComputedStyle(document.documentElement).getPropertyValue("--accent-rgb").trim() || "200, 180, 240";
+
+/** Mounted only when reduced motion is off so the 30 fps interval never runs otherwise. */
+function SpectrumTicker({ tick, idle, look }: { tick: () => void; idle: () => void; look: SpectrumLook }) {
+  usePlayingLoop(tick, idle, [look.style, look.color, look.mirror, look.height]);
+  return null;
+}
 
 /**
  * The sound along the bottom of the full screen player: bars, thin lines or columns of dots, the lows in the middle
@@ -19,6 +26,7 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const levels = useRef(new Float32Array(BANDS));
   const buf = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const reducedMotion = useReducedMotion();
 
   const draw = (silent: boolean) => {
     const cv = canvas.current;
@@ -67,22 +75,18 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
     }
   };
 
-  usePlayingLoop(
-    () => draw(false),
-    () => draw(true),
-    [look.style, look.color, look.mirror, look.height],
-  );
-  // the resting row as soon as it shows (and after a resize)
+  // the resting row as soon as it shows (and after a resize or reduced-motion change)
   useEffect(() => {
     draw(true);
     const ro = new ResizeObserver(() => draw(true));
     if (canvas.current) ro.observe(canvas.current);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [look.style, look.color, look.mirror, look.height]);
+  }, [look.style, look.color, look.mirror, look.height, reducedMotion]);
 
   return (
     <div aria-hidden="true" className="pointer-events-none absolute inset-x-6 bottom-[60px]" style={{ height: look.height }}>
+      {!reducedMotion && <SpectrumTicker tick={() => draw(false)} idle={() => draw(true)} look={look} />}
       <canvas ref={canvas} className="block h-full w-full" />
     </div>
   );

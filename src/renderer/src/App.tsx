@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { MotionConfig, motion } from "framer-motion";
 import LivingBackdrop from "@/components/deco/LivingBackdrop";
 import SvgDefs from "@/components/deco/SvgDefs";
 import NowPlaying from "@/components/player/NowPlaying";
@@ -105,7 +105,7 @@ export default function App() {
   const sideQueue = useUi((s) => s.sideQueue);
   const posing = useUi((s) => s.posing);
   return (
-    <>
+    <MotionConfig reducedMotion="user">
       <SvgDefs />
       <LivingBackdrop />
       <TrackMenu />
@@ -128,7 +128,7 @@ export default function App() {
       </div>
       <AppearancePopover />
       <Dialog />
-    </>
+    </MotionConfig>
   );
 }
 

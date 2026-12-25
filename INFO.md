@@ -6,7 +6,7 @@
 
 ## 1. Общее описание и стек
 
-**UniPlayer** (`package.json`: `"name": "uniplayer"`, `"version": "2.4.0"`, лицензия `GPL-3.0-only`) — кроссплатформенный (Windows, macOS 13+, Linux) неофициальный десктопный клиент SoundCloud с собственным легковесным бэкендом (`server/`).
+**UniPlayer** (`package.json`: `"name": "uniplayer"`, актуальная версия указана в `package.json`, лицензия `GPL-3.0-only`) — кроссплатформенный (Windows, macOS 13+, Linux) неофициальный десктопный клиент SoundCloud с собственным легковесным бэкендом (`server/`).
 
 ### Технологический стек
 
@@ -18,7 +18,7 @@
 | Аудио и медиа | `hls.js` `1.7.3` (`hls.js/light` для AAC HLS), Web Audio API (10-полосный EQ + анализатор спектра), `music-metadata` `12.2.1`, `mediabunny` `^1.62.1` |
 | Локальный ML (Auto-sync текстов) | `@huggingface/transformers` `4.3.1` + `onnxruntime-node` `1.30.0` (отдельный `utilityProcess`, модели Whisper `base` / `small`) |
 | Криптография синхронизации | Node `crypto` (AES-256-GCM, HKDF, SHA-256/HMAC) + `hash-wasm` `4.12.0` (Argon2id WASM в Electron) |
-| Сервер (`server/`) | Node.js `>=24` (запуск `.ts` напрямую без npm-зависимостей), встроенный `node:sqlite`, Caddy (HTTPS + forward proxy с ACL) |
+| Сервер (`server/`) | Node.js `>=24.7` (запуск `.ts` напрямую без npm-зависимостей, `node:crypto` `argon2Sync` для тестов синка), встроенный `node:sqlite`, Caddy (HTTPS + forward proxy с ACL) |
 | Линтинг и тесты | ESLint `10.12.0` (`eslint.config.mjs`), `node --test "src/**/*.test.ts"` |
 
 ---
@@ -109,6 +109,7 @@
   - `local-playlists.ts`, `playlist-parts.ts` — локальные плейлисты (`id` вида `local-<hex>`), копирование плейлистов SoundCloud с разбивкой по 500 треков (`MAX_TRACKS`), экспорт/импорт в JSON-файл.
   - `local-likes.ts` — локальные лайки треков (`local-likes.json`) и сохранённые/скрытые альбомы и плейлисты; обёртывает провайдер через `withLocalLikes()`.
   - `local-follows.ts` — локальная копия подписок (`follows.json`), наполняется автоимпортом из SoundCloud и синхронизируется между устройствами.
+  - `local-history.ts` — локальная история прослушивания (`local-history.json`: до 300 треков, 100 плейлистов и 100 станций), синхронизируется между устройствами через CRDT-документ `history` (`src/main/sync/docs.ts`, `src/main/sync/engine.ts`, тесты `src/main/sync/history.test.ts`, настройка `syncHistory`, событие `history:changed`).
   - `store/index.ts`, `store/json-file.ts` — отложенная атомарная запись JSON (`settings.json` и др.).
   - `store/secrets.ts` — хранение чувствительных ключей (`sessionToken`, `socialSecret`, `vaultKey`, `accountSession`, `proxyPassword`, `moderatorToken`, `backupKey` и др.) в `secrets.bin` через `safeStorage` (DPAPI/Keychain/keyring, на Linux без keyring — fallback `basic_text`), с хранением `~old` версий аккаунтных секретов для автовосстановления.
 
@@ -123,8 +124,9 @@
 - **Социальные функции, комнаты и синхронизация**:
   - `social.ts` — работа с сервером `uni player` (`__SC_API__` или `SC_API`): мессенджер по кодам `SKY-XXXXX` (`X-Instance` для нескольких устройств с одним кодом), обмен треками и локальными плейлистами, "слушаю сейчас", анонимный пинг и топ прослушиваний, Мастерская тем и модерация, хранение состояния в `social.json`.
   - `rooms.ts` — комнаты совместного прослушивания: SSE-поток `/v1/rooms/:id/events` с экспоненциальным реконнектом, измерение смещения часов сервера (медиана 5 запросов к `/v1/rooms/time`), переподключение к комнате при перезапуске (`room.json`).
+  - `connect.ts` — управление воспроизведением между устройствами в стиле Spotify Connect: держит SSE-поток `/v1/connect/events` при активной сессии аккаунта, санитизирует входящие данные хаба и команды (`connect:state`, `connect:command`, `connect:transfer`) и ретранслирует снимки состояния и передачу управления на сервер.
   - `sync/` (`engine.ts`, `merge.ts`, `docs.ts`, `crypto.ts`, `argon2.ts`, `accounts.ts`, `sc-import.ts`, `import-core.ts`) — E2E-шифрованное хранилище (vault):
-    - Документы CRDT (`likes`, `playlist` по документу на плейлист, `lyrics` в 16 шардах, `secrets`, `follows`), слияние по HLC-меткам `(at, by)` и tombstone-удалениям (живут 180 дней).
+    - Документы CRDT (`likes`, `playlist` по документу на плейлист, `lyrics` в 16 шардах, `secrets`, `follows`, `history`), слияние по HLC-меткам `(at, by)` и tombstone-удалениям (живут 180 дней).
     - Шифрование AES-256-GCM с форматом `"SCS1"`, ключи из кода восстановления (32 символа Crockford base32) либо из пароля (Argon2id + HKDF → `authKey` и `kek` для обёртки DEK).
     - Автоматический фоновый импорт лайков/плейлистов/подписок из SoundCloud в аккаунт `uni player` (`sc-import.ts`, раз в 6 часов при двойном входе).
 
@@ -146,13 +148,15 @@
   - `player.ts` — очередь, `pending` ID треков, честный shuffle (`original`), `autoFrom` (автопилот), управление заменами (`useSubs`, `ALT`-треки), синхронизация снимка плеера с main и комнатой (`roomPlayer`).
   - `nav.ts` — навигация по секциям с историей back/forward и сохранением последнего роута внутри секции (`last`).
   - `room.ts` — состояние комнаты прослушивания и подстройка скорости/позиции аудио через `@shared/roomSync`.
+  - `connect.ts` — клиентская часть Spotify Connect–подобного удалённого управления: зеркалирует состояние из `src/main/connect.ts`, отправляет снимки воспроизведения с дебаунсом и применяет удалённые команды без эхо-петель.
   - `settings.ts`, `auth.ts`, `social.ts`, `likes.ts`, `import.ts`, `sleep.ts`, `ui.ts`, `dialog.ts`, `check.ts`, `viewState.ts`.
+- **Autopilot v2 (`lib/autopilot.ts`)**: режимы `AutopilotMode`, нормализация названий и `primaryArtistKey`, фильтрация изменённых версий и немузыкального шума (`isAlteredVersion`), ранжирование кандидатов с учётом `playability`.
 - **Данные и кэш (`api/queries.ts`)**: обёртки TanStack Query над IPC `data:*`.
 - **Оформление и производительность**:
   - `lib/activity.ts` выставляет `<html data-activity="active|blurred|hidden">`; при `hidden` CSS-анимации, canvas/WebGL (`LivingBackdrop`, `Spectrum`) и фоновые циклы останавливаются.
   - `lib/animClock.ts` выравнивает декоративные CSS-анимации на единую сетку 24 fps (`1000 / 24` мс).
   - `lib/look.ts` и `lib/cover-tint.ts` извлекают палитру из обложки/фона методом k-means (40×40) и обновляют CSS-переменные только при изменении.
-  - Локализация (`i18n/en.ts`, `i18n/ru.ts`, `i18n/index.ts`): все строки UI обязаны быть в обоих словарях (проверяется типом `Dict`).
+  - Локализация (`i18n/en.ts`, `i18n/ru.ts`, `i18n/uk.ts`, `i18n/index.ts`): все строки UI обязаны быть во всех трёх словарях (проверяется типом `Dict`).
 
 ### 3.5. `server/`: бэкенд и Caddy-прокси
 
@@ -197,8 +201,8 @@
 3. **Локальные треки и локальные плейлисты**:
    - Треки с компьютера имеют `id >= LOCAL_TRACK_BASE` (`isLocalTrack(id)`), плейлисты — `id` с префиксом `local-` (`isLocal(id)`).
    - Никогда не передавайте локальные треки в SoundCloud API, мессенджер (`socialTrack`), комнаты прослушивания (`roomOp`) или Discord cover URL.
-4. **Двуязычие интерфейса**:
-   - Любая новая строка UI добавляется одновременно в `src/renderer/src/i18n/en.ts` и `src/renderer/src/i18n/ru.ts`. Системные тексты main-процесса — в `src/main/i18n.ts`.
+4. **Трёхъязычность интерфейса**:
+   - Любая новая строка UI добавляется одновременно в `src/renderer/src/i18n/en.ts`, `src/renderer/src/i18n/ru.ts` и `src/renderer/src/i18n/uk.ts`. Системные тексты main-процесса — в `src/main/i18n.ts`.
 5. **Производительность и рендеринг**:
    - Не анимируйте наследуемые CSS custom properties на `<html>` каждый кадр.
    - Уважайте `win:activity` (`useActivity()`, `subscribeActivity()`, `[data-activity]`) и режим `memorySaver` / `look.lite`.

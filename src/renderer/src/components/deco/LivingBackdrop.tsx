@@ -3,6 +3,7 @@ import { artwork } from "@shared/types";
 import { getActivity, subscribeActivity } from "@/lib/activity";
 import { bgUrl, onPalette, palette, shownLook, type RGB } from "@/lib/look";
 import { listen, onLevels, type Levels } from "@/lib/reactive";
+import { useReducedMotion } from "@/lib/reduced-motion";
 import { usePlayer, useCurrentTrack } from "@/state/player";
 import { useSettings } from "@/state/settings";
 
@@ -28,6 +29,7 @@ const FADE_MS = 1200;
 export default function LivingBackdrop() {
   const look = useSettings((s) => shownLook(s.prefs));
   const saver = useSettings((s) => s.prefs.memorySaver);
+  const reducedMotion = useReducedMotion();
   const track = useCurrentTrack();
   const cover = track?.artworkUrl ? artwork(track.artworkUrl, "t500x500") : null;
   const want: Want =
@@ -44,7 +46,18 @@ export default function LivingBackdrop() {
   const top = layers[layers.length - 1]!;
   if (top.key !== want.key) setLayers([...layers, { ...want, id: top.id + 1, shown: false }]);
 
-  const ready = useCallback((id: number) => setLayers((ls) => (ls.some((l) => l.id === id && !l.shown) ? ls.map((l) => (l.id === id ? { ...l, shown: true } : l)) : ls)), []);
+  const ready = useCallback(
+    (id: number) =>
+      setLayers((ls) => {
+        if (reducedMotion) {
+          const i = ls.findIndex((l) => l.id === id);
+          if (i < 0) return ls;
+          return i === 0 && ls[i]!.shown ? ls : ls.slice(i).map((l) => (l.id === id ? { ...l, shown: true } : l));
+        }
+        return ls.some((l) => l.id === id && !l.shown) ? ls.map((l) => (l.id === id ? { ...l, shown: true } : l)) : ls;
+      }),
+    [reducedMotion],
+  );
   // once a layer has faded in, everything under it can go
   const settled = (id: number) =>
     setLayers((ls) => {
@@ -58,11 +71,11 @@ export default function LivingBackdrop() {
         <div
           key={l.id}
           className="absolute inset-0"
-          style={{ opacity: l.shown ? 1 : 0, transition: `opacity ${FADE_MS}ms ease` }}
+          style={{ opacity: l.shown ? 1 : 0, transition: reducedMotion ? "none" : `opacity ${FADE_MS}ms ease` }}
           onTransitionEnd={(e) => e.target === e.currentTarget && l.shown && settled(l.id)}
         >
-          {l.kind === "liquid" && <LiquidField react={look.bgReact} onReady={() => ready(l.id)} />}
-          {(l.kind === "image" || l.kind === "video") && <Media kind={l.kind} src={l.src} react={look.bgReact} still={saver} onReady={() => ready(l.id)} />}
+          {l.kind === "liquid" && <LiquidField react={reducedMotion ? 0 : look.bgReact} reduced={reducedMotion} onReady={() => ready(l.id)} />}
+          {(l.kind === "image" || l.kind === "video") && <Media kind={l.kind} src={l.src} react={reducedMotion ? 0 : look.bgReact} still={saver || reducedMotion} onReady={() => ready(l.id)} />}
           {l.kind === "none" && <Ready onReady={() => ready(l.id)} />}
         </div>
       ))}
@@ -134,7 +147,10 @@ function Media({ kind, src, react, still, onReady }: { kind: "image" | "video"; 
   const video = useRef<HTMLVideoElement>(null);
   const playing = kind === "video" && !still;
   const frame = useFirstFrame(kind === "video" && still ? src : null);
-  useEffect(() => listen(box.current), []);
+  useEffect(() => {
+    if (still || react <= 0) return;
+    return listen(box.current);
+  }, [still, react]);
   // a video only runs while someone looks at the window
   useEffect(() => {
     if (!playing) return;
@@ -199,7 +215,7 @@ void main(){
  * 264×172 and stretched blurred over the window: a few hundred thousand pixel runs per frame, 30 frames a second, and
  * only while music plays and the window is in front. Paused, it holds still; a new palette fades in over ~1.2 s.
  */
-function LiquidField({ react, onReady }: { react: number; onReady: () => void }) {
+function LiquidField({ react, reduced, onReady }: { react: number; reduced: boolean; onReady: () => void }) {
   const readyRef = useRef(onReady);
   useEffect(() => {
     readyRef.current = onReady;
@@ -209,6 +225,12 @@ function LiquidField({ react, onReady }: { react: number; onReady: () => void })
   useEffect(() => {
     k.current = react / 40;
   }, [react]);
+  const reducedRef = useRef(reduced);
+  const syncRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    reducedRef.current = reduced;
+    syncRef.current();
+  }, [reduced]);
 
   useEffect(() => {
     const cv = canvas.current!;
@@ -250,6 +272,21 @@ function LiquidField({ react, onReady }: { react: number; onReady: () => void })
       const now = performance.now();
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
+      if (reducedRef.current) {
+        pace = 0;
+        fade = 1;
+        gl.viewport(0, 0, cv.width, cv.height);
+        gl.uniform2f(uRes, cv.width, cv.height);
+        gl.uniform1f(uT, time);
+        gl.uniform4f(uBand, 0, 0, 0, 0);
+        gl.uniform1f(uHigh, 0);
+        uC.forEach((loc, i) => {
+          const c = to[i] ?? to[0]!;
+          gl.uniform3f(loc, c[0], c[1], c[2]);
+        });
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        return;
+      }
       const target = playingNow() ? 1 : 0;
       pace = getActivity() === "active" ? pace + (target - pace) * Math.min(1, dt / 0.18) : target;
       if (Math.abs(target - pace) < 0.01) pace = target;
@@ -275,11 +312,11 @@ function LiquidField({ react, onReady }: { react: number; onReady: () => void })
     let timer = 0;
     const tick = () => {
       draw();
-      const moving = playingNow() && getActivity() === "active";
+      const moving = !reducedRef.current && playingNow() && getActivity() === "active";
       if (!moving && fade >= 1 && settled()) stop();
     };
     const start = () => {
-      if (timer) return;
+      if (timer || reducedRef.current) return;
       last = performance.now();
       timer = window.setInterval(tick, 33);
     };
@@ -287,15 +324,31 @@ function LiquidField({ react, onReady }: { react: number; onReady: () => void })
       window.clearInterval(timer);
       timer = 0;
     };
-    const sync = () => (getActivity() === "active" && (playingNow() || !settled()) ? start() : draw());
+    const sync = () => {
+      if (reducedRef.current) {
+        stop();
+        draw();
+        return;
+      }
+      if (getActivity() === "active" && (playingNow() || !settled())) start();
+      else draw();
+    };
+    syncRef.current = sync;
     draw();
     sync();
     readyRef.current();
     // paused, the last levels are kept and faded out with the pace (they'd drop to nothing at once otherwise)
     const offLevels = onLevels((l) => {
-      if (playingNow()) levels = l;
+      if (!reducedRef.current && playingNow()) levels = l;
     });
     const offPalette = onPalette((p) => {
+      if (reducedRef.current) {
+        from = p.field;
+        to = p.field;
+        fade = 1;
+        draw();
+        return;
+      }
       const m = fade * fade * (3 - 2 * fade);
       from = from.map((a, i) => {
         const c = to[i] ?? a;
@@ -308,6 +361,7 @@ function LiquidField({ react, onReady }: { react: number; onReady: () => void })
     const offActivity = subscribeActivity(sync);
     const offPlayer = usePlayer.subscribe((s, prev) => s.status !== prev.status && sync());
     return () => {
+      syncRef.current = () => {};
       stop();
       offLevels();
       offPalette();
