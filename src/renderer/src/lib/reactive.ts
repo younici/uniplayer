@@ -139,9 +139,9 @@ function tick() {
 }
 
 function update() {
-  // the night sky has its own switch; the studio background listens when its "reacts to sound" knob is up
-  const { reactiveSky, look } = useSettings.getState().prefs;
-  const on = look.design === "studio" ? look.bgReact > 0 && look.bg !== "none" : reactiveSky;
+  // the studio background listens when its "reacts to sound" knob is up
+  const { look } = useSettings.getState().prefs;
+  const on = look.bgReact > 0 && look.bg !== "none";
   const s = usePlayer.getState().status;
   const run = on && s === "playing" && getActivity() === "active";
   if (run && !frame) {
@@ -158,7 +158,7 @@ function update() {
 
 export function initReactive() {
   usePlayer.subscribe((s, prev) => s.status !== prev.status && update());
-  useSettings.subscribe((s, prev) => (s.prefs.reactiveSky !== prev.prefs.reactiveSky || s.prefs.look !== prev.prefs.look) && update());
+  useSettings.subscribe((s, prev) => s.prefs.look !== prev.prefs.look && update());
   subscribeActivity(update);
   update();
 }

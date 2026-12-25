@@ -300,29 +300,44 @@ const remote: Remote = {
 
 // ---- in and out -----------------------------------------------------------------------------------------------------
 
+let timer = 0;
+function startFollowTimer() {
+  if (timer) return;
+  timer = window.setInterval(follow, 500);
+}
+
+function stopFollowTimer() {
+  if (!timer) return;
+  window.clearInterval(timer);
+  timer = 0;
+}
+
 function take(s: RoomState) {
   const was = useRoom.getState().room;
   useRoom.setState(s);
-  if (s.room && !was) roomPlayer.enter(remote);
-  if (!s.room && was) {
-    roomPlayer.leave();
-    loaded = 0;
-    applied = null;
-    readyFor = 0;
-    if (s.closed) toast(t.roomClosed);
+  if (s.room && !was) {
+    roomPlayer.enter(remote);
+    startFollowTimer();
+  }
+  if (!s.room) {
+    stopFollowTimer();
+    if (was) {
+      roomPlayer.leave();
+      loaded = 0;
+      applied = null;
+      readyFor = 0;
+      if (s.closed) toast(t.roomClosed);
+    }
     return;
   }
   follow();
 }
 
-let timer = 0;
 export function initRoom() {
   on("room:state", take);
   void call("room:state")
     .then(take)
     .catch(() => undefined);
-  window.clearInterval(timer);
-  timer = window.setInterval(follow, 500);
 }
 
 /** The room's actions for its panel and dialogs. */

@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { artwork, isLocalTrack, type Lyrics, type Track } from "@shared/types";
 import { analyser, currentTime } from "@/audio/engine";
 import { useT } from "@/i18n";
+import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { duration } from "@/lib/format";
 import { player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
@@ -18,10 +19,10 @@ import { IconButton } from "../ui/Buttons";
 import Icon from "../ui/Icon";
 import { WindowButtons } from "../chrome/TitleBar";
 import { QueueList, useSourceLabel } from "../studio/Queue";
-import { outlinePoint, spectrum } from "./CoverRing";
+import { outlinePoints, spectrum } from "./CoverRing";
 import { LyricsSource, ManualSearch, SuggestLink, useShownLyrics } from "./LyricsPanel";
 import { BottomSpectrum, SpectrumPopover } from "./Spectrum";
-import { AddToPlaylistButton, LikeButton, PlayButton } from "./PlayerBar";
+import { AddToPlaylistButton, LikeButton } from "./PlayerBar";
 import Waveform from "./Waveform";
 
 const BANDS = 48;
@@ -39,22 +40,50 @@ function Halo({ track, size }: { track: Track; size: number }) {
   const box = size + pad * 2;
   const levels = useRef(new Float32Array(BANDS));
   const buf = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const accentRef = useRef("178, 160, 230");
+  const outlineRef = useRef<{ n: number; size: number; scale: number; pts: Float32Array } | null>(null);
   // Spectrum settings: rays here only when the sound is drawn around the cover
   const look = useSettings((s) => s.prefs.spectrum);
   const rays = look.place === "cover" || look.place === "both";
+
+  // cache the palette accent so frames never call getComputedStyle
+  useEffect(() => {
+    accentRef.current = palette().accent.map(Math.round).join(", ");
+    return onPalette((p) => {
+      accentRef.current = p.accent.map(Math.round).join(", ");
+    });
+  }, []);
+
+  useEffect(() => {
+    const cv = canvas.current;
+    if (!cv) return;
+    const s = Math.min(2, window.devicePixelRatio || 1);
+    const bw = Math.round(box * s);
+    const bh = Math.round(box * s);
+    if (cv.width !== bw || cv.height !== bh) {
+      cv.width = bw;
+      cv.height = bh;
+    }
+  }, [box]);
 
   usePlayingLoop(
     () => {
       const cv = canvas.current;
       if (!cv) return;
+      const s = Math.min(2, window.devicePixelRatio || 1);
+      const bw = Math.round(box * s);
+      const bh = Math.round(box * s);
+      if (cv.width !== bw || cv.height !== bh) {
+        cv.width = bw;
+        cv.height = bh;
+      }
       const g = cv.getContext("2d")!;
-      const s = 2;
       const node = analyser();
       buf.current ??= new Uint8Array(node.frequencyBinCount);
       spectrum(node, buf.current, levels.current);
       const lv = levels.current;
       g.clearRect(0, 0, cv.width, cv.height);
-      const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent-rgb").trim() || "200, 180, 240";
+      const accent = accentRef.current;
       const bass = (lv[1]! + lv[2]! + lv[3]!) / 3;
       const c = (pad + size / 2) * s;
       const bloom = g.createRadialGradient(c, c, size * 0.3 * s, c, c, size * 0.85 * s);
@@ -64,12 +93,27 @@ function Halo({ track, size }: { track: Track; size: number }) {
       g.fillRect(0, 0, cv.width, cv.height);
       if (!rays) return;
       const n = Math.round(size * (look.style === "bars" ? 0.32 : 0.55));
+      let outline = outlineRef.current;
+      if (!outline || outline.n !== n || outline.size !== size || outline.scale !== s) {
+        outline = {
+          n,
+          size,
+          scale: s,
+          pts: outlinePoints(n, (pad - gap) * s, (pad - gap) * s, (size + gap * 2) * s, (size + gap * 2) * s, (8 + gap) * s),
+        };
+        outlineRef.current = outline;
+      }
+      const pts = outline.pts;
       g.lineWidth = (look.style === "bars" ? 3.4 : 1.6) * s;
       g.lineCap = look.style === "bars" ? "round" : "butt";
       for (let i = 0; i < n; i++) {
         const m = Math.abs((((i / n) * 2 + 1) % 2) - 1);
         const v = lv[Math.min(BANDS - 1, Math.floor(m * BANDS * 0.85))]!;
-        const [px, py, nx, ny] = outlinePoint(i / n, (pad - gap) * s, (pad - gap) * s, (size + gap * 2) * s, (size + gap * 2) * s, (8 + gap) * s);
+        const o = i * 4;
+        const px = pts[o]!;
+        const py = pts[o + 1]!;
+        const nx = pts[o + 2]!;
+        const ny = pts[o + 3]!;
         const len = Math.min(reach, 3 + v * v * reach * 0.9) * s;
         const color = look.color === "white" ? `rgba(255,255,255,${0.2 + v * 0.7})` : v > 0.55 ? `rgba(${accent}, ${0.55 + v * 0.35})` : `rgba(255,255,255,${0.14 + v * 0.4})`;
         if (look.style === "dots") {
@@ -94,12 +138,12 @@ function Halo({ track, size }: { track: Track; size: number }) {
       const cv = canvas.current;
       cv?.getContext("2d")!.clearRect(0, 0, cv.width, cv.height);
     },
-    [size, rays, look.style, look.color],
+    [size, box, gap, pad, reach, rays, look.style, look.color],
   );
 
   return (
     <div className="relative shrink-0" style={{ width: size, height: size }}>
-      <canvas ref={canvas} width={box * 2} height={box * 2} aria-hidden="true" className="pointer-events-none absolute" style={{ width: box, height: box, left: -pad, top: -pad }} />
+      <canvas ref={canvas} width={box} height={box} aria-hidden="true" className="pointer-events-none absolute" style={{ width: box, height: box, left: -pad, top: -pad }} />
       <div className="np-cover relative h-full w-full overflow-hidden rounded-lg bg-[var(--paper)] shadow-[0_30px_70px_rgba(0,0,0,0.55)]">
         {track.artworkUrl && <img src={artwork(track.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
       </div>
@@ -151,15 +195,13 @@ function StudioPlay() {
 }
 
 /** Cover, title, waveform and transport, sized to the space they have. */
-function Stage({ track, sound, studio = false }: { track: Track; sound: Track | null; studio?: boolean }) {
+function Stage({ track, sound }: { track: Track; sound: Track | null }) {
   const t = useT();
   const go = useNav((s) => s.go);
   const close = useUi((s) => s.closeFull);
   const repeat = usePlayer((s) => s.repeat);
   const shuffle = usePlayer((s) => s.shuffle);
   const durationS = usePlayer((s) => s.duration);
-  const canSend = useSocial((s) => !!s.status?.profile);
-  const openSend = useSocial((s) => s.openSend);
   // Spectrum → White / Accent colours the waveform and the ♥ here too
   const white = useSettings((s) => s.prefs.spectrum.color === "white");
   const box = useRef<HTMLDivElement>(null);
@@ -169,14 +211,14 @@ function Stage({ track, sound, studio = false }: { track: Track; sound: Track | 
     const el = box.current!;
     const fit = () => {
       const { width, height } = el.getBoundingClientRect();
-      // the halo needs ~0.24 of the cover on each side; title, waveform and buttons ~210 px under it
-      setSize(Math.round(Math.max(150, Math.min(340, (height - (studio ? 252 : 214)) / 1.5, width / 1.6))));
+      // the halo needs ~0.24 of the cover on each side; title, waveform, transport and volume ~252 px under it
+      setSize(Math.round(Math.max(150, Math.min(340, (height - 252) / 1.5, width / 1.6))));
     };
     fit();
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [studio]);
+  }, []);
 
   const repeatLabel = repeat === "off" ? t.repeatOff : repeat === "all" ? t.repeatAll : t.repeatOne;
   const width = Math.max(300, Math.min(440, size + 80));
@@ -188,7 +230,7 @@ function Stage({ track, sound, studio = false }: { track: Track; sound: Track | 
       </div>
       <div className="np-ui flex items-end gap-3" style={{ width }}>
         <div className="min-w-0 flex-1">
-          <p className={`np-title truncate font-semibold leading-tight text-text ${studio ? "text-[22px] tracking-[-0.015em]" : "text-[1.45rem]"}`} title={track.title}>
+          <p className="np-title truncate text-[22px] font-semibold leading-tight tracking-[-0.015em] text-text" title={track.title}>
             {track.title}
           </p>
           <button
@@ -202,7 +244,6 @@ function Stage({ track, sound, studio = false }: { track: Track; sound: Track | 
             {track.artist}
           </button>
         </div>
-        {canSend && !studio && !isLocalTrack(track.id) && <IconButton icon="send" label={t.sendToFriends} onClick={() => openSend(track)} />}
         <LikeButton track={track} white={white} />
         <AddToPlaylistButton track={track} />
       </div>
@@ -216,15 +257,13 @@ function Stage({ track, sound, studio = false }: { track: Track; sound: Track | 
       <div className="np-ui mt-2 flex items-center justify-between" style={{ width }}>
         <IconButton icon="shuffle" label={t.shuffle} on={shuffle} aria-pressed={shuffle} onClick={player.toggleShuffle} />
         <IconButton icon="prev" label={t.previous} onClick={player.prev} />
-        {studio ? <StudioPlay /> : <PlayButton />}
+        <StudioPlay />
         <IconButton icon="next" label={t.next} onClick={player.next} />
         <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off"} onClick={player.cycleRepeat} />
       </div>
-      {studio && (
-        <div className="np-ui">
-          <FullVolume width={width} />
-        </div>
-      )}
+      <div className="np-ui">
+        <FullVolume width={width} />
+      </div>
     </div>
   );
 }
@@ -250,9 +289,9 @@ function sweep(words: string[], start: number, next: number, now: number) {
  */
 function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
   const t = useT();
-  const studioWords = useSettings((s) => s.prefs.look.design === "studio");
   const box = useRef<HTMLDivElement>(null);
   const userScroll = useRef(0);
+  const activeLineCache = useRef<{ lines: NonNullable<Lyrics["synced"]>; cur: number; spans: HTMLElement[]; lastK: string[] } | null>(null);
   const [at, setAt] = useState(-1);
   const words = useMemo(() => lines.map((l) => l.text.split(/\s+/).filter(Boolean)), [lines]);
 
@@ -263,15 +302,31 @@ function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
     else break;
     setAt(cur);
     if (cur < 0) return;
-    const row = box.current?.querySelector<HTMLElement>(`[data-line="${cur}"]`);
-    const spans = row?.querySelectorAll<HTMLElement>(".w");
-    if (!spans?.length) return;
+    let cached = activeLineCache.current;
+    if (!cached || cached.lines !== lines || cached.cur !== cur || !cached.spans[0]?.isConnected) {
+      const row = box.current?.querySelector<HTMLElement>(`[data-line="${cur}"]`);
+      const nodeList = row?.querySelectorAll<HTMLElement>(".w");
+      if (!nodeList?.length) {
+        activeLineCache.current = null;
+        return;
+      }
+      const spans = Array.from(nodeList);
+      cached = { lines, cur, spans, lastK: new Array<string>(spans.length).fill("") };
+      activeLineCache.current = cached;
+    }
+    const { spans, lastK } = cached;
     const timed = lines[cur]!.words;
     // the source's own word times when it has them (a small lead only), else shared out by word length
     const k = timed
       ? timed.map((w) => Math.max(0, Math.min(1, (now - 0.15 - w.t) / Math.max(0.05, w.end - w.t))))
       : sweep(words[cur]!, lines[cur]!.t, lines[cur + 1]?.t ?? lines[cur]!.t + 5, now);
-    spans.forEach((s, i) => s.style.setProperty("--k", `${(k[i] ?? 0) * 100}%`));
+    for (let i = 0; i < spans.length; i++) {
+      const pct = `${(k[i] ?? 0) * 100}%`;
+      if (pct !== lastK[i]) {
+        lastK[i] = pct;
+        spans[i]!.style.setProperty("--k", pct);
+      }
+    }
   };
   // 15 times a second while the window is visible behind another one (a second screen): fast rap changes lines more
   // often than the player's time updates come
@@ -333,7 +388,7 @@ function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
                 </span>
               ))
             ) : (
-              <span className="np-gap">{studioWords ? t.instrumentalShort : "♪"}</span>
+              <span className="np-gap">{t.instrumentalShort}</span>
             )}
           </button>
         );
@@ -396,7 +451,7 @@ function StudioBody({ track, sound, right, scale, bottom, children }: { track: T
   return (
     <div ref={box} className="absolute inset-x-0 bottom-0 top-12 flex min-h-0 gap-6 pl-6 pr-14" style={{ paddingBottom: bottom }}>
       <motion.div className="flex min-h-0 shrink-0" style={{ width }} initial={false} animate={{ x, scale }} transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}>
-        <Stage track={track} sound={sound} studio />
+        <Stage track={track} sound={sound} />
       </motion.div>
       <AnimatePresence initial={false}>
         {right && (
@@ -589,103 +644,45 @@ function StudioFull() {
       {track && tab === "lyrics" && <ReviewBar track={track} />}
       {track && bottomBand && <BottomSpectrum look={spec} />}
       <SpectrumPopover open={specOpen} onClose={() => setSpecOpen(false)} />
-      <div className="s-dock s-glass" role="tablist">
-        {TABS.map((x) => (
-          <button key={x.id} type="button" role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
-            <Icon name={x.icon} size={14} />
-            {label(x.id)}
+      <div className="s-dock s-glass">
+        <div className="flex gap-0.5" role="tablist" aria-label={t.nowPlaying}>
+          {TABS.map((x) => (
+            <button key={x.id} type="button" role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
+              <Icon name={x.icon} size={14} />
+              {label(x.id)}
+            </button>
+          ))}
+        </div>
+        <span aria-hidden="true" className="mx-1 my-1 w-px bg-white/[0.12]" />
+        <div className="flex gap-0.5">
+          <button
+            type="button"
+            className={specOpen ? "on" : ""}
+            onClick={() => {
+              setAppearance(null);
+              setSpecOpen((o) => !o);
+            }}
+            aria-expanded={specOpen}
+            data-spectrum-toggle
+          >
+            <Icon name="sparkle" size={14} />
+            {t.spectrum}
           </button>
-        ))}
-        <button
-          type="button"
-          className={specOpen ? "on" : ""}
-          onClick={() => {
-            setAppearance(null);
-            setSpecOpen((o) => !o);
-          }}
-          aria-expanded={specOpen}
-          data-spectrum-toggle
-        >
-          <Icon name="sparkle" size={14} />
-          {t.spectrum}
-        </button>
-        <button
-          type="button"
-          className={appearance === "full" ? "on" : ""}
-          onClick={() => {
-            setSpecOpen(false);
-            setAppearance(appearance === "full" ? null : "full");
-          }}
-          aria-expanded={appearance === "full"}
-          data-appearance-toggle
-        >
-          <Icon name="image" size={14} />
-          {t.background}
-        </button>
-      </div>
-    </motion.section>
-  );
-}
-
-function Full() {
-  const studioFull = useSettings((s) => s.prefs.look.design === "studio");
-  return studioFull ? <StudioFull /> : <OgFull />;
-}
-
-function OgFull() {
-  const t = useT();
-  const close = useUi((s) => s.closeFull);
-  const track = useCurrentTrack();
-  const sound = useStreamTrack(track);
-  const studio = useSettings((s) => s.prefs.look.design === "studio");
-  const words = useShownLyrics(track);
-  const split = !!track && (words.isPending || hasWords(words.data));
-
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) close();
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [close]);
-
-  return (
-    <motion.section
-      aria-label={t.nowPlaying}
-      initial={{ opacity: 0, scale: 0.985 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.985 }}
-      transition={{ duration: 0.24, ease: "easeOut" }}
-      className="now-playing absolute inset-x-0 bottom-0 top-10 z-40 overflow-hidden"
-    >
-      {studio ? (
-        <div className="absolute inset-0 bg-[rgba(4,4,7,0.28)]" />
-      ) : (
-        <div className="absolute inset-0 overflow-hidden bg-[#070915]">
-          {track?.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full scale-125 object-cover opacity-45 blur-3xl" draggable={false} />}
-          <div className="absolute inset-0 bg-[rgba(6,8,18,0.55)]" />
+          <button
+            type="button"
+            className={appearance === "full" ? "on" : ""}
+            onClick={() => {
+              setSpecOpen(false);
+              setAppearance(appearance === "full" ? null : "full");
+            }}
+            aria-expanded={appearance === "full"}
+            data-appearance-toggle
+          >
+            <Icon name="image" size={14} />
+            {t.background}
+          </button>
         </div>
-      )}
-      <div className="absolute right-4 top-3 z-10">
-        <IconButton icon="collapse" label={t.fullPlayerClose} onClick={close} />
       </div>
-      {track ? (
-        <div className={`relative grid h-full min-h-0 gap-10 px-12 pb-8 pt-10 ${split ? "grid-cols-[minmax(0,5fr)_minmax(0,6fr)]" : "grid-cols-1"}`}>
-          <Stage track={track} sound={sound} />
-          {split && (
-            <div className="flex min-h-0 min-w-0">
-              <Words key={track.id} track={track} />
-            </div>
-          )}
-        </div>
-      ) : (
-        <p className="relative grid h-full place-items-center font-type text-sm text-muted">{t.nothingPlaying}</p>
-      )}
-      {split && words.data && (
-        <p className="absolute bottom-3 left-5 font-type text-[0.65rem] text-muted/60">
-          <LyricsSource lyrics={words.data} syncing={words.syncing} />
-        </p>
-      )}
     </motion.section>
   );
 }
@@ -693,5 +690,5 @@ function OgFull() {
 /** The player over the whole window (under the title bar): opens from the player bar's cover or its ⤢ button. */
 export default function NowPlaying() {
   const open = useUi((s) => s.fullOpen);
-  return <AnimatePresence>{open && <Full />}</AnimatePresence>;
+  return <AnimatePresence>{open && <StudioFull />}</AnimatePresence>;
 }

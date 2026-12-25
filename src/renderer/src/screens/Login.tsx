@@ -4,8 +4,9 @@ import { looksLikeLink, openLink } from "@/lib/links";
 import { errorCode } from "@/lib/sky";
 import { useAuth } from "@/state/auth";
 import { useNav } from "@/state/nav";
+import { setViewValue } from "@/state/viewState";
 
-/** Not signed in: SoundCloud sign-in, token paste, or opening a public SoundCloud link. */
+/** Not signed in: SoundCloud sign-in, browser fallback, and collapsible options for token paste or public links. */
 export default function Login() {
   const t = useT();
   const { status, browser, inAppBusy, loginInApp, loginWithToken, pasteToken, loginWithBrowser, cancelBrowser } = useAuth();
@@ -66,10 +67,15 @@ export default function Login() {
     }
   };
 
+  const openAccountSettings = () => {
+    setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "account");
+    useNav.getState().open("settings", { name: "settings" });
+  };
+
   return (
     <div className="flex h-full items-center justify-center overflow-y-auto px-6 py-8">
       <div className="s-glass flex w-full max-w-md flex-col items-center rounded-2xl border border-white/10 p-7 text-center shadow-2xl">
-        <h1 className="text-3xl font-semibold tracking-tight text-text">{t.loginTitle}</h1>
+        <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-text">{t.loginTitle}</h1>
         <p className="mt-2 text-sm leading-relaxed text-muted">{t.loginHint}</p>
 
         <div className="mt-6 flex w-full flex-col items-center gap-2">
@@ -84,24 +90,14 @@ export default function Login() {
           <p className="text-xs leading-relaxed text-muted">{t.loginInAppHint}</p>
         </div>
 
-        <div className="mt-4 flex w-full gap-2">
-          <button
-            type="button"
-            disabled={inAppBusy || busy}
-            onClick={() => void loginWithBrowser()}
-            className="flex-1 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
-          >
-            {t.loginWithBrowser}
-          </button>
-          <button
-            type="button"
-            disabled={inAppBusy || busy}
-            onClick={() => void handlePaste()}
-            className="flex-1 rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
-          >
-            {t.loginPasteToken}
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={inAppBusy || busy}
+          onClick={() => void loginWithBrowser()}
+          className="mt-3 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
+        >
+          {t.loginWithBrowser}
+        </button>
 
         {browser !== "idle" && (
           <div role="status" className="mt-4 w-full rounded-xl border border-white/10 bg-white/[0.04] p-3.5 text-center text-sm leading-relaxed text-text">
@@ -125,38 +121,53 @@ export default function Login() {
           </div>
         )}
 
-        <form onSubmit={submit} className="mt-5 flex w-full flex-col gap-2 text-left">
-          <label htmlFor="public-link" className="text-center text-xs text-muted">
-            {t.orPaste}
-          </label>
-          <div className="flex w-full gap-2">
-            <input
-              id="public-link"
-              value={link}
-              onChange={(e) => setLink(e.target.value)}
-              placeholder="https://soundcloud.com/…"
-              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-sm text-text placeholder:text-muted/60 focus:border-[var(--accent)] focus:outline-none"
-            />
+        {error && (
+          <p role="alert" className="mt-3 text-center text-xs text-[var(--blood)]">
+            {error}
+          </p>
+        )}
+
+        <details className="mt-5 w-full rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-left">
+          <summary className="cursor-pointer text-xs font-medium text-muted hover:text-text">{t.moreSignInOptions}</summary>
+          <div className="mt-3 flex flex-col gap-3">
             <button
-              type="submit"
-              disabled={busy || inAppBusy}
-              className="rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.12] disabled:opacity-60"
+              type="button"
+              disabled={inAppBusy || busy}
+              onClick={() => void handlePaste()}
+              className="w-full rounded-lg border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
             >
-              {t.open}
+              {t.loginPasteToken}
             </button>
+
+            <form onSubmit={submit} className="flex w-full flex-col gap-2">
+              <label htmlFor="public-link" className="text-xs text-muted">
+                {t.orPaste}
+              </label>
+              <div className="flex w-full gap-2">
+                <input
+                  id="public-link"
+                  value={link}
+                  onChange={(e) => setLink(e.target.value)}
+                  placeholder="https://soundcloud.com/…"
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-text placeholder:text-muted/60 focus:border-[var(--accent)] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || inAppBusy}
+                  className="rounded-lg border border-white/10 bg-white/[0.06] px-4 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.12] disabled:opacity-60"
+                >
+                  {t.open}
+                </button>
+              </div>
+            </form>
           </div>
-          {error && (
-            <p role="alert" className="mt-1 text-center text-xs text-blood">
-              {error}
-            </p>
-          )}
-        </form>
+        </details>
 
         <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5 text-xs text-muted">
           <span>{t.loginSyncNote}</span>
           <button
             type="button"
-            onClick={() => useNav.getState().open("settings", { name: "settings" })}
+            onClick={openAccountSettings}
             className="font-medium text-[var(--accent)] hover:underline"
           >
             {t.loginSyncOpen}

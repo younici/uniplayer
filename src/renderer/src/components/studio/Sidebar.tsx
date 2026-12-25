@@ -16,12 +16,20 @@ import { useUi } from "@/state/ui";
 import PlaylistCover from "../playlists/PlaylistCover";
 import Icon, { type IconName } from "../ui/Icon";
 
-function Nav({ section, route, icon, children, count, badge }: { section: Section; route: Route; icon: IconName; children: ReactNode; count?: number | null; badge?: number }) {
+function Nav({ section, route, icon, children, count, badge, onClick }: { section: Section; route: Route; icon: IconName; children: ReactNode; count?: number | null; badge?: number; onClick?: () => void }) {
   const current = useNav((s) => s.section);
   const open = useNav((s) => s.open);
   const on = current === section;
   return (
-    <button type="button" onClick={() => open(section, route)} aria-current={on ? "page" : undefined} className={`s-nav ${on ? "on" : ""}`}>
+    <button
+      type="button"
+      onClick={() => {
+        open(section, route);
+        onClick?.();
+      }}
+      aria-current={on ? "page" : undefined}
+      className={`s-nav shrink-0 ${on ? "on" : ""}`}
+    >
       <Icon name={icon} size={17} />
       <span className="truncate">{children}</span>
       {badge ? <span className="u">{badge > 99 ? "99+" : badge}</span> : count ? <span className="n">{count.toLocaleString(numberLocale())}</span> : null}
@@ -64,9 +72,9 @@ function Pinned() {
   const source = usePlayer((s) => s.source);
   const paused = usePlayer((s) => s.status !== "playing");
 
-  if (!playlists.length && !profiles.length) return <p className="px-2.5 text-[11.5px] leading-relaxed text-[var(--s-dim)]">{t.pinnedEmpty}</p>;
+  if (!playlists.length && !profiles.length) return <p className="shrink-0 px-2.5 text-[11.5px] leading-relaxed text-[var(--s-dim)]">{t.pinnedEmpty}</p>;
   return (
-    <div className="min-h-0 overflow-y-auto">
+    <div className="flex shrink-0 flex-col">
       {playlists.map((p) => {
         const on = route.name === "playlist" && route.id === p.id;
         const playing = source.kind === "playlist" && source.playlistId === p.id;
@@ -87,7 +95,7 @@ function Pinned() {
               aria-label={`${t.unpin}: ${p.title}`}
               title={t.unpin}
               onClick={() => unpin(p.id)}
-              className="absolute right-1.5 top-1/2 hidden h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-[var(--s-dim)] hover:text-text group-hover:grid"
+              className="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-[var(--s-dim)] opacity-0 transition-opacity hover:text-text group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
             >
               <Icon name="close" size={12} />
             </button>
@@ -112,7 +120,7 @@ function Pinned() {
               aria-label={`${t.removeProfile}: ${p.username}`}
               title={t.removeProfile}
               onClick={() => unsaveProfile(p.id)}
-              className="absolute right-1.5 top-1/2 hidden h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-[var(--s-dim)] hover:text-text group-hover:grid"
+              className="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-[var(--s-dim)] opacity-0 transition-opacity hover:text-text group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
             >
               <Icon name="close" size={12} />
             </button>
@@ -177,62 +185,64 @@ export default function StudioSidebar() {
 
   return (
     <nav aria-label={t.appName} className="s-side s-glass">
-      <Nav section="home" route={{ name: "home" }} icon="home">
-        {t.home}
-      </Nav>
-      <Nav section="search" route={{ name: "search" }} icon="search">
-        {t.search}
-      </Nav>
-      <Nav section="feed" route={{ name: "feed" }} icon="feed">
-        {t.feed}
-      </Nav>
-      {social && hasSocialProfile && (
-        <Nav section="inbox" route={{ name: "inbox" }} icon="inbox" badge={unread}>
-          {t.inbox}
+      <div className="s-side-scroll flex flex-col">
+        <Nav section="home" route={{ name: "home" }} icon="home">
+          {t.home}
         </Nav>
-      )}
-      <Nav section="themes" route={{ name: "themes" }} icon="image">
-        {t.themes}
-      </Nav>
-      <Nav section="workshop" route={{ name: "workshop" }} icon="brush">
-        {t.workshop}
-      </Nav>
-      <div className="s-sect s-lbl">{t.library}</div>
-      <Nav section="likes" route={{ name: "likes" }} icon="heart" count={localLikes ? likedCount : user?.likesCount}>
-        {t.likedTracks}
-      </Nav>
-      <Nav section="playlists" route={{ name: "playlists" }} icon="list" count={user?.playlistCount}>
-        {t.playlists}
-      </Nav>
-      <Nav section="albums" route={{ name: "albums" }} icon="disc">
-        {t.albums}
-      </Nav>
-      <Nav section="stations" route={{ name: "stations" }} icon="radio">
-        {t.stations}
-      </Nav>
-      <Nav section="following" route={{ name: "following" }} icon="users" count={user?.followingsCount}>
-        {t.following}
-      </Nav>
-      <Nav section="history" route={{ name: "history" }} icon="history">
-        {t.history}
-      </Nav>
-      <Nav section="local" route={{ name: "local" }} icon="device">
-        {t.localMusic}
-      </Nav>
-      <div className="s-sect s-lbl">
-        {t.pinned}
-        <button type="button" onClick={() => open("playlists", { name: "playlists" })} aria-label={t.pinHint} title={t.pinHint}>
-          <Icon name="plus" size={13} />
-        </button>
+        <Nav section="search" route={{ name: "search" }} icon="search" onClick={() => document.querySelector<HTMLInputElement>("[data-titlebar-search]")?.focus()}>
+          {t.search}
+        </Nav>
+        <Nav section="feed" route={{ name: "feed" }} icon="feed">
+          {t.feed}
+        </Nav>
+        {social && hasSocialProfile && (
+          <Nav section="inbox" route={{ name: "inbox" }} icon="inbox" badge={unread}>
+            {t.inbox}
+          </Nav>
+        )}
+        <Nav section="themes" route={{ name: "themes" }} icon="image">
+          {t.themes}
+        </Nav>
+        <Nav section="workshop" route={{ name: "workshop" }} icon="brush">
+          {t.workshop}
+        </Nav>
+        <div className="s-sect s-lbl shrink-0">{t.library}</div>
+        <Nav section="likes" route={{ name: "likes" }} icon="heart" count={localLikes ? likedCount : user?.likesCount}>
+          {t.likedTracks}
+        </Nav>
+        <Nav section="playlists" route={{ name: "playlists" }} icon="list" count={user?.playlistCount}>
+          {t.playlists}
+        </Nav>
+        <Nav section="albums" route={{ name: "albums" }} icon="disc">
+          {t.albums}
+        </Nav>
+        <Nav section="stations" route={{ name: "stations" }} icon="radio">
+          {t.stations}
+        </Nav>
+        <Nav section="following" route={{ name: "following" }} icon="users" count={user?.followingsCount}>
+          {t.following}
+        </Nav>
+        <Nav section="history" route={{ name: "history" }} icon="history">
+          {t.history}
+        </Nav>
+        <Nav section="local" route={{ name: "local" }} icon="device">
+          {t.localMusic}
+        </Nav>
+        <div className="s-sect s-lbl shrink-0">
+          {t.pinned}
+          <button type="button" onClick={() => open("playlists", { name: "playlists" })} aria-label={t.pinHint} title={t.pinHint}>
+            <Icon name="plus" size={13} />
+          </button>
+        </div>
+        <Pinned />
+        {(update.state === "available" || update.state === "ready") && (
+          <button type="button" onClick={() => open("settings", { name: "settings" })} className="s-btn pri mx-1 mt-3 shrink-0">
+            {t.updateBanner(shortVersion(update.version))}
+          </button>
+        )}
       </div>
-      <Pinned />
-      {(update.state === "available" || update.state === "ready") && (
-        <button type="button" onClick={() => open("settings", { name: "settings" })} className="s-btn pri mx-1 mt-3">
-          {t.updateBanner(shortVersion(update.version))}
-        </button>
-      )}
       {/* Settings stands on its own line right above who you are, at the bottom (a moderator's tab over it) */}
-      <div className="mt-auto pt-2">
+      <div className="shrink-0 pt-2">
         <div className="mb-2">
           <ModerationNav />
           <Nav section="settings" route={{ name: "settings" }} icon="settings">

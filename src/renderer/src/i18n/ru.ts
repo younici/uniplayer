@@ -305,7 +305,7 @@ export const ru: Dict = {
   moveUp: "Выше",
   removeFromPlaylist: "Убрать из этого плейлиста",
   removedFrom: (title: string) => `Убрано из «${title}»`,
-  deletePlaylist: "Удалить плейлист",
+  deletePlaylist: "Удалить",
   deletePlaylistConfirm: (title: string) => `Удалить «${title}»? Это нельзя отменить.`,
   playlistDeleted: "Плейлист удалён",
   onThisComputer: "На этом компьютере",
@@ -844,7 +844,7 @@ export const ru: Dict = {
   errUnknown: "Что-то пошло не так.",
   retry: "Повторить",
   // login / empty
-  loginTitle: "вход",
+  loginTitle: "Вход",
   loginHint: "Ваши лайки и плейлисты, без рекламы.",
   loginInApp: "Войти в SoundCloud",
   loginInAppHint: "Открывает SoundCloud прямо здесь и входит само. Для входа через Google или Apple используйте браузер ниже.",
@@ -1021,4 +1021,16 @@ export const ru: Dict = {
   connectSignInHint: "Войдите в аккаунт UniPlayer в Настройках, чтобы управлять музыкой между устройствами.",
   connectFailed: "Не удалось связаться с другим устройством",
   connectTransferred: (name: string) => `Воспроизведение перенесено на ${name}`,
+
+  // wave 1e polish & dialogs
+  undo: "Отменить",
+  queueCleared: "Очередь очищена",
+  artistBlocked: (name: string) => `Скрыт ${name}`,
+  moreSignInOptions: "Другие способы входа",
+  tryAgainHere: "Попробовать снова",
+  leaveRoomConfirm: "Покинуть комнату прослушивания?",
+  disconnectAllConfirm: "Отключить все остальные устройства от аккаунта?",
+  moreControls: "Ещё",
+  homeStartImport: "Импорт плейлистов",
+  homeStartLocal: "Музыка с диска",
 };

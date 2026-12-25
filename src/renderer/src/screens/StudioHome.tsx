@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { artwork, type Playlist, type Track } from "@shared/types";
 import { useFeed, useLikes, usePlaylists } from "@/api/queries";
 import PlaylistCover from "@/components/playlists/PlaylistCover";
 import { Avatar, when } from "@/components/social/bits";
+import { MarkerButton, PaperButton } from "@/components/ui/Buttons";
 import Icon from "@/components/ui/Icon";
 import { Screen } from "@/components/ui/Screen";
 import { useT } from "@/i18n";
@@ -33,48 +34,41 @@ function Cover({ url, size, round = false }: { url: string | null; size: number 
 
 function Pp({ playing, onClick, label, size = 28 }: { playing: boolean; onClick: () => void; label: string; size?: number }) {
   return (
-    <span
-      role="button"
-      tabIndex={0}
+    <button
+      type="button"
       aria-label={label}
       title={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault();
-        e.stopPropagation();
-        onClick();
-      }}
-      className="s-pp shrink-0"
+      onClick={onClick}
+      className="s-pp mr-3 shrink-0"
       style={{ width: size, height: size }}
     >
       <Icon name={playing ? "pause" : "play"} size={size * 0.46} />
-    </span>
+    </button>
   );
 }
 
 function Tile({ cover, title, sub, onClick, children }: { cover: ReactNode; title: string; sub: string; onClick: () => void; children?: ReactNode }) {
   return (
-    <button type="button" onClick={onClick} className="relative flex h-[52px] min-w-0 items-center gap-3 overflow-hidden rounded-[var(--r2)] border border-[var(--s-line)] bg-white/[0.035] pr-3 text-left transition-colors hover:bg-white/[0.06]">
-      {cover}
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-semibold text-text">{title}</span>
-        <span className="mt-px block truncate text-[11.5px] text-[var(--s-dim)]">{sub}</span>
-      </span>
+    <div className="relative flex h-[52px] min-w-0 items-center overflow-hidden rounded-[var(--r2)] border border-[var(--s-line)] bg-white/[0.035] transition-colors hover:bg-white/[0.06]">
+      <button type="button" onClick={onClick} className="flex h-full min-w-0 flex-1 items-center gap-3 overflow-hidden pr-3 text-left">
+        {cover}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-semibold text-text">{title}</span>
+          <span className="mt-px block truncate text-[11.5px] text-[var(--s-dim)]">{sub}</span>
+        </span>
+      </button>
       {children}
-    </button>
+    </div>
   );
 }
 
 function Bar() {
   const position = usePosition((s) => s.position);
   const total = usePlayer((s) => s.duration);
+  const pct = total > 0 ? Math.max(0, Math.min(1, position / total)) : 0;
   return (
-    <span className="absolute bottom-0 left-[52px] right-0 h-[2px] bg-white/[0.06]">
-      <i className="block h-full bg-[var(--accent)]" style={{ width: `${total ? Math.min(100, (position / total) * 100) : 0}%` }} />
+    <span className="pointer-events-none absolute bottom-0 left-[52px] right-0 h-[2px] bg-white/[0.06]">
+      <i className="block h-full w-full origin-left bg-[var(--accent)] will-change-transform" style={{ transform: `scaleX(${pct})` }} />
     </span>
   );
 }
@@ -145,7 +139,7 @@ function Card({ cover, title, sub, on, playing, onClick, round = false }: { cove
       <span className={`relative block aspect-square overflow-hidden bg-white/[0.06] ${round ? "rounded-full" : "rounded-[var(--r2)]"}`}>
         {cover ? <img src={artwork(cover, "t300x300") ?? undefined} alt="" loading="lazy" decoding="async" draggable={false} className="h-full w-full object-cover" /> : <span className="stipple-night block h-full w-full" />}
         {!round && (
-          <span className={`s-pp absolute bottom-2 right-2 h-8 w-8 transition-opacity ${on ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}>
+          <span className={`s-pp absolute bottom-2 right-2 h-8 w-8 transition-opacity ${on ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 group-focus-within:opacity-100"}`}>
             <Icon name={on && playing ? "pause" : "play"} size={14} />
           </span>
         )}
@@ -156,18 +150,42 @@ function Card({ cover, title, sub, on, playing, onClick, round = false }: { cove
   );
 }
 
-/** a grid that keeps one row: as many as fit */
-const ONE_ROW = "grid grid-cols-[repeat(auto-fill,minmax(132px,1fr))] grid-rows-[auto] [grid-auto-rows:0] gap-x-3.5 overflow-hidden";
+/** Measures the container width so only the visible single row of cards mounts in the DOM and Tab order. */
+function OneRow({ children }: { children: (cols: number) => ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [cols, setCols] = useState(5);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = (w: number) => setCols(Math.max(2, Math.floor((w + 16) / (168 + 16))));
+    update(el.clientWidth);
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? el.clientWidth;
+      update(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  return (
+    <div ref={ref} className="grid gap-x-4" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+      {children(cols)}
+    </div>
+  );
+}
 
 function Recent({ tracks }: { tracks: Track[] }) {
   const currentId = usePlayer((s) => s.queue[s.index]?.id ?? null);
   const playing = usePlayer((s) => s.status === "playing" || s.status === "loading");
   return (
-    <div className={ONE_ROW}>
-      {tracks.map((tr, i) => (
-        <Card key={tr.id} cover={tr.artworkUrl} title={tr.title} sub={tr.artist} on={tr.id === currentId} playing={playing} onClick={() => (tr.id === currentId ? player.toggle() : player.playFrom(tracks, i, STATIC))} />
-      ))}
-    </div>
+    <OneRow>
+      {(cols) =>
+        tracks.slice(0, cols).map((tr, i) => (
+          <Card key={tr.id} cover={tr.artworkUrl} title={tr.title} sub={tr.artist} on={tr.id === currentId} playing={playing} onClick={() => (tr.id === currentId ? player.toggle() : player.playFrom(tracks, i, STATIC))} />
+        ))
+      }
+    </OneRow>
   );
 }
 
@@ -185,26 +203,28 @@ function FriendsListening() {
   return (
     <section className="mb-6">
       <Heading title={t.friendsListening} />
-      <div className={ONE_ROW}>
-        {list.map(([code, tr], i) => (
-          <Card
-            key={code}
-            cover={tr.artworkUrl}
-            title={tr.title}
-            sub={name(code)}
-            on={tr.id === currentId}
-            playing={playing}
-            onClick={() =>
-              tr.id === currentId
-                ? player.toggle()
-                : void playShared(
-                    list.map((x) => x[1]),
-                    i,
-                  ).catch(() => toast(t.trackGone))
-            }
-          />
-        ))}
-      </div>
+      <OneRow>
+        {(cols) =>
+          list.slice(0, cols).map(([code, tr], i) => (
+            <Card
+              key={code}
+              cover={tr.artworkUrl}
+              title={tr.title}
+              sub={name(code)}
+              on={tr.id === currentId}
+              playing={playing}
+              onClick={() =>
+                tr.id === currentId
+                  ? player.toggle()
+                  : void playShared(
+                      list.map((x) => x[1]),
+                      i,
+                    ).catch(() => toast(t.trackGone))
+              }
+            />
+          ))
+        }
+      </OneRow>
     </section>
   );
 }
@@ -294,31 +314,46 @@ function FeedRows() {
   const all = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
   const tracks = useVisibleTracks(all).slice(0, 8);
   const currentId = usePlayer((s) => s.queue[s.index]?.id ?? null);
+  const playing = usePlayer((s) => s.status === "playing" || s.status === "loading");
   if (!tracks.length) return null;
   return (
-    <div>
-      {tracks.map((tr, i) => (
-        <button
-          key={tr.id}
-          type="button"
-          onDoubleClick={() => player.playFrom(tracks, i, STATIC)}
-          onKeyDown={(e) => e.key === "Enter" && player.playFrom(tracks, i, STATIC)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            useUi.getState().openMenu(e.clientX, e.clientY, tr);
-          }}
-          className="flex h-11 w-full items-center gap-3 border-b border-[var(--s-line)] text-left text-[12.5px] hover:bg-[var(--s-hover)]"
-        >
-          <span className="w-6 text-[11.5px] tabular-nums text-[var(--s-dim)]">{i + 1}</span>
-          <Cover url={tr.artworkUrl} size={32} />
-          <span className="min-w-0 flex-1">
-            <span className={`block truncate font-semibold ${tr.id === currentId ? "text-[var(--accent)]" : "text-text"}`}>{tr.title}</span>
-            <span className="block truncate text-[11.5px] text-[var(--s-dim)]">{tr.artist}</span>
-          </span>
-          <span className="w-12 pr-1 text-right text-[11.5px] tabular-nums text-[var(--s-dim)]">{duration(tr.durationMs)}</span>
-        </button>
-      ))}
-      <p className="sr-only">{t.feed}</p>
+    <div role="list" aria-label={t.feed}>
+      {tracks.map((tr, i) => {
+        const on = tr.id === currentId;
+        const toggleOrPlay = () => (on ? player.toggle() : player.playFrom(tracks, i, STATIC));
+        return (
+          <div
+            key={tr.id}
+            role="listitem"
+            onDoubleClick={toggleOrPlay}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              useUi.getState().openMenu(e.clientX, e.clientY, tr);
+            }}
+            className="group flex h-11 w-full items-center gap-3 border-b border-[var(--s-line)] text-left text-[12.5px] hover:bg-[var(--s-hover)] focus-within:bg-[var(--s-hover)]"
+          >
+            <button
+              type="button"
+              onClick={toggleOrPlay}
+              aria-label={`${on && playing ? t.pause : t.play}: ${tr.title}`}
+              className="grid h-7 w-6 shrink-0 place-items-center rounded text-[11.5px] tabular-nums text-[var(--s-dim)] hover:text-text focus-visible:text-text"
+            >
+              <span className={on ? "hidden" : "group-hover:hidden group-focus-within:hidden"}>{i + 1}</span>
+              <Icon
+                name={on && playing ? "pause" : "play"}
+                size={13}
+                className={on ? "text-[var(--accent)]" : "hidden text-text group-hover:block group-focus-within:block"}
+              />
+            </button>
+            <Cover url={tr.artworkUrl} size={32} />
+            <span className="min-w-0 flex-1">
+              <span className={`block truncate font-semibold ${on ? "text-[var(--accent)]" : "text-text"}`}>{tr.title}</span>
+              <span className="block truncate text-[11.5px] text-[var(--s-dim)]">{tr.artist}</span>
+            </span>
+            <span className="w-12 pr-1 text-right text-[11.5px] tabular-nums text-[var(--s-dim)]">{duration(tr.durationMs)}</span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -425,7 +460,16 @@ export default function StudioHome() {
         </section>
       )}
 
-      {!signedIn && !recent.length && <p className="mt-10 max-w-md text-sm text-muted">{t.homeEmpty}</p>}
+      {!signedIn && !recent.length && (
+        <div className="mt-10 max-w-lg rounded-lg border border-[var(--s-line)] bg-white/[0.03] p-5">
+          <p className="text-sm leading-relaxed text-muted">{t.homeEmpty}</p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <MarkerButton onClick={() => open("signin", { name: "signin" })}>{t.signIn}</MarkerButton>
+            <PaperButton onClick={() => go({ name: "import" })}>{t.homeStartImport}</PaperButton>
+            <PaperButton onClick={() => open("local", { name: "local" })}>{t.homeStartLocal}</PaperButton>
+          </div>
+        </div>
+      )}
     </Screen>
   );
 }

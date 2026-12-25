@@ -71,18 +71,18 @@ export default function TrackList({ tracks: all, source, hasMore = false, loadin
   );
 
   return (
-    <div ref={listRef} role="grid" aria-label={label} aria-rowcount={tracks.length}>
+    <div ref={listRef} role="list" aria-label={label}>
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
         {items.map((item) => {
           const track = tracks[item.index]!;
           return (
-            <div key={`${track.id}-${item.index}`} className="absolute left-0 top-0 w-full" style={{ height: ROW_HEIGHT, transform: `translateY(${item.start - margin}px)` }}>
+            <div key={`${track.id}-${item.index}`} role="none" className="absolute left-0 top-0 w-full" style={{ height: ROW_HEIGHT, transform: `translateY(${item.start - margin}px)` }}>
               <TrackRow track={track} index={item.index} current={track.id === currentId} playing={track.id === currentId && playing} onPlay={onPlay} />
             </div>
           );
         })}
       </div>
-      {loadingMore && <p className="py-4 text-center font-type text-sm text-muted">{t.loadingMore}</p>}
+      {loadingMore && <p role="status" className="py-4 text-center font-type text-sm text-muted">{t.loadingMore}</p>}
     </div>
   );
 }

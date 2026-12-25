@@ -108,19 +108,16 @@ export default function Playlist({ id }: { id: string }) {
         <ErrorState error={meta.error} onRetry={() => void meta.refetch()} />
       ) : (
         <header className="mb-6 flex items-end gap-6">
-          <div className="paper-fill tape relative h-44 w-44 shrink-0 -rotate-2 rounded-md p-2">
-            <div className="card-frame" aria-hidden="true" />
-            <div className="h-full w-full overflow-hidden rounded-sm bg-[var(--sky)]">
-              {p?.artworkUrl && <img src={artwork(p.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
-            </div>
+          <div className="h-44 w-44 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)]">
+            {p?.artworkUrl && <img src={artwork(p.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
           </div>
           <div className="min-w-0 pb-1">
-            <div className="font-type text-xs uppercase tracking-[0.2em] text-muted">
+            <div className="text-xs uppercase tracking-wider text-muted">
               {p?.isAlbum ? t.album : t.playlist}
               {p?.isAlbum && p.releaseDate && <span> · {new Date(p.releaseDate).getFullYear()}</span>}
               {p?.genre && <span> · {p.genre}</span>}
             </div>
-            <h1 className="display-heading my-1 line-clamp-2 min-h-[2.5rem] text-4xl leading-tight text-text">{p?.title}</h1>
+            <h1 className="my-1 line-clamp-2 min-h-[2.5rem] text-3xl font-semibold leading-tight tracking-[-0.02em] text-text">{p?.title}</h1>
             {p && (
               <div className="flex flex-wrap items-center gap-x-2 font-type text-sm text-muted">
                 {local ? (
@@ -178,8 +175,8 @@ export default function Playlist({ id }: { id: string }) {
                 </PaperButton>
               )}
               {own && !editing && (
-                <PaperButton disabled={busy} aria-label={t.deletePlaylist} title={t.deletePlaylist} onClick={() => void remove()}>
-                  <Icon name="close" size={16} />
+                <PaperButton danger disabled={busy} onClick={() => void remove()}>
+                  {t.deletePlaylist}
                 </PaperButton>
               )}
               {p?.permalinkUrl && (

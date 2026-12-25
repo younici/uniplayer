@@ -283,7 +283,7 @@ export const en = {
   moveUp: "Move up",
   removeFromPlaylist: "Remove from this playlist",
   removedFrom: (title: string) => `Removed from “${title}”`,
-  deletePlaylist: "Delete playlist",
+  deletePlaylist: "Delete",
   deletePlaylistConfirm: (title: string) => `Delete “${title}”? This can't be undone.`,
   playlistDeleted: "Playlist deleted",
   onThisComputer: "On this computer",
@@ -820,7 +820,7 @@ export const en = {
   errUnknown: "Something went wrong.",
   retry: "Retry",
   // login / empty
-  loginTitle: "sign in",
+  loginTitle: "Sign in",
   loginHint: "Your likes and playlists, without ads.",
   loginInApp: "Sign in to SoundCloud",
   loginInAppHint: "Opens SoundCloud right here and signs in automatically. For Google or Apple sign-in, use your browser below.",
@@ -997,6 +997,18 @@ export const en = {
   connectSignInHint: "Sign in to a UniPlayer account in Settings to sync and control playback across devices.",
   connectFailed: "Couldn't reach the other device",
   connectTransferred: (name: string) => `Switched playback to ${name}`,
+
+  // wave 1e polish & dialogs
+  undo: "Undo",
+  queueCleared: "Queue cleared",
+  artistBlocked: (name: string) => `Blocked ${name}`,
+  moreSignInOptions: "More sign-in options",
+  tryAgainHere: "Try again here",
+  leaveRoomConfirm: "Leave this listening room?",
+  disconnectAllConfirm: "Sign out all other devices from this account?",
+  moreControls: "More controls",
+  homeStartImport: "Import playlists",
+  homeStartLocal: "Local music",
 };
 
 export type Dict = typeof en;

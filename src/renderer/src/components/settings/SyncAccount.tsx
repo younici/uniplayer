@@ -228,7 +228,17 @@ function Devices() {
         </ul>
       }
     >
-      {list.length > 1 && <PaperButton onClick={() => void revoke(null)}>{t.accDisconnectAll}</PaperButton>}
+      {list.length > 1 && (
+        <PaperButton
+          onClick={() =>
+            void ask(t.disconnectAllConfirm, t.accDisconnectAll, true).then((yes) => {
+              if (yes) void revoke(null);
+            })
+          }
+        >
+          {t.accDisconnectAll}
+        </PaperButton>
+      )}
     </Row>
   );
 }
@@ -265,7 +275,7 @@ function Field({ value, onChange, placeholder, label, type = "text", mono = fals
   );
 }
 
-function Form({ title, hint, children, onSubmit, submit, busy, cancel, error }: { title: string; hint?: string; children: ReactNode; onSubmit: () => void; submit: string; busy: boolean; cancel: () => void; error: string }) {
+function Form({ title, hint, children, onSubmit, submit, busy, cancel, error, danger = false }: { title: string; hint?: string; children: ReactNode; onSubmit: () => void; submit: string; busy: boolean; cancel: () => void; error: string; danger?: boolean }) {
   const t = useT();
   return (
     <form
@@ -279,12 +289,12 @@ function Form({ title, hint, children, onSubmit, submit, busy, cancel, error }: 
       {hint && <p className="text-sm text-muted">{hint}</p>}
       {children}
       {error && (
-        <p role="alert" className="text-sm text-[var(--danger,#ff8a7a)]">
+        <p role="alert" className="text-sm text-[var(--blood)]">
           {error}
         </p>
       )}
       <div className="flex gap-2">
-        <PaperButton type="submit" disabled={busy}>
+        <PaperButton type="submit" danger={danger} disabled={busy}>
           {busy ? t.accWorking : submit}
         </PaperButton>
         <PaperButton type="button" onClick={cancel}>
@@ -376,15 +386,23 @@ function Register({ done, created }: { done: () => void; created: () => void }) 
     }
   };
 
-  if (step === "form")
+  if (step === "form") {
+    const pwHint = pw && [...pw].length < 10 ? t.errPwShort : again && pw !== again ? t.errPwMismatch : "";
     return (
       <Form title={t.accCreate} hint={t.accLoginHint} onSubmit={() => void toCode()} submit={t.accNext} busy={busy} cancel={done} error={error}>
         <Field value={login} onChange={setLogin} label={t.accLogin} auto="username" />
         <Field value={pw} onChange={setPw} label={t.accPassword} type="password" auto="new-password" />
         <Field value={again} onChange={setAgain} label={t.accPasswordAgain} type="password" auto="new-password" />
-        <p className="text-sm text-muted">{t.accPasswordHint}</p>
+        {pwHint ? (
+          <p role="status" className="text-xs text-[var(--blood)]">
+            {pwHint}
+          </p>
+        ) : (
+          <p className="text-sm text-muted">{t.accPasswordHint}</p>
+        )}
       </Form>
     );
+  }
 
   if (step === "code" && code)
     return (
@@ -475,11 +493,17 @@ function Recover({ done }: { done: () => void }) {
     if (p) return f.setError(p);
     void f.run(async () => useUi.getState().showToast(t.accRecovered(await call("account:recover", code.trim(), pw))));
   };
+  const pwHint = pw && [...pw].length < 10 ? t.errPwShort : again && pw !== again ? t.errPwMismatch : "";
   return (
     <Form title={t.accForgot} hint={t.accRecoverHint} onSubmit={go} submit={t.accNext} busy={f.busy} cancel={done} error={f.error}>
       <Field value={code} onChange={setCode} label={t.accRecoveryCode} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" mono wide />
       <Field value={pw} onChange={setPw} label={t.accNewPassword} type="password" auto="new-password" />
       <Field value={again} onChange={setAgain} label={t.accPasswordAgain} type="password" auto="new-password" />
+      {pwHint && (
+        <p role="status" className="text-xs text-[var(--blood)]">
+          {pwHint}
+        </p>
+      )}
     </Form>
   );
 }
@@ -497,11 +521,17 @@ function ChangePassword({ done }: { done: () => void }) {
     if (p) return f.setError(p);
     void f.run(() => call("account:password", old, pw, others), t.accPasswordChanged);
   };
+  const pwHint = pw && [...pw].length < 10 ? t.errPwShort : again && pw !== again ? t.errPwMismatch : "";
   return (
     <Form title={t.accChangePassword} onSubmit={go} submit={t.accChangePassword} busy={f.busy} cancel={done} error={f.error}>
       <Field value={old} onChange={setOld} label={t.accOldPassword} type="password" auto="current-password" />
       <Field value={pw} onChange={setPw} label={t.accNewPassword} type="password" auto="new-password" />
       <Field value={again} onChange={setAgain} label={t.accPasswordAgain} type="password" auto="new-password" />
+      {pwHint && (
+        <p role="status" className="text-xs text-[var(--blood)]">
+          {pwHint}
+        </p>
+      )}
       <label className="flex items-center gap-2 text-sm text-text">
         <input type="checkbox" checked={others} onChange={(e) => setOthers(e.target.checked)} /> {t.accSignOutOthers}
       </label>
@@ -514,7 +544,7 @@ function DeleteAccount({ done }: { done: () => void }) {
   const [pw, setPw] = useState("");
   const f = useSubmit(done);
   return (
-    <Form title={t.accDelete} hint={t.accDeleteHint} onSubmit={() => void f.run(() => call("account:delete", pw), t.accDeleted)} submit={t.accDelete} busy={f.busy || !pw} cancel={done} error={f.error}>
+    <Form title={t.accDelete} hint={t.accDeleteHint} onSubmit={() => void f.run(() => call("account:delete", pw), t.accDeleted)} submit={t.accDelete} busy={f.busy || !pw} cancel={done} error={f.error} danger>
       <Field value={pw} onChange={setPw} label={t.accDeleteConfirm} type="password" auto="current-password" />
     </Form>
   );

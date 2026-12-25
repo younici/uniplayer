@@ -70,12 +70,12 @@ export function useScrollElement() {
   return el;
 }
 
-/** Screen title in the display font with its dirty glow, and an optional line of typewriter meta. */
+/** Screen title in clean Studio typography, with an optional line of muted meta. */
 export function ScreenTitle({ children, meta }: { children: ReactNode; meta?: ReactNode }) {
   return (
     <header className="mb-5 flex items-end gap-4">
-      <h1 className="display-heading -rotate-1 text-5xl leading-none text-text">{children}</h1>
-      {meta && <span className="pb-1 font-type text-sm uppercase tracking-wider text-muted">{meta}</span>}
+      <h1 className="text-[24px] font-semibold leading-tight tracking-[-0.02em] text-text">{children}</h1>
+      {meta && <span className="pb-0.5 text-xs uppercase tracking-wider text-muted">{meta}</span>}
     </header>
   );
 }

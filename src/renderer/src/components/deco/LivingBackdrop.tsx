@@ -110,11 +110,14 @@ function useFirstFrame(src: string | null): string | null {
     v.muted = true;
     v.preload = "auto";
     v.onloadeddata = () => {
+      const maxW = Math.min(v.videoWidth, Math.max(window.innerWidth, 1280), 1920);
+      const w = v.videoWidth > 0 ? Math.max(1, maxW) : 0;
+      const h = v.videoWidth > 0 ? Math.max(1, Math.round((v.videoHeight * w) / v.videoWidth)) : 0;
       const c = document.createElement("canvas");
-      c.width = v.videoWidth;
-      c.height = v.videoHeight;
+      c.width = w;
+      c.height = h;
       try {
-        c.getContext("2d")?.drawImage(v, 0, 0);
+        c.getContext("2d")?.drawImage(v, 0, 0, w, h);
         c.toBlob((b) => {
           drop();
           if (gone) return;
@@ -307,22 +310,33 @@ function LiquidField({ react, reduced, onReady }: { react: number; reduced: bool
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
 
-    // run at 30 fps while it moves (music playing, window in front), while a new palette fades in, or while it eases
-    // into a pause or out of one
-    let timer = 0;
+    // run at ~30 fps via vsync while it moves (music playing, window in front), while a new palette fades in, or
+    // while it eases into a pause or out of one
+    let raf = 0;
+    let lastDraw = 0;
     const tick = () => {
       draw();
       const moving = !reducedRef.current && playingNow() && getActivity() === "active";
       if (!moving && fade >= 1 && settled()) stop();
     };
+    const frame = (now: number) => {
+      if (!raf) return;
+      if (now - lastDraw >= 32) {
+        lastDraw = now;
+        tick();
+      }
+      if (raf) raf = window.requestAnimationFrame(frame);
+    };
     const start = () => {
-      if (timer || reducedRef.current) return;
+      if (raf || reducedRef.current) return;
       last = performance.now();
-      timer = window.setInterval(tick, 33);
+      lastDraw = last;
+      raf = window.requestAnimationFrame(frame);
     };
     const stop = () => {
-      window.clearInterval(timer);
-      timer = 0;
+      if (!raf) return;
+      window.cancelAnimationFrame(raf);
+      raf = 0;
     };
     const sync = () => {
       if (reducedRef.current) {

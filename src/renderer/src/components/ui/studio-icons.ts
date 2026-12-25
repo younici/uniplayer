@@ -8,7 +8,7 @@ const rect = (x: number, y: number, w: number, h: number, r: number) =>
 
 const HEART = "M12 19.5s-7-4.3-8.6-8.8C2.3 7.4 4.5 4.6 7.5 4.6c1.9 0 3.4 1 4.5 2.6 1.1-1.6 2.6-2.6 4.5-2.6 3 0 5.2 2.8 4.1 6.1-1.6 4.5-8.6 8.8-8.6 8.8z";
 
-export const STUDIO_ICONS: Record<string, { fill?: string; stroke?: string }> = {
+export const STUDIO_ICONS = {
   play: { fill: "M8 5.5v13l10.5-6.5z" },
   pause: { fill: `${rect(7, 5.5, 3.2, 13, 0.8)}${rect(13.8, 5.5, 3.2, 13, 0.8)}` },
   next: { stroke: "M17.5 5.5v13", fill: "M6 5.5v13l9-6.5z" },
@@ -60,8 +60,9 @@ export const STUDIO_ICONS: Record<string, { fill?: string; stroke?: string }> = 
   disc: { stroke: `${circle(12, 12, 8)}${circle(12, 12, 2.2)}` },
   radio: { stroke: `${rect(4, 9, 16, 11, 1.5)}M8 9l9-5${circle(9, 14.5, 2)}` },
   device: { stroke: `${rect(3, 5, 13, 9.5, 1.2)}M7 18.5h5M9.5 14.5v4${rect(18, 8.5, 3.2, 10.5, 0.8)}` },
+  speaker: { stroke: `${rect(5.5, 3, 13, 18, 2)}${circle(12, 7.5, 1.3)}${circle(12, 14.5, 3.6)}`, fill: circle(12, 14.5, 0.9) },
   wave: { stroke: "M4 12h1.5M8 8.5v7M12 5.5v13M16 9v6M19.5 11v2" },
   image: { stroke: `${rect(3.5, 5, 17, 14, 1.5)}${circle(9, 10, 1.8)}M20.5 16l-5-5-8.5 8` },
   sparkle: { stroke: "M12 4v4M12 16v4M4 12h4M16 12h4" },
   more: { fill: `${circle(5.5, 12, 1.2)}${circle(12, 12, 1.2)}${circle(18.5, 12, 1.2)}` },
-};
+} satisfies Record<string, { fill?: string; stroke?: string }>;

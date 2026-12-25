@@ -1,6 +1,6 @@
+import { Suspense, lazy } from "react";
 import { MotionConfig, motion } from "framer-motion";
 import LivingBackdrop from "@/components/deco/LivingBackdrop";
-import SvgDefs from "@/components/deco/SvgDefs";
 import NowPlaying from "@/components/player/NowPlaying";
 import AppearancePopover from "@/components/studio/AppearancePopover";
 import StudioPlayerBar from "@/components/studio/PlayerBar";
@@ -9,34 +9,38 @@ import StudioSidebar from "@/components/studio/Sidebar";
 import StudioTitleBar from "@/components/studio/TitleBar";
 import { useUi } from "@/state/ui";
 import ScreenBoundary from "@/components/ui/ScreenBoundary";
-import History from "@/screens/History";
-import Local from "@/screens/Local";
+import { Loading } from "@/components/ui/States";
 import Home from "@/screens/Home";
-import Inbox from "@/screens/Inbox";
-import Import from "@/screens/Import";
-import Login from "@/screens/Login";
-import { Albums, Following, Stations } from "@/screens/Library";
-import Themes from "@/screens/Themes";
-import Workshop from "@/screens/Workshop";
 import SendSheet from "@/components/social/SendSheet";
 import InviteFloat from "@/components/room/Invites";
 import RoomSheet from "@/components/room/RoomSheet";
 import SkipNotice from "@/components/player/SkipNotice";
-import Feed from "@/screens/Feed";
-import Likes from "@/screens/Likes";
-import Playlist from "@/screens/Playlist";
-import Playlists from "@/screens/Playlists";
-import Profile from "@/screens/Profile";
-import Search from "@/screens/Search";
-import Moderation from "@/screens/Moderation";
-import Settings from "@/screens/Settings";
-import Track from "@/screens/Track";
 import TrackMenu from "@/components/tracks/TrackMenu";
 import Toast from "@/components/ui/Toast";
 import PlaylistPicker from "@/components/tracks/PlaylistPicker";
 import CheckDialog from "@/components/CheckDialog";
 import Dialog from "@/components/Dialog";
 import { useNav, type Route } from "@/state/nav";
+
+const History = lazy(() => import("@/screens/History"));
+const Local = lazy(() => import("@/screens/Local"));
+const Inbox = lazy(() => import("@/screens/Inbox"));
+const Import = lazy(() => import("@/screens/Import"));
+const Login = lazy(() => import("@/screens/Login"));
+const Albums = lazy(() => import("@/screens/Library").then((m) => ({ default: m.Albums })));
+const Following = lazy(() => import("@/screens/Library").then((m) => ({ default: m.Following })));
+const Stations = lazy(() => import("@/screens/Library").then((m) => ({ default: m.Stations })));
+const Themes = lazy(() => import("@/screens/Themes"));
+const Workshop = lazy(() => import("@/screens/Workshop"));
+const Feed = lazy(() => import("@/screens/Feed"));
+const Likes = lazy(() => import("@/screens/Likes"));
+const Playlist = lazy(() => import("@/screens/Playlist"));
+const Playlists = lazy(() => import("@/screens/Playlists"));
+const Profile = lazy(() => import("@/screens/Profile"));
+const Search = lazy(() => import("@/screens/Search"));
+const Moderation = lazy(() => import("@/screens/Moderation"));
+const Settings = lazy(() => import("@/screens/Settings"));
+const Track = lazy(() => import("@/screens/Track"));
 
 function ScreenFor({ route }: { route: Route }) {
   switch (route.name) {
@@ -89,7 +93,9 @@ function Page() {
     // short screen transition (~180 ms)
     <motion.div key={JSON.stringify(route)} className="h-full" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18, ease: "easeOut" }}>
       <ScreenBoundary>
-        <ScreenFor route={route} />
+        <Suspense fallback={<Loading />}>
+          <ScreenFor route={route} />
+        </Suspense>
       </ScreenBoundary>
     </motion.div>
   );
@@ -106,7 +112,6 @@ export default function App() {
   const posing = useUi((s) => s.posing);
   return (
     <MotionConfig reducedMotion="user">
-      <SvgDefs />
       <LivingBackdrop />
       <TrackMenu />
       <PlaylistPicker />
@@ -120,13 +125,13 @@ export default function App() {
         <StudioSidebar />
         <main className="relative min-h-0 overflow-hidden">
           {!posing && <Page />}
-          {!posing && <Toast />}
         </main>
         {sideQueue && <StudioQueue />}
         <StudioPlayerBar />
         <NowPlaying />
       </div>
       <AppearancePopover />
+      {!posing && <Toast />}
       <Dialog />
     </MotionConfig>
   );

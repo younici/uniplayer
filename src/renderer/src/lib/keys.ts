@@ -1,3 +1,4 @@
+import { isMac } from "@shared/platform";
 import { tr as t } from "@/i18n";
 import { useNav } from "@/state/nav";
 import { player, usePlayer } from "@/state/player";
@@ -6,15 +7,18 @@ import { openLink } from "./links";
 import { call } from "./sky";
 
 /**
- * Shortcuts inside the window: Space plays / pauses, ← / → jump 5 s, Ctrl+F goes to search, Ctrl+L opens the
- * SoundCloud link on the clipboard. Typing in a field, a slider or the shortcut recorder keeps its keys.
+ * Shortcuts inside the window: Space plays / pauses (unless an interactive control has focus), ← / → jump 5 s,
+ * Ctrl/Cmd+F goes to search, Ctrl/Cmd+L opens the SoundCloud link on the clipboard.
+ * Typing in a field, a slider or the shortcut recorder keeps its keys.
  */
 const typing = (el: Element | null) =>
   !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || (el as HTMLElement).isContentEditable || el.getAttribute("role") === "slider" || !!el.closest("[data-keys-own]"));
 
+const INTERACTIVE = 'button, a[href], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], summary';
+
 function focusSearch() {
   // studio: the box in the title bar
-  const top = document.querySelector<HTMLInputElement>("[data-titlebar-search] input");
+  const top = document.querySelector<HTMLInputElement>("input[data-titlebar-search], [data-titlebar-search] input");
   if (top) {
     top.focus();
     top.select();
@@ -48,18 +52,19 @@ async function openClipboardLink() {
 
 export function initKeys() {
   window.addEventListener("keydown", (e) => {
-    if (e.defaultPrevented || e.altKey || e.metaKey) return;
-    const ctrl = e.ctrlKey;
-    if (ctrl && !e.shiftKey && (e.code === "KeyF" || e.code === "KeyL")) {
+    if (e.defaultPrevented || e.altKey) return;
+    const mod = isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (mod && !e.shiftKey && (e.code === "KeyF" || e.code === "KeyL")) {
       e.preventDefault();
       if (e.code === "KeyF") focusSearch();
       else void openClipboardLink();
       return;
     }
-    if (ctrl || e.shiftKey || typing(document.activeElement)) return;
+    if (e.ctrlKey || e.metaKey || e.shiftKey || typing(document.activeElement)) return;
     const hasTrack = usePlayer.getState().index >= 0;
     if (e.code === "Space") {
-      // also on a focused button: Space would press it as well as toggle
+      // let focused buttons, links, tabs, switches and other controls activate normally on Space
+      if (document.activeElement instanceof HTMLElement && document.activeElement.matches(INTERACTIVE)) return;
       e.preventDefault();
       if (!e.repeat && hasTrack) player.toggle();
     } else if ((e.code === "ArrowLeft" || e.code === "ArrowRight") && hasTrack) {

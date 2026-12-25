@@ -1,27 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo } from "react";
 import type { QueueSource } from "@shared/types";
 import { useSearchTracks } from "@/api/queries";
 import TrackList from "@/components/tracks/TrackList";
 import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
-import { errorText, useT } from "@/i18n";
-import { looksLikeLink, openLink } from "@/lib/links";
-import { errorCode } from "@/lib/sky";
+import { useT } from "@/i18n";
+import { looksLikeLink } from "@/lib/links";
 import { useSettings } from "@/state/settings";
 import { useViewState } from "@/state/viewState";
 
 const HISTORY = 12;
 
-/** Track search (phase 3 adds playlists, people and suggestions). A pasted soundcloud.com link opens directly. */
+/** Track search backed by the title bar search box. A pasted soundcloud.com link opens directly from the title bar. */
 export default function Search() {
   const t = useT();
   const [text, setText] = useViewState("text", "");
   const [query, setQuery] = useViewState("query", "");
-  const [linkError, setLinkError] = useState<string | null>(null);
-  // studio: the box is in the title bar
-  const studio = useSettings((s) => s.prefs.look.design === "studio");
-  const input = useRef<HTMLInputElement>(null);
   const q = useSearchTracks(query);
   const tracks = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
   const cursor = q.data?.pages[q.data.pages.length - 1]?.next ?? null;
@@ -39,64 +34,34 @@ export default function Search() {
     saveSettings({ searchHistory: [query, ...searchHistory.filter((h) => h.toLowerCase() !== query.toLowerCase())].slice(0, HISTORY) });
   }, [found, query, saveSettings]);
 
-  const pick = (h: string) => {
-    setText(h);
-    setQuery(h);
-  };
-
+  // Focus the title bar search input when arriving on Search with an empty query.
   useEffect(() => {
-    if (!studio) input.current?.focus();
-  }, [studio]);
+    if (!query.trim()) {
+      document.querySelector<HTMLInputElement>("input[data-titlebar-search], [data-titlebar-search] input")?.focus();
+    }
+    // Run only on mount so typing doesn't pull focus unexpectedly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (looksLikeLink(text)) return;
     const timer = window.setTimeout(() => setQuery(text.trim()), 350);
     return () => window.clearTimeout(timer);
   }, [text, setQuery]);
 
-  const onSubmit = async () => {
-    if (!looksLikeLink(text)) return setQuery(text.trim());
-    setLinkError(null);
-    try {
-      await openLink(text);
-    } catch (err) {
-      setLinkError(errorText(t, errorCode(err)));
-    }
+  const pick = (h: string) => {
+    setText(h);
+    setQuery(h);
   };
 
   return (
     <Screen label={t.search}>
-      <ScreenTitle>{t.search.toLowerCase()}</ScreenTitle>
-      <form
-        className={`mb-6 max-w-xl items-center gap-3 ${studio ? "hidden" : "flex"}`}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void onSubmit();
-        }}
-      >
-        <label className="field sketch sketch-thin paper-fill flex flex-1 items-center gap-2 rounded-md px-3">
-          <Icon name="search" size={18} className="text-muted" />
-          <input
-            ref={input}
-            type="search"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder={t.searchPlaceholder}
-            aria-label={t.searchPlaceholder}
-            className="min-w-0 flex-1 bg-transparent py-2.5 text-text outline-none placeholder:text-muted/70"
-          />
-        </label>
-      </form>
-      {linkError && (
-        <p role="alert" className="mb-4 font-type text-sm text-text">
-          <span className="mr-1 text-blood">✖</span>
-          {linkError}
-        </p>
-      )}
+      <ScreenTitle>{t.search}</ScreenTitle>
       {query.length < 2 && !text.trim() && history.length > 0 ? (
         <section aria-label={t.recentSearches} className="max-w-xl">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="font-type text-xs uppercase tracking-[0.2em] text-muted">{t.recentSearches}</h2>
-            <button type="button" onClick={() => saveSettings({ searchHistory: [] })} className="font-type text-xs text-muted underline-offset-2 hover:text-text hover:underline">
+            <h2 className="text-xs font-medium uppercase tracking-wider text-muted">{t.recentSearches}</h2>
+            <button type="button" onClick={() => saveSettings({ searchHistory: [] })} className="text-xs text-muted underline-offset-2 hover:text-text hover:underline">
               {t.clearHistory}
             </button>
           </div>

@@ -1,10 +1,10 @@
-import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useT } from "@/i18n";
 import { call } from "@/lib/sky";
 import { closeCheck, useCheck } from "@/state/check";
 import { useUi } from "@/state/ui";
 import { MarkerButton, PaperButton } from "./ui/Buttons";
+import Modal from "./ui/Modal";
 
 /**
  * SoundCloud's bot protection stopped an action. Two ways on: do it on soundcloud.com in a window of the app (the
@@ -16,13 +16,6 @@ export default function CheckDialog() {
   const pending = useCheck((s) => s.pending);
   const toast = useUi((s) => s.showToast);
   const [state, setState] = useState<"ask" | "waiting" | "failed">("ask");
-
-  useEffect(() => {
-    if (!pending) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && state !== "waiting" && closeCheck();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pending, state]);
 
   const close = () => {
     closeCheck();
@@ -49,28 +42,39 @@ export default function CheckDialog() {
   };
 
   return (
-    <AnimatePresence>
+    <Modal
+      open={!!pending}
+      onClose={close}
+      dismissible={state !== "waiting"}
+      label={pending?.action || t.checkTitle}
+      zClass="z-[75]"
+      className="w-[26rem] max-w-[92vw] p-5"
+    >
       {pending && (
-        <motion.div className="fixed inset-0 z-[75] grid place-items-center bg-black/50" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.08 } }}>
-          <div role="dialog" aria-label={t.checkTitle} className="float-card paper-fill sketch sketch-thin w-[36rem] max-w-[92vw] rounded-md p-5 shadow-[4px_6px_0_rgba(0,0,0,0.5)]">
-            <h2 className="display-heading -rotate-1 text-2xl text-text">{t.checkTitle.toLowerCase()}</h2>
-            <p className="mt-3 text-sm leading-relaxed text-text/90">{t.checkText(pending.action)}</p>
-            {state === "waiting" && <p className="mt-3 font-type text-sm text-glow">{t.checkWaiting}</p>}
-            {state === "failed" && <p className="mt-3 text-sm text-muted">{t.checkFailed}</p>}
-            <div className="mt-5 flex flex-wrap justify-end gap-2">
-              <PaperButton onClick={close} disabled={state === "waiting"}>
-                {t.cancel}
-              </PaperButton>
-              <PaperButton onClick={inBrowser}>{t.checkBrowser}</PaperButton>
-              {state !== "failed" && (
-                <MarkerButton onClick={() => void inApp()} disabled={state === "waiting"}>
-                  {t.checkInApp}
-                </MarkerButton>
-              )}
-            </div>
+        <div>
+          <h2 className="text-[16px] font-semibold text-text">{t.checkTitle}</h2>
+          <p className="mt-2.5 text-sm leading-relaxed text-text/90">{t.checkText(pending.action)}</p>
+          {state === "waiting" && (
+            <p role="status" className="mt-3 text-sm text-[var(--accent)]">
+              {t.checkWaiting}
+            </p>
+          )}
+          {state === "failed" && (
+            <p role="alert" className="mt-3 text-sm text-[var(--blood)]">
+              {t.checkFailed}
+            </p>
+          )}
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <PaperButton onClick={close} disabled={state === "waiting"}>
+              {t.cancel}
+            </PaperButton>
+            <PaperButton onClick={inBrowser}>{t.checkBrowser}</PaperButton>
+            <MarkerButton onClick={() => void inApp()} disabled={state === "waiting"}>
+              {state === "failed" ? t.tryAgainHere : t.checkInApp}
+            </MarkerButton>
           </div>
-        </motion.div>
+        </div>
       )}
-    </AnimatePresence>
+    </Modal>
   );
 }

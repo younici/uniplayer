@@ -11,15 +11,6 @@ import Icon from "../ui/Icon";
 
 export const ROW_HEIGHT = 56;
 
-/** Yellow marker stroke at the left edge of the playing row. */
-function MarkerStroke() {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 8 56" preserveAspectRatio="none" className="absolute left-0 top-1 h-[calc(100%-0.5rem)] w-2 text-glow">
-      <path d="M4.2 2 C 3.1 14, 5 27, 3.6 40 C 3.2 46, 4.6 51, 4 54" fill="none" stroke="currentColor" strokeWidth={4} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-    </svg>
-  );
-}
-
 interface Props {
   track: Track;
   index: number;
@@ -29,8 +20,9 @@ interface Props {
 }
 
 /**
- * One track. Plain and readable; no filters here, there are thousands of these. The playing one gets the marker
- * stroke, a scratched ✦ and its title in --glow. Double-click or Enter plays; ↑/↓ move between rows.
+ * One track row. The active playing track uses a subtle surface tint with an accent title and equalizer indicator.
+ * Single-click play works via the hover/focus play control on the index or cover; double-click or Enter plays too,
+ * and ↑/↓ move between rows while title and artist links remain Tab-reachable.
  */
 function TrackRow({ track, index, current, playing, onPlay }: Props) {
   const t = useT();
@@ -62,17 +54,18 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
       e.preventDefault();
       const r = e.currentTarget.getBoundingClientRect();
       openMenu(r.left + 48, r.top + r.height / 2, track);
-    }
-    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const row = e.currentTarget.parentElement?.[e.key === "ArrowDown" ? "nextElementSibling" : "previousElementSibling"];
       (row?.firstElementChild as HTMLElement | null)?.focus();
     }
   };
 
+  const playLabel = current && playing ? `${t.pause}: ${track.title}` : `${t.play}: ${track.title}`;
+
   return (
     <div
-      role="row"
+      role="listitem"
       tabIndex={0}
       aria-current={current || undefined}
       aria-disabled={unplayable || undefined}
@@ -83,51 +76,86 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
         openMenu(e.clientX, e.clientY, track);
       }}
       onKeyDown={onKey}
-      className={`group relative grid h-full grid-cols-[2.25rem_2.75rem_minmax(0,1fr)_auto_3.5rem] items-center gap-3 rounded-md pl-3 pr-2 outline-offset-[-2px] hover:bg-[var(--row-hover)] ${unplayable ? "opacity-45" : ""}`}
+      className={`group relative grid h-full grid-cols-[2.25rem_2.75rem_minmax(0,1fr)_auto_3.5rem] items-center gap-3 rounded-md pl-2 pr-2 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px] ${current ? "bg-[var(--s-sel)]" : "hover:bg-[var(--row-hover)]"} ${unplayable ? "opacity-45" : ""}`}
     >
-      {current && <MarkerStroke />}
       <button
         type="button"
         tabIndex={-1}
-        aria-label={`${t.play}: ${track.title}`}
+        aria-label={playLabel}
         onClick={() => onPlay(index)}
-        className="grid h-8 w-8 place-items-center font-type text-xs text-muted"
+        className="grid h-8 w-8 place-items-center rounded-md font-type text-xs text-muted hover:text-text"
       >
         {current ? (
-          <span className={`text-base text-glow ${playing ? "" : "opacity-70"}`} aria-hidden="true">
-            ✦
-          </span>
+          <>
+            <Icon name={playing ? "wave" : "play"} size={15} className={`text-[var(--accent)] group-focus-within:hidden group-hover:hidden ${playing ? "" : "opacity-80"}`} />
+            <Icon name={playing ? "pause" : "play"} size={15} className="hidden text-[var(--accent)] group-focus-within:block group-hover:block" />
+          </>
         ) : (
           <>
-            <span className="group-hover:hidden">{index + 1}</span>
-            <Icon name="play" size={16} className="hidden text-text group-hover:block" />
+            <span className="tabular-nums group-focus-within:hidden group-hover:hidden">{index + 1}</span>
+            <Icon name="play" size={15} className="hidden text-text group-focus-within:block group-hover:block" />
           </>
         )}
       </button>
-      <div className="h-10 w-10 overflow-hidden rounded-sm bg-[var(--paper)]">
+      <div className="relative h-10 w-10 overflow-hidden rounded-sm bg-[var(--paper)]">
         {track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" draggable={false} />}
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={playLabel}
+          onClick={() => onPlay(index)}
+          className="absolute inset-0 grid place-items-center bg-black/55 text-white opacity-0 transition-opacity hover:bg-black/65 group-focus-within:opacity-100 group-hover:opacity-100"
+        >
+          <Icon name={current && playing ? "pause" : "play"} size={16} />
+        </button>
       </div>
       <div className="min-w-0">
-        <button type="button" tabIndex={-1} onClick={() => go({ name: "track", id: track.id })} className={`block max-w-full truncate text-left text-[0.95rem] font-medium hover:underline ${current ? "text-glow" : "text-text"}`}>
+        <button
+          type="button"
+          onClick={() => go({ name: "track", id: track.id })}
+          className={`block max-w-full truncate rounded-sm text-left text-[0.95rem] font-medium hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 ${current ? "text-[var(--accent)]" : "text-text"}`}
+        >
           {track.title}
         </button>
         <div className="flex min-w-0 items-center gap-2 text-sm text-muted">
-          <button type="button" tabIndex={-1} className="truncate hover:text-text hover:underline" onClick={() => go({ name: "profile", userId: track.user.id })}>
+          <button
+            type="button"
+            className="truncate rounded-sm hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2"
+            onClick={() => go({ name: "profile", userId: track.user.id })}
+          >
             {track.artist}
           </button>
-          {badge && <span className={`shrink-0 rounded-sm border border-current px-1 font-type text-[0.65rem] uppercase leading-4 ${alt ? "text-glow" : ""}`}>{badge}</span>}
+          {badge && <span className={`shrink-0 rounded-sm border border-current px-1 font-type text-[0.65rem] uppercase leading-4 ${alt ? "text-[var(--accent)]" : ""}`}>{badge}</span>}
         </div>
       </div>
       <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
         {unplayable && (
-          <button type="button" aria-label={t.openOnSoundCloud} title={t.openOnSoundCloud} className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text" onClick={() => void call("shell:open", track.permalinkUrl)}>
+          <button
+            type="button"
+            aria-label={t.openOnSoundCloud}
+            title={t.openOnSoundCloud}
+            className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            onClick={() => void call("shell:open", track.permalinkUrl)}
+          >
             <Icon name="external" size={17} />
           </button>
         )}
-        <button type="button" aria-label={t.playNext} title={t.playNext} className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text" onClick={() => player.playNext(track)}>
+        <button
+          type="button"
+          aria-label={t.playNext}
+          title={t.playNext}
+          className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          onClick={() => player.playNext(track)}
+        >
           <Icon name="playNext" size={18} />
         </button>
-        <button type="button" aria-label={t.addToQueue} title={t.addToQueue} className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text" onClick={() => player.addToQueue(track)}>
+        <button
+          type="button"
+          aria-label={t.addToQueue}
+          title={t.addToQueue}
+          className="grid h-8 w-8 place-items-center rounded-full text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          onClick={() => player.addToQueue(track)}
+        >
           <Icon name="queue" size={18} />
         </button>
       </div>

@@ -4,7 +4,7 @@ import { useT } from "@/i18n";
 import { sleep, useSleep } from "@/state/sleep";
 import { IconButton } from "../ui/Buttons";
 
-const CHOICES = [15, 30, 45, 60, 90, 120];
+const CHOICES = [15, 30, 60];
 
 /** Minutes left, refreshed every 15 s while the timer runs (no per-second re-renders). */
 function useMinutesLeft(endsAt: number | null) {
@@ -48,7 +48,7 @@ export default function SleepTimer() {
     run();
     setOpen(false);
   };
-  const item = "block w-full px-3 py-1.5 text-left text-sm text-text outline-none hover:bg-[var(--row-hover)] focus-visible:bg-[var(--row-hover)]";
+  const item = "block w-full px-3 py-1.5 text-left text-sm text-text hover:bg-[var(--row-hover)] focus-visible:bg-[var(--row-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px]";
 
   return (
     <div ref={ref} className="relative flex items-center">

@@ -3,6 +3,7 @@ import { useEffect, useRef, type CSSProperties } from "react";
 import type { SpectrumLook } from "@shared/ipc";
 import { analyser } from "@/audio/engine";
 import { useT } from "@/i18n";
+import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { useReducedMotion } from "@/lib/reduced-motion";
 import { useSettings } from "@/state/settings";
@@ -10,7 +11,6 @@ import { spectrum } from "./CoverRing";
 import Icon from "../ui/Icon";
 
 const BANDS = 48;
-const accentRgb = () => getComputedStyle(document.documentElement).getPropertyValue("--accent-rgb").trim() || "200, 180, 240";
 
 /** Mounted only when reduced motion is off so the 30 fps interval never runs otherwise. */
 function SpectrumTicker({ tick, idle, look }: { tick: () => void; idle: () => void; look: SpectrumLook }) {
@@ -26,12 +26,13 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const levels = useRef(new Float32Array(BANDS));
   const buf = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const accentRef = useRef("178, 160, 230");
   const reducedMotion = useReducedMotion();
 
   const draw = (silent: boolean) => {
     const cv = canvas.current;
     if (!cv) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.round(cv.clientWidth * dpr);
     const h = Math.round(cv.clientHeight * dpr);
     if (cv.width !== w || cv.height !== h) {
@@ -46,7 +47,7 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
     } else levels.current.fill(0);
     const lv = levels.current;
     g.clearRect(0, 0, w, h);
-    const rgb = look.color === "white" ? "255, 255, 255" : accentRgb();
+    const rgb = look.color === "white" ? "255, 255, 255" : accentRef.current;
     const step = (look.style === "lines" ? 7 : 14) * dpr;
     const n = Math.max(8, Math.floor(w / step));
     const bar = look.style === "lines" ? 2 * dpr : step * 0.62;
@@ -75,12 +76,20 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
     }
   };
 
-  // the resting row as soon as it shows (and after a resize or reduced-motion change)
+  // cache the palette accent so frames never call getComputedStyle; redraw the resting row on palette change
   useEffect(() => {
+    accentRef.current = palette().accent.map(Math.round).join(", ");
     draw(true);
+    const offPalette = onPalette((p) => {
+      accentRef.current = p.accent.map(Math.round).join(", ");
+      if (reducedMotion) draw(true);
+    });
     const ro = new ResizeObserver(() => draw(true));
     if (canvas.current) ro.observe(canvas.current);
-    return () => ro.disconnect();
+    return () => {
+      offPalette();
+      ro.disconnect();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [look.style, look.color, look.mirror, look.height, reducedMotion]);
 

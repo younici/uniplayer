@@ -29,7 +29,9 @@ html[data-design="studio"] {
   --row-hover: rgba(255, 255, 255, 0.05);
   --card: rgba(255, 255, 255, 0.035);
   --card-edge: rgba(255, 255, 255, 0.08);
-  --blood: #d0574a;
+  --blood: #e0675a;
+  --error: var(--blood);
+  --danger: var(--blood);
   --accent: rgb(178 160 230);
   --accent-rgb: 178, 160, 230;
   --on-accent: #120d1c;
@@ -270,7 +272,7 @@ html[data-design="studio"] .font-type.uppercase {
   font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.12em;
-  color: rgba(236, 236, 239, 0.45);
+  color: rgba(236, 236, 239, 0.65);
 }
 /* the title bar's name: small and plain */
 html[data-design="studio"] header.panel .display-heading {
@@ -302,4 +304,10 @@ html[data-design="studio"] nav button[aria-current="page"]::before {
 html[data-design="studio"] h1.display-heading::first-letter,
 html[data-design="studio"] h2.display-heading::first-letter {
   text-transform: uppercase;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-design="studio"] {
+    transition: none;
+  }
 }

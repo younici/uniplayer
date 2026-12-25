@@ -15,7 +15,6 @@ import { useSettings } from "@/state/settings";
 import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 import { IconButton } from "../ui/Buttons";
-import MarkerEdge from "../deco/MarkerEdge";
 import Icon from "../ui/Icon";
 
 const key = (id: number) => ["lyrics", id] as const;
@@ -160,15 +159,29 @@ function useSyncNext(go: boolean, model: string | undefined) {
   }, [go, next, qc, model]);
 }
 
+/** Index of the last line that has started (a small lead so the light comes with the voice, not after it). */
+function activeLineIndex(lines: NonNullable<Lyrics["synced"]>, position: number): number {
+  const target = position + 0.25;
+  let lo = 0;
+  let hi = lines.length - 1;
+  let at = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid]!.t <= target) {
+      at = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return at;
+}
+
 /** Synced words: the line being sung is lit and kept in view; a click on a line jumps there. */
 function SyncedLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
-  const position = usePosition((s) => s.position);
+  const at = usePosition((s) => activeLineIndex(lines, s.position));
   const box = useRef<HTMLOListElement>(null);
   const userScroll = useRef(0);
-  // the last line that has started (a small lead so the light comes with the voice, not after it)
-  let at = -1;
-  for (let i = 0; i < lines.length; i++) if (lines[i]!.t <= position + 0.25) at = i;
-  else break;
 
   useEffect(() => {
     if (at < 0 || Date.now() - userScroll.current < 4000) return;
@@ -574,7 +587,6 @@ export default function LyricsPanel() {
           onKeyDown={(e) => e.key === "Escape" && close()}
           className="panel absolute bottom-0 right-0 top-0 z-40 flex w-[380px] flex-col shadow-[-8px_0_24px_rgba(0,0,0,0.45)]"
         >
-          <MarkerEdge side="left" seed="d" />
           <div className="flex items-center justify-between px-4 pb-1 pt-4">
             <h2 className="display-heading -rotate-1 text-3xl text-text">{t.lyrics.toLowerCase()}</h2>
             <IconButton icon="close" label={t.close} onClick={close} size={16} />

@@ -74,13 +74,15 @@ function Line({
 
 /**
  * A colour in the app's own controls (not the system's picker): hue, saturation and lightness ranges whose tracks
- * show the colours they go through, the colour's code, and a few ready ones. `maxLight` keeps it dark (the interface
- * colour); the hue is kept while the colour is grey, so moving saturation up again finds it.
+ * show the colours they go through, the colour's code, and a few ready ones. `minLight` keeps accents bright enough
+ * to read on dark glass (defaults to 55 in accent mode); `maxLight` keeps surfaces dark. The hue is kept while the
+ * colour is grey, so moving saturation up again finds it.
  */
 export function ColorPicker({
   value,
   onChange,
   presets,
+  minLight,
   maxLight = 100,
   sample,
   labels,
@@ -88,13 +90,15 @@ export function ColorPicker({
   value: string;
   onChange: (hex: string) => void;
   presets: string[];
+  minLight?: number;
   maxLight?: number;
   /** the preview: white text on it (the interface colour), or the colour glowing (the accent) */
   sample: "text" | "glow";
   labels: { hue: string; saturation: string; lightness: string; code: string };
 }) {
-  // a colour saved before the limit (or a theme's) shows at the limit, as it is applied
-  const within = (c: HSL): HSL => [c[0], c[1], Math.min(c[2], maxLight)];
+  const lo = minLight ?? (sample === "glow" ? 55 : 0);
+  // a colour saved before the limit (or a theme's) shows within the allowed range, as it is applied
+  const within = (c: HSL): HSL => [c[0], c[1], clamp(c[2], lo, maxLight)];
   const [hsl, setHsl] = useState<HSL>(() => within(toHsl(value)));
   const [code, setCode] = useState<string | null>(null);
   // the colour changed from outside (a preset, a reset, a theme): follow it
@@ -105,7 +109,7 @@ export function ColorPicker({
   }
   const [h, s, l] = hsl;
   const set = (next: HSL) => {
-    const fixed: HSL = [next[0], next[1], clamp(next[2], 0, maxLight)];
+    const fixed: HSL = [next[0], next[1], clamp(next[2], lo, maxLight)];
     setHsl(fixed);
     setCode(null);
     const hex = toHex(fixed);
@@ -183,10 +187,10 @@ export function ColorPicker({
         <Line
           label={labels.lightness}
           value={l}
-          min={0}
+          min={lo}
           max={maxLight}
           shown={`${l}%`}
-          track={`linear-gradient(90deg, ${css([h, s, 0])}, ${css([h, s, maxLight / 2])}, ${css([h, s, maxLight])})`}
+          track={`linear-gradient(90deg, ${css([h, s, lo])}, ${css([h, s, (lo + maxLight) / 2])}, ${css([h, s, maxLight])})`}
           onChange={(v) => set([h, s, v])}
         />
       </div>

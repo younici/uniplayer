@@ -305,7 +305,7 @@ export const uk: Dict = {
   moveUp: "Вище",
   removeFromPlaylist: "Прибрати з цього плейлиста",
   removedFrom: (title: string) => `Прибрано з «${title}»`,
-  deletePlaylist: "Видалити плейлист",
+  deletePlaylist: "Видалити",
   deletePlaylistConfirm: (title: string) => `Видалити «${title}»? Це не можна скасувати.`,
   playlistDeleted: "Плейлист видалено",
   onThisComputer: "На цьому комп'ютері",
@@ -844,7 +844,7 @@ export const uk: Dict = {
   errUnknown: "Щось пішло не так.",
   retry: "Повторити",
   // login / empty
-  loginTitle: "вхід",
+  loginTitle: "Вхід",
   loginHint: "Ваші вподобання і плейлисти, без реклами.",
   loginInApp: "Увійти в SoundCloud",
   loginInAppHint: "Відкриває SoundCloud просто тут і входить автоматично. Для входу через Google або Apple скористайтеся браузером нижче.",
@@ -1021,4 +1021,16 @@ export const uk: Dict = {
   connectSignInHint: "Увійдіть в акаунт UniPlayer у Налаштуваннях, щоб керувати музикою між пристроями.",
   connectFailed: "Не вдалося зв'язатися з іншим пристроєм",
   connectTransferred: (name: string) => `Відтворення перенесено на ${name}`,
+
+  // wave 1e polish & dialogs
+  undo: "Скасувати",
+  queueCleared: "Чергу очищено",
+  artistBlocked: (name: string) => `Приховано ${name}`,
+  moreSignInOptions: "Інші способи входу",
+  tryAgainHere: "Спробувати знову",
+  leaveRoomConfirm: "Покинути кімнату прослуховування?",
+  disconnectAllConfirm: "Відключити всі інші пристрої від акаунту?",
+  moreControls: "Ще",
+  homeStartImport: "Імпорт плейлистів",
+  homeStartLocal: "Музика з диска",
 };

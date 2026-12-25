@@ -1,6 +1,17 @@
 import { create } from "zustand";
 import type { Track } from "@shared/types";
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  action?: ToastAction;
+}
+
 interface UiStore {
   queueOpen: boolean;
   toggleQueue(): void;
@@ -37,9 +48,10 @@ interface UiStore {
   skipped: Track | null;
   noteSkipped(track: Track): void;
   clearSkipped(): void;
-  /** a short message at the bottom ("Link copied") */
-  toast: { id: number; text: string } | null;
-  showToast(text: string): void;
+  /** a short message at the bottom ("Link copied"), optionally with an action button (e.g. Undo) */
+  toast: ToastMessage | null;
+  showToast(text: string, action?: ToastAction): void;
+  dismissToast(): void;
 }
 
 export type FullTab = "lyrics" | "queue" | "visualizer";
@@ -98,9 +110,13 @@ export const useUi = create<UiStore>((set) => ({
     set({ skipped: null });
   },
   toast: null,
-  showToast: (text) => {
+  showToast: (text, action) => {
     window.clearTimeout(toastTimer);
-    set({ toast: { id: Date.now(), text } });
-    toastTimer = window.setTimeout(() => set({ toast: null }), 2200);
+    set({ toast: { id: Date.now(), text, action } });
+    toastTimer = window.setTimeout(() => set({ toast: null }), action ? 5000 : 3000);
+  },
+  dismissToast: () => {
+    window.clearTimeout(toastTimer);
+    set({ toast: null });
   },
 }));

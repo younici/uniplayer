@@ -45,18 +45,15 @@ export default function Track({ id }: { id: number }) {
   return (
     <Screen label={tr.title}>
       <header className="mb-6 flex items-end gap-6">
-        <div className="paper-fill tape relative h-52 w-52 shrink-0 -rotate-2 rounded-md p-2">
-          <div className="card-frame" aria-hidden="true" />
-          <div className="h-full w-full overflow-hidden rounded-sm bg-[var(--sky)]">
-            {tr.artworkUrl && <img src={artwork(tr.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
-          </div>
+        <div className="h-52 w-52 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)]">
+          {tr.artworkUrl && <img src={artwork(tr.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
         </div>
         <div className="min-w-0 pb-1">
-          <div className="font-type text-xs uppercase tracking-[0.2em] text-muted">
+          <div className="text-xs uppercase tracking-wider text-muted">
             {t.track}
             {tr.playability !== "ok" && <span className="ml-2 rounded-sm border border-current px-1">{t[tr.playability]}</span>}
           </div>
-          <h1 className={`display-heading my-1 line-clamp-2 text-4xl leading-tight ${current ? "text-glow" : "text-text"}`}>{tr.title}</h1>
+          <h1 className={`my-1 line-clamp-2 text-3xl font-semibold leading-tight tracking-[-0.02em] ${current ? "text-[var(--accent)]" : "text-text"}`}>{tr.title}</h1>
           <button type="button" className="text-lg text-muted hover:text-text hover:underline" onClick={() => go({ name: "profile", userId: tr.user.id })}>
             {tr.artist}
           </button>
@@ -110,19 +107,19 @@ export default function Track({ id }: { id: number }) {
 
       {protectedTrack && (
         <section className="mb-8">
-          <h2 className="display-heading mb-1 -rotate-1 text-3xl text-text">{t.otherUploads}</h2>
+          <h2 className="mb-1 text-lg font-semibold text-text">{t.otherUploads}</h2>
           <p className="mb-3 max-w-2xl text-sm text-muted">{t.otherUploadsHint}</p>
           {others.isPending ? (
             <Loading />
           ) : others.data?.length ? (
             <TrackList tracks={others.data} source={STATIC} label={t.otherUploads} />
           ) : (
-            <p className="font-type text-sm text-muted">{t.noOtherUploads}</p>
+            <p className="text-sm text-muted">{t.noOtherUploads}</p>
           )}
         </section>
       )}
 
-      <h2 className="display-heading mb-3 -rotate-1 text-3xl text-text">{t.similarTracks}</h2>
+      <h2 className="mb-3 text-lg font-semibold text-text">{t.similarTracks}</h2>
       {related.isPending ? (
         <Loading />
       ) : related.isError ? (

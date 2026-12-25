@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { SteamWallpaper } from "@shared/types";
+import Modal from "@/components/ui/Modal";
 import { useT } from "@/i18n";
 import { call } from "@/lib/sky";
 import { fitTo, probe, to2K } from "@/lib/videoFit";
@@ -21,7 +22,6 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
   const [waiting, setWaiting] = useState(false);
   const [original, setOriginal] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
-  const box = useRef<HTMLDivElement>(null);
 
   const lookup = async (raw: string) => {
     const value = raw.trim();
@@ -55,12 +55,6 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
     return () => clearInterval(timer);
   }, [found]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && progress === null && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, progress]);
-
   const go = async () => {
     if (!found?.found) return;
     setProgress(0);
@@ -86,12 +80,12 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[80] grid place-items-center bg-black/50" onPointerDown={(e) => progress === null && !box.current?.contains(e.target as Node) && onClose()}>
-      <div ref={box} role="dialog" aria-label={t.steamImport} className="s-pop w-[30rem] max-w-[92vw] rounded-[var(--r,10px)] p-5 shadow-[0_18px_50px_rgba(0,0,0,0.5)]" data-keys-own>
+    <Modal open onClose={onClose} dismissible={progress === null} label={t.steamImport} zClass="z-[80]" className="w-[30rem] max-w-[92vw] p-5">
+      <div data-keys-own>
         <h2 className="text-[15px] font-semibold text-text">{t.steamImport}</h2>
         <p className="mt-1 text-sm leading-relaxed text-muted">{t.steamImportHint}</p>
         <form onSubmit={(e) => void find(e)} className="mt-3 flex gap-2">
-          <label className="field sketch sketch-thin paper-fill flex min-w-0 flex-1 rounded-md">
+          <label className="flex min-w-0 flex-1 rounded-[var(--r2)] border border-[var(--s-line)] bg-white/[0.04] focus-within:border-[var(--accent)]">
             <input
               autoFocus
               value={link}
@@ -109,7 +103,7 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
               }}
               placeholder="https://steamcommunity.com/sharedfiles/filedetails/?id=…"
               aria-label={t.steamLink}
-              className="min-w-0 flex-1 px-3 py-2 text-sm text-text placeholder:text-muted/60"
+              className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text outline-none placeholder:text-muted/60"
             />
           </label>
           <button type="submit" disabled={!link.trim() || searching || progress !== null} className="s-btn">
@@ -176,6 +170,6 @@ export default function SteamImport({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
-    </div>
+    </Modal>
   );
 }

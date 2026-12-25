@@ -230,6 +230,8 @@ export function initConnectStore(): void {
     .catch(() => undefined);
 
   usePlayer.subscribe((p) => {
+    if (!useConnect.getState().state.connected || inRoom()) return;
+
     const isPlaying = p.status === "playing";
     const becamePlaying = isPlaying && !wasPlaying;
     if (p.status !== "loading") wasPlaying = isPlaying;
@@ -238,7 +240,7 @@ export function initConnectStore(): void {
     if (nextKey === lastKey) return;
     lastKey = nextKey;
 
-    if (applyingRemote || inRoom() || !useConnect.getState().state.connected) return;
+    if (applyingRemote) return;
     if (becamePlaying) {
       const suppressClaim = remotePendingTransfer;
       remotePendingTransfer = false;

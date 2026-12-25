@@ -92,3 +92,9 @@
   font-size: 0.78em;
   opacity: 0.8;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .np-skel {
+    animation: none;
+  }
+}

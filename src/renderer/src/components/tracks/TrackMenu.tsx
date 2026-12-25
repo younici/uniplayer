@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { queryClient } from "@/api/queries";
 import { useT } from "@/i18n";
 import { canEdit, removeFromPlaylist } from "@/lib/playlists";
@@ -15,8 +15,15 @@ import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 import Icon, { type IconName } from "../ui/Icon";
 
+interface MenuItem {
+  icon: IconName;
+  label: string;
+  run: () => void;
+  danger?: boolean;
+}
+
 /**
- * The track context menu: right click (or the menu key / Shift+F10) on a track. A paper card at the pointer, kept
+ * The track context menu: right click (or the menu key / Shift+F10) on a track. A floating card at the pointer, kept
  * inside the window; ↑/↓ move, Enter picks, Esc or a click elsewhere closes.
  */
 export default function TrackMenu() {
@@ -67,7 +74,7 @@ export default function TrackMenu() {
   const roomHost = useRoom((s) => (s.room ? s.room.host === s.me : null));
 
   /** For a protected track: try another found upload, open the one that plays, or switch substitution for it. */
-  const substituteItems = (tr: Track): { icon: IconName; label: string; run: () => void }[] => {
+  const substituteItems = (tr: Track): MenuItem[] => {
     if (tr.playability === "ok") return [];
     const { prefs } = useSettings.getState();
     if (!prefs.substitute) return [];
@@ -82,8 +89,9 @@ export default function TrackMenu() {
       { icon: "block", label: t.dontSubstitute, run: () => player.setSubstitute(tr, false) },
     ];
   };
+
   // in a listening room the queue is the room's: the host adds to it, the others suggest
-  const queueItems: { icon: IconName; label: string; run: () => void }[] = !track
+  const queueItems: MenuItem[] = !track
     ? []
     : roomHost === null
       ? [
@@ -96,7 +104,8 @@ export default function TrackMenu() {
             { icon: "queue", label: t.roomAddToQueue, run: () => player.addToQueue(track) },
           ]
         : [{ icon: "users", label: t.roomSuggest, run: () => player.addToQueue(track) }];
-  const fromOwnList: { icon: IconName; label: string; run: () => void }[] =
+
+  const fromOwnList: MenuItem[] =
     track && ownList
       ? [
           {
@@ -110,54 +119,76 @@ export default function TrackMenu() {
           },
         ]
       : [];
-  const localItems: { icon: IconName; label: string; run: () => void; danger?: boolean }[] = !track
-    ? []
-    : [
-        // a room can't play it (nobody else has the file)
-        ...(roomHost === null ? queueItems : []),
-        ...(localLikes ? [{ icon: "heart" as IconName, label: likes.has(track.id) ? t.unlike : t.like, run: () => void toggleLike(track) }] : []),
-        { icon: "plus", label: t.addToPlaylist, run: () => openPicker(track) },
-        ...fromOwnList,
-        { icon: "external", label: t.localShowInFolder, run: () => void call("local:show", track.id) },
-        {
-          icon: "close",
-          label: t.localRemove,
-          danger: true,
-          run: () => void call("local:remove", track.id).then(() => queryClient.invalidateQueries({ queryKey: ["local-tracks"] })),
-        },
-      ];
-  const items: { icon: IconName; label: string; run: () => void; danger?: boolean }[] = !track
+
+  const groups: MenuItem[][] = !track
     ? []
     : isLocalTrack(track.id)
-      ? localItems
+      ? [
+          // a room can't play it (nobody else has the file)
+          roomHost === null ? queueItems : [],
+          [
+            ...(localLikes ? [{ icon: "heart" as IconName, label: likes.has(track.id) ? t.unlike : t.like, run: () => void toggleLike(track) }] : []),
+            { icon: "plus", label: t.addToPlaylist, run: () => openPicker(track) },
+            ...fromOwnList,
+          ],
+          [{ icon: "external", label: t.localShowInFolder, run: () => void call("local:show", track.id) }],
+          [
+            {
+              icon: "close",
+              label: t.localRemove,
+              danger: true,
+              run: () => void call("local:remove", track.id).then(() => queryClient.invalidateQueries({ queryKey: ["local-tracks"] })),
+            },
+          ],
+        ]
       : [
-        ...queueItems,
-        ...(signedIn || localLikes ? [{ icon: "heart" as IconName, label: likes.has(track.id) ? t.unlike : t.like, run: () => void toggleLike(track) }] : []),
-        // playlists of your own: on SoundCloud signed in, on this computer otherwise
-        { icon: "plus" as IconName, label: t.addToPlaylist, run: () => openPicker(track) },
-        ...fromOwnList,
-        ...(canSend ? [{ icon: "send" as IconName, label: t.sendToFriends, run: () => openSend(track) }] : []),
-        { icon: "play", label: t.goToTrack, run: () => go({ name: "track", id: track.id }) },
-        { icon: "user", label: t.goToArtist, run: () => go({ name: "profile", userId: track.user.id }) },
-        {
-          icon: "link",
-          label: t.copyLink,
-          run: () => {
-            void call("clipboard:write", track.permalinkUrl).then(() => toast(t.linkCopied));
-          },
-        },
-        { icon: "external", label: t.openOnSoundCloud, run: () => void call("shell:open", track.permalinkUrl) },
-        ...substituteItems(track),
-        {
-          icon: "block",
-          label: t.blockArtist(track.user.username),
-          danger: true,
-          run: () => {
-            const { prefs, setPref } = useSettings.getState();
-            if (!prefs.blockedArtists.some((a) => a.id === track.user.id)) setPref("blockedArtists", [...prefs.blockedArtists, { id: track.user.id, username: track.user.username }]);
-          },
-        },
-      ];
+          queueItems,
+          [
+            ...(signedIn || localLikes ? [{ icon: "heart" as IconName, label: likes.has(track.id) ? t.unlike : t.like, run: () => void toggleLike(track) }] : []),
+            // playlists of your own: on SoundCloud signed in, on this computer otherwise
+            { icon: "plus", label: t.addToPlaylist, run: () => openPicker(track) },
+            ...fromOwnList,
+          ],
+          [
+            ...(canSend ? [{ icon: "send" as IconName, label: t.sendToFriends, run: () => openSend(track) }] : []),
+            { icon: "play", label: t.goToTrack, run: () => go({ name: "track", id: track.id }) },
+            { icon: "user", label: t.goToArtist, run: () => go({ name: "profile", userId: track.user.id }) },
+            {
+              icon: "link",
+              label: t.copyLink,
+              run: () => {
+                void call("clipboard:write", track.permalinkUrl).then(() => toast(t.linkCopied));
+              },
+            },
+            { icon: "external", label: t.openOnSoundCloud, run: () => void call("shell:open", track.permalinkUrl) },
+            ...substituteItems(track),
+          ],
+          [
+            {
+              icon: "block",
+              label: t.blockArtist(track.user.username),
+              danger: true,
+              run: () => {
+                const { prefs, setPref } = useSettings.getState();
+                if (!prefs.blockedArtists.some((a) => a.id === track.user.id)) {
+                  const artist = { id: track.user.id, username: track.user.username };
+                  setPref("blockedArtists", [...prefs.blockedArtists, artist]);
+                  toast(t.artistBlocked(artist.username), {
+                    label: t.undo,
+                    onClick: () => {
+                      const cur = useSettings.getState();
+                      cur.setPref(
+                        "blockedArtists",
+                        cur.prefs.blockedArtists.filter((a) => a.id !== artist.id),
+                      );
+                    },
+                  });
+                }
+              },
+            },
+          ],
+        ];
+  const visibleGroups = groups.filter((g) => g.length > 0);
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") return close();
@@ -184,20 +215,25 @@ export default function TrackMenu() {
           style={{ ...pos, transformOrigin: "top left" }}
         >
           <div className="truncate px-3 pb-1.5 pt-0.5 font-type text-xs text-muted">{track?.title}</div>
-          {items.map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                close();
-                item.run();
-              }}
-              className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-sm outline-none hover:bg-[var(--row-hover)] focus-visible:bg-[var(--row-hover)] focus-visible:shadow-none ${item.danger ? "text-muted hover:text-blood" : "text-text"}`}
-            >
-              <Icon name={item.icon} size={16} />
-              <span className="truncate">{item.label}</span>
-            </button>
+          {visibleGroups.map((group, gi) => (
+            <Fragment key={gi}>
+              {gi > 0 && <div role="separator" className="my-1 border-t border-white/[0.08]" />}
+              {group.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    item.run();
+                  }}
+                  className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-sm hover:bg-[var(--row-hover)] focus-visible:bg-[var(--row-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px] ${item.danger ? "text-muted hover:text-blood" : "text-text"}`}
+                >
+                  <Icon name={item.icon} size={16} />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </Fragment>
           ))}
         </motion.div>
       )}

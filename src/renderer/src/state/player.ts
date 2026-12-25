@@ -965,6 +965,15 @@ export const player = {
     const { queue, index } = get();
     set({ queue: queue.slice(0, index + 1), pending: [], source: { kind: "static" }, autoFrom: -1 });
   },
+  restoreUpcoming(upcoming: Track[], pending: number[], source: QueueSource, autoFrom: number) {
+    if (remote || (!upcoming.length && !pending.length)) return;
+    const { queue, index } = get();
+    if (index < 0) return;
+    rebuild++;
+    engine.clearPrefetch();
+    const nextQueue = [...queue.slice(0, index + 1), ...upcoming];
+    set({ queue: nextQueue, pending: [...pending], source, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
+  },
   retry() {
     const { index } = get();
     if (index >= 0) start(index, { startAt: usePosition.getState().position });

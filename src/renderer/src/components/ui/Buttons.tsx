@@ -1,36 +1,66 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import Icon, { type IconName } from "./Icon";
 
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+
 type Base = ButtonHTMLAttributes<HTMLButtonElement> & { children?: ReactNode };
 
-/** Felt-tip filled button with a hand-drawn outline (site: View work). */
+export interface ButtonProps extends Base {
+  variant?: ButtonVariant;
+}
+
+const VARIANT_CLASS: Record<ButtonVariant, string> = {
+  primary: "s-btn pri",
+  secondary: "s-btn",
+  ghost:
+    "inline-flex h-[28px] items-center justify-center gap-[7px] rounded-[var(--r2)] px-3 text-[12px] font-medium whitespace-nowrap text-muted transition-colors hover:bg-[var(--s-hover)] hover:text-text disabled:opacity-50",
+  danger: "s-btn danger",
+};
+
+/** Studio button with `primary`, `secondary`, `ghost`, and `danger` variants. */
+export function Button({ variant = "secondary", className = "", type = "button", children, ...rest }: ButtonProps) {
+  return (
+    <button type={type} className={`${VARIANT_CLASS[variant]} ${className}`} {...rest}>
+      {children}
+    </button>
+  );
+}
+
+/** Primary action button (Studio `.s-btn.pri`). */
 export function MarkerButton({ className = "", children, ...rest }: Base) {
   return (
-    <button type="button" className={`sketch marker-fill inline-flex items-center gap-2 rounded-md px-5 py-2 font-semibold transition-transform hover:-rotate-1 disabled:opacity-60 ${className}`} {...rest}>
+    <Button variant="primary" className={className} {...rest}>
       {children}
-    </button>
+    </Button>
   );
 }
 
-/** Paper button with a thin hand-drawn outline. */
-export function PaperButton({ className = "", children, ...rest }: Base) {
+/** Secondary action button (Studio `.s-btn`), or destructive when `danger` is set. */
+export function PaperButton({ danger = false, className = "", children, ...rest }: Base & { danger?: boolean }) {
   return (
-    <button type="button" className={`sketch sketch-thin paper-fill inline-flex items-center gap-2 rounded-md px-4 py-2 font-medium text-text transition-transform hover:rotate-1 disabled:opacity-60 ${className}`} {...rest}>
+    <Button variant={danger ? "danger" : "secondary"} className={className} {...rest}>
       {children}
-    </button>
+    </Button>
   );
 }
 
-/** Bare icon button; `label` is its accessible name and tooltip. `on` lights it in the glow colour. */
-export function IconButton({ icon, label, on = false, filled = false, size = 20, className = "", ...rest }: Base & { icon: IconName; label: string; on?: boolean; filled?: boolean; size?: number }) {
+/** Studio 32px icon button; `label` is its accessible name and tooltip. `on` highlights it in the accent colour. */
+export function IconButton({
+  icon,
+  label,
+  on = false,
+  filled = false,
+  size = 20,
+  className = "",
+  ...rest
+}: Base & { icon: IconName; label: string; on?: boolean; filled?: boolean; size?: number }) {
   return (
     <button
       type="button"
       aria-label={label}
       title={label}
       aria-pressed={rest["aria-pressed"]}
-      className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition-colors ${on ? "text-glow" : "text-muted hover:text-text"} ${className}`}
-      style={on ? { filter: "drop-shadow(0 0 4px color-mix(in srgb, var(--glow) 60%, transparent))" } : undefined}
+      className={`relative grid h-8 w-8 shrink-0 place-items-center rounded-md transition-colors hover:bg-[var(--s-hover)] disabled:opacity-35 ${on ? "text-[var(--accent)]" : "text-muted hover:text-text"} ${className}`}
       {...rest}
     >
       <Icon name={icon} size={size} filled={filled} />

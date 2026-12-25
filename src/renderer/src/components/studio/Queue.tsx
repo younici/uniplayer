@@ -38,10 +38,24 @@ export function sourceLabel(source: QueueSource, t: ReturnType<typeof useT>): st
   }
 }
 
-function Cover({ url, size }: { url: string | null; size: number }) {
+function Cover({ url, size, onPlay, playLabel }: { url: string | null; size: number; onPlay?: () => void; playLabel?: string }) {
   return (
-    <span className="block shrink-0 overflow-hidden rounded-[4px] bg-white/[0.06]" style={{ width: size, height: size }}>
+    <span className="relative block shrink-0 overflow-hidden rounded-[4px] bg-white/[0.06]" style={{ width: size, height: size }}>
       {url && <img src={artwork(url, size > 40 ? "t300x300" : "large") ?? undefined} alt="" loading="lazy" className="h-full w-full object-cover" draggable={false} />}
+      {onPlay && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onPlay();
+          }}
+          aria-label={playLabel}
+          title={playLabel}
+          className="absolute inset-0 grid place-items-center bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+        >
+          <Icon name="play" size={12} />
+        </button>
+      )}
     </span>
   );
 }
@@ -79,7 +93,7 @@ function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Trac
       className={`s-qi group relative cursor-default ${dragging ? "opacity-40" : ""}`}
     >
       {over && <span aria-hidden="true" className="absolute inset-x-2 -top-px h-0.5 rounded bg-[var(--accent)]" />}
-      <Cover url={track.artworkUrl} size={28} />
+      <Cover url={track.artworkUrl} size={28} onPlay={() => player.jumpTo(index)} playLabel={`${t.play}: ${track.title}`} />
       <span className="min-w-0 flex-1">
         <span className="t flex items-center">
           <span className="truncate">{track.title}</span>
@@ -197,15 +211,19 @@ function History() {
   return (
     <ol>
       {history.slice(0, 100).map((track, i) => (
-        <li key={`${track.id}-${i}`}>
-          <button type="button" onDoubleClick={() => player.playFrom(history, i, { kind: "static" })} onKeyDown={(e) => e.key === "Enter" && player.playFrom(history, i, { kind: "static" })} className="s-qi">
-            <Cover url={track.artworkUrl} size={28} />
-            <span className="min-w-0 flex-1">
-              <span className="t block">{track.title}</span>
-              <span className="s block">{track.artist}</span>
-            </span>
-            <span className="d">{duration(track.durationMs)}</span>
-          </button>
+        <li
+          key={`${track.id}-${i}`}
+          tabIndex={0}
+          onDoubleClick={() => player.playFrom(history, i, { kind: "static" })}
+          onKeyDown={(e) => e.target === e.currentTarget && e.key === "Enter" && player.playFrom(history, i, { kind: "static" })}
+          className="s-qi group cursor-default"
+        >
+          <Cover url={track.artworkUrl} size={28} onPlay={() => player.playFrom(history, i, { kind: "static" })} playLabel={`${t.play}: ${track.title}`} />
+          <span className="min-w-0 flex-1">
+            <span className="t block">{track.title}</span>
+            <span className="s block">{track.artist}</span>
+          </span>
+          <span className="d">{duration(track.durationMs)}</span>
         </li>
       ))}
     </ol>
@@ -222,6 +240,16 @@ export default function StudioQueue() {
   const hasUpcoming = usePlayer((s) => s.queue.length > s.index + 1);
   const inRoom = useRoom((s) => !!s.room);
   const toast = useUi((s) => s.showToast);
+  const clearQueue = () => {
+    const { queue, index, pending, source, autoFrom } = usePlayer.getState();
+    const upcoming = queue.slice(index + 1);
+    const snapPending = [...pending];
+    player.clearUpcoming();
+    toast(t.queueCleared, {
+      label: t.undo,
+      onClick: () => player.restoreUpcoming(upcoming, snapPending, source, autoFrom),
+    });
+  };
   // what plays now and what comes after it, as a playlist of your own
   const saveQueue = async () => {
     const { queue, index } = usePlayer.getState();
@@ -247,7 +275,7 @@ export default function StudioQueue() {
       <div className="mx-1 mb-2.5 flex items-center">
         <b className="text-[13px] font-semibold text-text">{t.queue}</b>
         {tab === "next" && hasUpcoming && (
-          <button type="button" onClick={player.clearUpcoming} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
+          <button type="button" onClick={clearQueue} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
             {t.clearQueue}
           </button>
         )}

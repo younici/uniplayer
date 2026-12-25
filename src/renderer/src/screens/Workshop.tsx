@@ -1,8 +1,8 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AnimatePresence, motion } from "framer-motion";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { WsReported, WsReporter, WsSort, WsTheme } from "@shared/social";
 import SteamImport from "@/components/settings/SteamImport";
+import Modal from "@/components/ui/Modal";
 import Tabs from "@/components/ui/Tabs";
 import Icon from "@/components/ui/Icon";
 import { Screen } from "@/components/ui/Screen";
@@ -20,26 +20,9 @@ import { setViewValue } from "@/state/viewState";
 
 type Tab = WsSort | "mine" | "reports";
 
-function Modal({ label, onClose, children, width = "w-[44rem]" }: { label: string; onClose: () => void; children: ReactNode; width?: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <motion.div
-      className="fixed inset-0 z-[70] grid place-items-center bg-black/50 p-6"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0, transition: { duration: 0.08 } }}
-      onPointerDown={(e) => !ref.current?.contains(e.target as Node) && onClose()}
-    >
-      <div ref={ref} role="dialog" aria-label={label} className={`float-card paper-fill sketch sketch-thin max-h-full max-w-full overflow-y-auto rounded-md shadow-[0_30px_80px_rgba(0,0,0,0.55)] ${width}`} data-keys-own>
-        {children}
-      </div>
-    </motion.div>
-  );
+interface PublishDraft {
+  name: string;
+  description: string;
 }
 
 function Card({ theme, onOpen }: { theme: WsTheme; onOpen: () => void }) {
@@ -165,96 +148,110 @@ function ThemeDialog({ id, quota, onClose }: { id: string; quota: WsQuota | null
   const isLiked = liked?.liked ?? theme?.liked ?? false;
 
   return (
-    <Modal label={theme?.name ?? t.workshop} onClose={onClose}>
-      {q.isPending ? (
-        <div className="p-10">
-          <Loading />
-        </div>
-      ) : !theme ? (
-        <p className="p-8 text-sm text-muted">{t.themeGone}</p>
-      ) : (
-        <>
-          <img src={theme.previewUrl} alt="" className="aspect-[16/10] w-full object-cover" draggable={false} />
-          <div className="flex items-start gap-4 p-5">
-            <div className="min-w-0 flex-1">
-              <h2 className="text-xl font-semibold text-text">{theme.name}</h2>
-              <p className="mt-0.5 text-xs text-muted">
-                {t.byAuthor(theme.author || t.someone)} · {t.installs(theme.installs)}
-              </p>
-              {theme.description && <p className="mt-3 whitespace-pre-line text-sm leading-relaxed text-text/85">{theme.description}</p>}
-              <div className="mt-3 flex flex-wrap gap-1.5 font-type text-[0.65rem] uppercase tracking-wider text-muted">
-                <span className="rounded-[4px] bg-white/[0.06] px-1.5 py-0.5">{theme.look.design === "og" ? "og" : "studio"}</span>
-                <span className="rounded-[4px] bg-white/[0.06] px-1.5 py-0.5">{theme.background ? (theme.background.startsWith("video/") ? t.video : t.bgImage) : t.bgKind[theme.look.bg]}</span>
-                {theme.look.accent && (
-                  <span className="flex items-center gap-1 rounded-[4px] bg-white/[0.06] px-1.5 py-0.5">
-                    <i className="inline-block h-2 w-2 rounded-full" style={{ background: theme.look.accent }} />
-                    {theme.look.accent}
-                  </span>
-                )}
-              </div>
-            </div>
-            <div className="flex shrink-0 flex-col items-end gap-2">
-              {installBlocked ? (
-                <div className="max-w-xs rounded-md border border-white/10 bg-white/[0.04] p-3 text-right">
-                  <p className="text-xs leading-relaxed text-text/90">{t.wsInstallLimitReached}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      openPremiumSettings();
-                    }}
-                    className="marker-fill sketch sketch-thin mt-2 rounded-md px-3 py-1.5 text-xs font-semibold"
-                  >
-                    {t.wsOpenPremium}
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button type="button" disabled={!!busy} onClick={() => void saveToMine()} className="paper-fill sketch sketch-thin rounded-md px-3 py-2 text-sm font-medium text-text disabled:opacity-60">
-                    {busy === "save" ? t.applying : t.wsSaveToMine}
-                  </button>
-                  <button type="button" disabled={!!busy} onClick={() => void apply()} className="marker-fill sketch sketch-thin rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-60">
-                    {busy === "apply" ? t.applying : t.applyTheme}
-                  </button>
-                </div>
-              )}
-              <div className="flex items-center gap-1">
-                {joined && (
-                  <button type="button" onClick={() => void like()} className={`flex items-center gap-1 rounded-md px-2 py-1 text-sm ${isLiked ? "text-glow" : "text-muted hover:text-text"}`} aria-pressed={isLiked}>
-                    <Icon name="heart" size={15} filled={isLiked} />
-                    {likes}
-                  </button>
-                )}
-                {joined && !mine && (
-                  <button type="button" onClick={() => void report()} className="rounded-md px-2 py-1 text-xs text-muted hover:text-text">
-                    {t.report}
-                  </button>
-                )}
-                {(mine || moderator) && (
-                  <button type="button" onClick={() => void remove()} className="rounded-md px-2 py-1 text-xs text-muted hover:text-blood">
-                    {t.delete}
-                  </button>
-                )}
-              </div>
-            </div>
+    <Modal open onClose={onClose} label={theme?.name ?? t.workshop} className="max-h-[90vh] w-[44rem] max-w-[92vw] overflow-y-auto">
+      <div data-keys-own>
+        {q.isPending ? (
+          <div className="p-10">
+            <Loading />
           </div>
-        </>
-      )}
+        ) : !theme ? (
+          <p className="p-8 text-sm text-muted">{t.themeGone}</p>
+        ) : (
+          <>
+            <img src={theme.previewUrl} alt="" className="aspect-[16/10] w-full object-cover" draggable={false} />
+            <div className="flex items-start gap-4 p-5">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-xl font-semibold text-text">{theme.name}</h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  {t.byAuthor(theme.author || t.someone)} · {t.installs(theme.installs)}
+                </p>
+                {theme.description && <p className="mt-3 whitespace-pre-line text-sm leading-relaxed text-text/85">{theme.description}</p>}
+                <div className="mt-3 flex flex-wrap gap-1.5 text-[0.65rem] uppercase tracking-wider text-muted">
+                  <span className="rounded-[4px] bg-white/[0.06] px-1.5 py-0.5">{theme.background ? (theme.background.startsWith("video/") ? t.video : t.bgImage) : t.bgKind[theme.look.bg]}</span>
+                  {theme.look.accent && (
+                    <span className="flex items-center gap-1 rounded-[4px] bg-white/[0.06] px-1.5 py-0.5">
+                      <i className="inline-block h-2 w-2 rounded-full" style={{ background: theme.look.accent }} />
+                      {theme.look.accent}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-col items-end gap-2">
+                {installBlocked ? (
+                  <div className="max-w-xs rounded-md border border-white/10 bg-white/[0.04] p-3 text-right">
+                    <p className="text-xs leading-relaxed text-text/90">{t.wsInstallLimitReached}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        openPremiumSettings();
+                      }}
+                      className="s-btn pri mt-2"
+                    >
+                      {t.wsOpenPremium}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" disabled={!!busy} onClick={() => void saveToMine()} className="s-btn disabled:opacity-60">
+                      {busy === "save" ? t.applying : t.wsSaveToMine}
+                    </button>
+                    <button type="button" disabled={!!busy} onClick={() => void apply()} className="s-btn pri disabled:opacity-60">
+                      {busy === "apply" ? t.applying : t.applyTheme}
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-center gap-1">
+                  {joined && (
+                    <button type="button" onClick={() => void like()} className={`flex items-center gap-1 rounded-md px-2 py-1 text-sm ${isLiked ? "text-glow" : "text-muted hover:text-text"}`} aria-pressed={isLiked}>
+                      <Icon name="heart" size={15} filled={isLiked} />
+                      {likes}
+                    </button>
+                  )}
+                  {joined && !mine && (
+                    <button type="button" onClick={() => void report()} className="rounded-md px-2 py-1 text-xs text-muted hover:text-text">
+                      {t.report}
+                    </button>
+                  )}
+                  {(mine || moderator) && (
+                    <button type="button" onClick={() => void remove()} className="rounded-md px-2 py-1 text-xs text-muted hover:text-[var(--blood)]">
+                      {t.delete}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
     </Modal>
   );
 }
 
 const WORKSHOP_MAX = 25 * 1024 * 1024;
 
-function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () => void }) {
+function PublishDialog({
+  quota,
+  draft,
+  setDraft,
+  onClose,
+  onPublished,
+  onReopen,
+}: {
+  quota: WsQuota | null;
+  draft: PublishDraft;
+  setDraft: (next: PublishDraft) => void;
+  onClose: () => void;
+  onPublished: () => void;
+  onReopen: () => void;
+}) {
   const t = useT();
   const client = useQueryClient();
   const toast = useUi((s) => s.showToast);
   const look = useSettings((s) => s.prefs.look);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
   const [withBackground, setWithBackground] = useState(true);
   const [steam, setSteam] = useState(false);
+  const { name, description } = draft;
   const publishBlocked = quota?.mineCount !== undefined && quota?.maxOnline !== undefined && quota.mineCount >= quota.maxOnline;
   const isFreePublishCap = publishBlocked && quota?.maxOnline === 2;
   const hasOwnBg = look.bg === "file" && !!look.bgFile;
@@ -289,12 +286,14 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
     } catch (err) {
       setPosing(false);
       toast(err instanceof Error && err.message ? err.message : t.serverOffline);
+      onReopen();
       return;
     }
     setPosing(false);
     toast(t.publishing);
     try {
       await call("ws:publish", { name: name.trim(), description: description.trim(), withBackground: canIncludeBg && withBackground, video });
+      onPublished();
       toast(t.published);
       void client.invalidateQueries({ queryKey: ["ws"] });
     } catch (err) {
@@ -302,13 +301,14 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
       if (msg.includes("subscription_limit_reached")) toast(t.wsLimitFreeReached);
       else if (msg.includes("theme_limit_reached")) toast(t.wsLimitMaxReached);
       else toast(errorCode(err) === "subscription" ? t.errSubscription : msg && !/^HTTP/.test(msg) ? msg : t.serverOffline);
+      onReopen();
     }
   };
 
   return (
     <>
-      <Modal label={t.publishLook} onClose={() => { if (!steam) onClose(); }} width="w-[30rem]">
-        <form onSubmit={submit} className="p-5">
+      <Modal open onClose={() => { if (!steam) onClose(); }} dismissible={!steam} label={t.publishLook} className="max-h-[90vh] w-[30rem] max-w-[92vw] overflow-y-auto">
+        <form onSubmit={submit} className="p-5" data-keys-own>
           <h2 className="text-lg font-semibold text-text">{t.publishLook}</h2>
           <p className="mt-1 text-sm leading-relaxed text-muted">{t.publishHint}</p>
           {publishBlocked && (
@@ -321,18 +321,18 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
                     onClose();
                     openPremiumSettings();
                   }}
-                  className="marker-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-semibold"
+                  className="s-btn pri mt-2"
                 >
                   {t.wsOpenPremium}
                 </button>
               )}
             </div>
           )}
-          <label className="field sketch sketch-thin paper-fill mt-4 flex rounded-md">
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t.themeName} aria-label={t.themeName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
+          <label className="mt-4 flex rounded-[var(--r2)] border border-[var(--s-line)] bg-white/[0.04] focus-within:border-[var(--accent)]">
+            <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={40} placeholder={t.themeName} aria-label={t.themeName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text outline-none placeholder:text-muted/70" />
           </label>
-          <label className="field sketch sketch-thin paper-fill mt-2 flex rounded-md">
-            <textarea value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} rows={3} placeholder={t.themeDescription} aria-label={t.themeDescription} className="min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
+          <label className="mt-2 flex rounded-[var(--r2)] border border-[var(--s-line)] bg-white/[0.04] focus-within:border-[var(--accent)]">
+            <textarea value={description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} maxLength={300} rows={3} placeholder={t.themeDescription} aria-label={t.themeDescription} className="min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-sm text-text outline-none placeholder:text-muted/70" />
           </label>
           {hasOwnBg && (
             <label className={`mt-3 flex items-center gap-2 text-sm ${canIncludeBg ? "text-text" : "text-muted opacity-60"}`}>
@@ -344,7 +344,7 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
             <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
               <p className="text-xs leading-relaxed text-muted">{t.wsSteamOnlyWarning}</p>
               {window.sky.platform === "win32" && (
-                <button type="button" onClick={() => setSteam(true)} className="paper-fill sketch sketch-thin mt-2 rounded-md px-3 py-1 text-xs font-medium text-text">
+                <button type="button" onClick={() => setSteam(true)} className="s-btn mt-2">
                   {t.bgSteam}
                 </button>
               )}
@@ -360,10 +360,10 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
             </div>
           )}
           <div className="mt-5 flex justify-end gap-2">
-            <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-sm text-muted hover:text-text">
+            <button type="button" onClick={onClose} className="s-btn">
               {t.cancel}
             </button>
-            <button type="submit" disabled={!name.trim() || fitting !== null || publishBlocked} className="marker-fill sketch sketch-thin rounded-md px-4 py-1.5 text-sm font-semibold disabled:opacity-50">
+            <button type="submit" disabled={!name.trim() || fitting !== null || publishBlocked} className="s-btn pri disabled:opacity-50">
               {t.publish}
             </button>
           </div>
@@ -377,7 +377,6 @@ function PublishDialog({ quota, onClose }: { quota: WsQuota | null; onClose: () 
 
 function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; onOpen: (id: string) => void; onQuota?: (quota: WsQuota) => void }) {
   const t = useT();
-  const open = useNav((s) => s.open);
   const query = useInfiniteQuery({
     queryKey: ["ws", tab, q],
     queryFn: ({ pageParam }) => call("ws:list", tab === "mine" ? "new" : tab, pageParam, q, tab === "mine"),
@@ -407,8 +406,8 @@ function Grid({ tab, q, onOpen, onQuota }: { tab: WsSort | "mine"; q: string; on
           <p className="mt-2 text-sm text-muted">{t.subRequiredBody}</p>
           <button
             type="button"
-            onClick={() => open("settings", { name: "settings" })}
-            className="marker-fill sketch sketch-thin mt-4 rounded-md px-4 py-1.5 text-sm font-semibold"
+            onClick={openPremiumSettings}
+            className="s-btn pri mt-4"
           >
             {t.subOpenSettings}
           </button>
@@ -549,6 +548,7 @@ export default function Workshop() {
   const [q, setQ] = useState("");
   const [opened, setOpened] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [publishDraft, setPublishDraft] = useState<PublishDraft>({ name: "", description: "" });
   const [steam, setSteam] = useState(false);
   const [quota, setQuota] = useState<WsQuota | null>(null);
   const handleQuota = useCallback((next: WsQuota) => {
@@ -641,10 +641,18 @@ export default function Workshop() {
         )}
       </div>
       {tab === "reports" && moderator ? <Reports /> : <Grid tab={tab === "reports" ? "top" : tab} q={tab === "mine" ? "" : q} onOpen={setOpened} onQuota={handleQuota} />}
-      <AnimatePresence>
-        {opened && <ThemeDialog key={opened} id={opened} quota={quota} onClose={() => setOpened(null)} />}
-        {publishing && <PublishDialog key="publish" quota={quota} onClose={() => setPublishing(false)} />}
-      </AnimatePresence>
+      {opened && <ThemeDialog key={opened} id={opened} quota={quota} onClose={() => setOpened(null)} />}
+      {publishing && (
+        <PublishDialog
+          key="publish"
+          quota={quota}
+          draft={publishDraft}
+          setDraft={setPublishDraft}
+          onClose={() => setPublishing(false)}
+          onPublished={() => setPublishDraft({ name: "", description: "" })}
+          onReopen={() => setPublishing(true)}
+        />
+      )}
       {steam && <SteamImport onClose={() => setSteam(false)} />}
     </Screen>
   );

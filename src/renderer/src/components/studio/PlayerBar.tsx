@@ -2,25 +2,38 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { isLocalTrack, artwork, type Track } from "@shared/types";
 import { errorText, useT } from "@/i18n";
 import { duration } from "@/lib/format";
+import { useReducedMotion } from "@/lib/reduced-motion";
 import { useConnectBar } from "@/lib/useConnectBar";
 import { toggleLike, useLiked, useCanLike } from "@/state/likes";
 import { useNav } from "@/state/nav";
 import { player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
 import { useRoom, useRoomSheet } from "@/state/room";
 import { useSettings } from "@/state/settings";
+import { sleep, useSleep } from "@/state/sleep";
 import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 import ConnectSheet from "../player/ConnectSheet";
 import CoverRing from "../player/CoverRing";
-import SleepTimer from "../player/SleepTimer";
 import Waveform from "../player/Waveform";
 import Icon, { type IconName } from "../ui/Icon";
 
-function Btn({ icon, label, on = false, onClick, size = 17, disabled = false }: { icon: IconName; label: string; on?: boolean; onClick: () => void; size?: number; disabled?: boolean }) {
+const SLEEP_CHOICES = [15, 30, 45, 60, 90, 120];
+
+function Btn({ icon, label, on = false, onClick, size = 17, disabled = false, dot = false, expanded }: { icon: IconName; label: string; on?: boolean; onClick: () => void; size?: number; disabled?: boolean; dot?: boolean; expanded?: boolean }) {
   return (
-    <button type="button" className={`s-ib !h-8 !w-8 ${on ? "on" : ""}`} aria-label={label} title={label} aria-pressed={on || undefined} onClick={onClick} disabled={disabled}>
+    <button
+      type="button"
+      className={`s-ib relative !h-8 !w-8 max-[1060px]:!h-[30px] max-[1060px]:!w-[30px] ${on ? "on" : ""}`}
+      aria-label={label}
+      title={label}
+      aria-pressed={expanded === undefined ? on || undefined : undefined}
+      aria-expanded={expanded}
+      onClick={onClick}
+      disabled={disabled}
+    >
       <Icon name={icon} size={size} />
-      {on && <span aria-hidden="true" className="absolute bottom-0.5 h-[3px] w-[3px] rounded-full bg-[var(--accent)]" />}
+      {dot && <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 h-[6px] w-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />}
+      {on && !dot && <span aria-hidden="true" className="absolute bottom-0.5 h-[3px] w-[3px] rounded-full bg-[var(--accent)]" />}
     </button>
   );
 }
@@ -56,19 +69,41 @@ function Elapsed({ override }: { override?: number }) {
   return <span className="w-9 shrink-0 text-right text-[10.5px] tabular-nums text-[var(--s-dim)]">{duration(shown * 1000)}</span>;
 }
 
-/** Where the sound goes: the system default or one of the audio outputs. */
-function Device() {
+/** Minutes left, refreshed every 15 s while the sleep timer runs (no per-second re-renders). */
+function useMinutesLeft(endsAt: number | null) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!endsAt) return;
+    const tick = () => setNow(Date.now());
+    const first = window.setTimeout(tick, 0);
+    const id = window.setInterval(tick, 15_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(id);
+    };
+  }, [endsAt]);
+  return endsAt ? Math.max(1, Math.ceil((endsAt - now) / 60_000)) : null;
+}
+
+/** Secondary player utilities grouped into one Studio popover so the right bar never overflows the waveform. */
+function MoreControls({ track, rooms, inRoom, canSend, sideQueue, toggleSideQueue, openSend }: { track: Track | null; rooms: boolean; inRoom: boolean; canSend: boolean; sideQueue: boolean; toggleSideQueue: () => void; openSend: (track: Track) => void }) {
   const t = useT();
-  const current = useSettings((s) => s.prefs.outputDevice);
+  const { endsAt, endOfTrack } = useSleep();
+  const left = useMinutesLeft(endsAt);
+  const sleepActive = !!endsAt || endOfTrack;
+  const outputDevice = useSettings((s) => s.prefs.outputDevice);
   const setPref = useSettings((s) => s.setPref);
   const [open, setOpen] = useState(false);
+  const [view, setView] = useState<"main" | "sleep" | "device">("main");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const box = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!open) return;
-    void navigator.mediaDevices.enumerateDevices().then((d) => setDevices(d.filter((x) => x.kind === "audiooutput" && x.deviceId !== "default" && x.deviceId !== "communications")));
     const away = (e: PointerEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
     window.addEventListener("pointerdown", away);
     window.addEventListener("keydown", esc);
     return () => {
@@ -76,25 +111,142 @@ function Device() {
       window.removeEventListener("keydown", esc);
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || view !== "device") return;
+    let alive = true;
+    void navigator.mediaDevices.enumerateDevices().then((d) => {
+      if (alive) setDevices(d.filter((x) => x.kind === "audiooutput" && x.deviceId !== "default" && x.deviceId !== "communications"));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [open, view]);
+
+  const toggle = () => {
+    setOpen((o) => {
+      if (!o) setView("main");
+      return !o;
+    });
+  };
+  const close = () => setOpen(false);
   const options = [{ id: "", label: t.systemDefault }, ...devices.map((d, i) => ({ id: d.deviceId, label: d.label || `${t.outputDevice} ${i + 1}` }))];
+  const sleepLabel = endOfTrack ? "♪" : left ? `${left}m` : null;
+  const hasActive = inRoom || sleepActive;
+
   return (
     <div ref={box} className="relative">
-      <Btn icon="device" label={t.outputDevice} on={!!current} onClick={() => setOpen((o) => !o)} />
-      {open && (
-        <div className="s-pop s-glass !absolute bottom-11 right-0 w-72">
-          <div className="s-lbl mx-2 mb-1.5 mt-1">{t.outputDevice}</div>
+      <Btn icon="more" label={t.moreControls} on={open} dot={hasActive} expanded={open} onClick={toggle} />
+      {open && view === "main" && (
+        <div role="dialog" aria-label={t.moreControls} className="s-pop s-glass !absolute bottom-11 right-0 w-60">
+          {rooms && (
+            <button
+              type="button"
+              className={`s-opt ${inRoom ? "on" : ""}`}
+              onClick={() => {
+                if (inRoom) {
+                  if (!sideQueue) toggleSideQueue();
+                } else {
+                  useRoomSheet.setState({ open: true });
+                }
+                close();
+              }}
+            >
+              <Icon name="users" size={16} />
+              <span className="min-w-0 flex-1 truncate">{t.listenTogether}</span>
+              {inRoom && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />}
+            </button>
+          )}
+          {canSend && track && !isLocalTrack(track.id) && (
+            <button
+              type="button"
+              className="s-opt"
+              onClick={() => {
+                openSend(track);
+                close();
+              }}
+            >
+              <Icon name="send" size={16} />
+              <span className="min-w-0 flex-1 truncate">{t.sendToFriends}</span>
+            </button>
+          )}
+          <button type="button" className={`s-opt ${sleepActive ? "on" : ""}`} onClick={() => setView("sleep")}>
+            <Icon name="moon" size={16} />
+            <span className="min-w-0 flex-1 truncate">{t.sleepTimer}</span>
+            {sleepLabel && <span className="text-[11px] font-semibold tabular-nums text-[var(--accent)]">{sleepLabel}</span>}
+            <Icon name="forward" size={13} className="text-[var(--s-dim)]" />
+          </button>
+          <button type="button" className={`s-opt ${outputDevice ? "on" : ""}`} onClick={() => setView("device")}>
+            <Icon name="speaker" size={16} />
+            <span className="min-w-0 flex-1 truncate">{t.outputDevice}</span>
+            {outputDevice && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />}
+            <Icon name="forward" size={13} className="text-[var(--s-dim)]" />
+          </button>
+        </div>
+      )}
+      {open && view === "sleep" && (
+        <div role="dialog" aria-label={t.sleepTimer} className="s-pop s-glass !absolute bottom-11 right-0 w-56">
+          <button type="button" className="s-opt mb-1 !py-1.5 text-[var(--s-dim)]" onClick={() => setView("main")}>
+            <Icon name="back" size={14} />
+            <span className="s-lbl">{t.sleepTimer}</span>
+          </button>
+          {SLEEP_CHOICES.map((m) => (
+            <button
+              key={m}
+              type="button"
+              className="s-opt"
+              onClick={() => {
+                sleep.inMinutes(m);
+                close();
+              }}
+            >
+              <span className="min-w-0 flex-1 truncate">{t.sleepMinutes(m)}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`s-opt ${endOfTrack ? "on" : ""}`}
+            onClick={() => {
+              sleep.endOfTrack();
+              close();
+            }}
+          >
+            <span className="min-w-0 flex-1 truncate">{t.sleepEndOfTrack}</span>
+            {endOfTrack && <Icon name="check" size={14} />}
+          </button>
+          {sleepActive && (
+            <button
+              type="button"
+              className="s-opt text-muted"
+              onClick={() => {
+                sleep.off();
+                close();
+              }}
+            >
+              <span className="min-w-0 flex-1 truncate">{t.sleepOff}</span>
+            </button>
+          )}
+        </div>
+      )}
+      {open && view === "device" && (
+        <div role="dialog" aria-label={t.outputDevice} className="s-pop s-glass !absolute bottom-11 right-0 w-72">
+          <button type="button" className="s-opt mb-1 !py-1.5 text-[var(--s-dim)]" onClick={() => setView("main")}>
+            <Icon name="back" size={14} />
+            <Icon name="speaker" size={14} />
+            <span className="s-lbl">{t.outputDevice}</span>
+          </button>
           {options.map((o) => (
             <button
               key={o.id || "default"}
               type="button"
-              className={`s-opt ${o.id === current ? "on" : ""}`}
+              className={`s-opt ${o.id === outputDevice ? "on" : ""}`}
               onClick={() => {
                 setPref("outputDevice", o.id);
-                setOpen(false);
+                close();
               }}
             >
               <span className="min-w-0 flex-1 truncate">{o.label}</span>
-              {o.id === current && <Icon name="check" size={14} />}
+              {o.id === outputDevice && <Icon name="check" size={14} />}
             </button>
           ))}
         </div>
@@ -118,7 +270,7 @@ function Volume({ volume, muted, onSetVolume, onToggleMute }: { volume: number; 
         aria-label={t.volume}
         onChange={(e) => onSetVolume(Number(e.target.value))}
         onWheel={(e) => onSetVolume(volume + (e.deltaY < 0 ? 0.05 : -0.05))}
-        className="s-vol"
+        className="s-vol max-[1060px]:!w-[48px]"
         style={{ "--fill": `${shown * 100}%` } as CSSProperties}
       />
     </div>
@@ -147,6 +299,8 @@ export default function StudioPlayerBar() {
   const rooms = useSocial((s) => !!s.status?.available);
   const inRoom = useRoom((s) => !!s.room);
   const roomMember = useRoom((s) => !!s.room && s.room.host !== s.me);
+  const reducedMotion = useReducedMotion();
+  const showRing = useSettings((s) => s.prefs.spectrum.place !== "off") && !reducedMotion;
 
   const {
     connectOpen,
@@ -218,9 +372,23 @@ export default function StudioPlayerBar() {
           </div>
         )}
 
+        {error && !showRemote && (
+          <div
+            role="alert"
+            className={`s-pop s-glass !absolute ${remoteActive ? "-top-[76px]" : "-top-9"} right-2 !z-40 flex items-center gap-2 rounded-full !px-3 !py-1 text-[11.5px] text-text shadow-[0_6px_20px_rgba(0,0,0,0.4)]`}
+            style={{ borderColor: "color-mix(in srgb, #d9645a 55%, transparent)" }}
+          >
+            <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[#d9645a]" aria-hidden="true" />
+            <span className="max-w-[18rem] truncate text-[#f09d96]">{errorText(t, error)}</span>
+            <button type="button" onClick={player.retry} className="s-btn !h-6 !px-2 text-[11px]">
+              {t.retry}
+            </button>
+          </div>
+        )}
+
         <div className="flex min-w-0 items-center gap-[22px] pl-1.5">
           <button type="button" onClick={openFull} disabled={!track || showRemote} aria-label={t.fullPlayer} title={t.fullPlayer} className="relative h-[52px] w-[52px] shrink-0 enabled:cursor-zoom-in">
-            {track && !showRemote && <CoverRing size={52} />}
+            {track && !showRemote && showRing && <CoverRing size={52} />}
             <span className="block h-full w-full overflow-hidden rounded-[5px] bg-white/[0.06]">
               {track?.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
             </span>
@@ -286,18 +454,8 @@ export default function StudioPlayerBar() {
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-1">
-          {error && !showRemote && (
-            <button type="button" onClick={player.retry} title={errorText(t, error)} className="s-btn mr-1 !h-7 !px-2 text-[11px]">
-              {t.retry}
-            </button>
-          )}
-          {canSend && track && !isLocalTrack(track.id) && <Btn icon="send" label={t.sendToFriends} onClick={() => openSend(track)} />}
-          {rooms && <Btn icon="users" label={t.listenTogether} on={inRoom} onClick={() => (inRoom ? !sideQueue && toggleSideQueue() : useRoomSheet.setState({ open: true }))} />}
-          <div className="relative">
-            <Btn icon="device" label={t.connectDevices} on={remoteActive || connectOpen} onClick={() => setConnectOpen(!connectOpen)} />
-            {remoteActive && <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 h-2 w-2 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />}
-          </div>
+        <div className="flex items-center justify-end gap-0.5">
+          <Btn icon="device" label={t.connectDevices} on={remoteActive || connectOpen} dot={remoteActive} onClick={() => setConnectOpen(!connectOpen)} />
           <Btn
             icon="lyrics"
             label={t.lyrics}
@@ -308,8 +466,7 @@ export default function StudioPlayerBar() {
             }}
           />
           <Btn icon="queue" label={t.queue} on={sideQueue} onClick={toggleSideQueue} />
-          <SleepTimer />
-          <Device />
+          <MoreControls track={track} rooms={rooms} inRoom={inRoom} canSend={canSend} sideQueue={sideQueue} toggleSideQueue={toggleSideQueue} openSend={openSend} />
           <Volume volume={remoteVolume} muted={remoteMuted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
           <Btn icon="expand" label={t.fullPlayer} onClick={openFull} disabled={!track || showRemote} />
         </div>

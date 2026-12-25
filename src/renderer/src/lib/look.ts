@@ -113,14 +113,37 @@ export function paletteOf(source: CanvasImageSource): Palette {
   return { accent, field: field.slice(0, 5).map((c) => c.map((v) => v / 255) as RGB) };
 }
 
+function linearize(channel: number): number {
+  const c = channel / 255;
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+function luminance([r, g, b]: RGB): number {
+  return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+}
+const L_DARK = luminance([0x0b, 0x0b, 0x0d]);
+const L_LIGHT = luminance([0xf6, 0xf6, 0xf8]);
+
+/** Picks whichever of #0b0b0d or #f6f6f8 achieves the higher WCAG contrast ratio (exact crossover ≈ 0.178). */
+function onAccentColor(accent: RGB): string {
+  const l = luminance(accent);
+  const darkContrast = (l + 0.05) / (L_DARK + 0.05);
+  const lightContrast = (L_LIGHT + 0.05) / (l + 0.05);
+  return darkContrast >= lightContrast ? "#0b0b0d" : "#f6f6f8";
+}
+
+/** Keeps custom fixed accents readable on dark glass (lightness clamped to 55%–85%). */
+function clampAccent(c: RGB): RGB {
+  const [h, s, l] = hsl(c);
+  return rgb([h, s, Math.min(0.85, Math.max(0.55, l))]);
+}
+
 function apply(p: Palette) {
   current = p;
   const root = document.documentElement.style;
   const [r, g, b] = p.accent.map(Math.round) as RGB;
   root.setProperty("--accent", `rgb(${r} ${g} ${b})`);
   root.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
-  const dark = rgb([hsl(p.accent)[0], 0.5, 0.08]).map(Math.round);
-  root.setProperty("--on-accent", `rgb(${dark.join(" ")})`);
+  root.setProperty("--on-accent", onAccentColor(p.accent));
   listeners.forEach((fn) => fn(p));
 }
 
@@ -164,7 +187,8 @@ async function update() {
   source = next;
   const mine = ++job;
   // a fixed accent (a workshop theme can set one) wins over the picture's; the background still takes its colours
-  const fixed = hexRgb(look.accent);
+  const rawFixed = hexRgb(look.accent);
+  const fixed = rawFixed ? clampAccent(rawFixed) : null;
   const done = (p: Palette) => mine === job && apply(fixed ? { ...p, accent: fixed } : p);
   if (!picture) return done(DEFAULT);
   const [kind, ...rest] = picture.split(":");

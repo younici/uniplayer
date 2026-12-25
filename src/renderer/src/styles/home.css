@@ -75,3 +75,23 @@ html:not([data-design="studio"]) .skip-notice {
   background: var(--card, #1a1530);
   border-color: var(--card-edge, rgba(255, 255, 255, 0.15));
 }
+html.lite .skip-notice {
+  backdrop-filter: none;
+  background: rgba(17, 17, 21, 0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .social-eq i {
+    animation: none;
+  }
+  .home-tile,
+  .home-card-cover,
+  .home-play {
+    transition: none;
+  }
+  .home-tile:hover,
+  .group:hover .home-card-cover,
+  .home-play:hover {
+    transform: none;
+  }
+}

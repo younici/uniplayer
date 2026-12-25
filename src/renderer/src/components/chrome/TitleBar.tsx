@@ -2,8 +2,6 @@ import { useEffect, useState } from "react";
 import { isMac } from "@shared/platform";
 import { useT } from "@/i18n";
 import { call, on } from "@/lib/sky";
-import { useNav } from "@/state/nav";
-import MarkerEdge from "../deco/MarkerEdge";
 import Icon, { type IconName } from "../ui/Icon";
 
 /**
@@ -50,24 +48,5 @@ export function WindowButtons() {
         </button>
       ))}
     </div>
-  );
-}
-
-/** Own title bar: drag anywhere on it, double-click maximizes (Windows handles both). */
-export default function TitleBar() {
-  const t = useT();
-  const canGoBack = useNav((s) => s.stack.length > 0);
-  const back = useNav((s) => s.back);
-  const mac = isMac();
-  return (
-    <header className={`panel drag relative z-30 flex h-10 items-center gap-2 ${mac ? "pl-[76px]" : "pl-2"}`}>
-      <button type="button" onClick={back} disabled={!canGoBack} aria-label={t.back} title={t.back} className="no-drag grid h-8 w-8 place-items-center rounded-full text-muted enabled:hover:text-text disabled:opacity-30">
-        <Icon name="back" size={18} />
-      </button>
-      <div className="display-heading pointer-events-none -rotate-2 pl-1 text-[1.6rem] leading-none text-text">{t.appName}</div>
-      <div className="flex-1" />
-      <WindowButtons />
-      <MarkerEdge side="bottom" seed="a" />
-    </header>
   );
 }

@@ -7,7 +7,6 @@ import { getActivity, subscribeActivity } from "@/lib/activity";
 import { duration as fmt } from "@/lib/format";
 import { onPalette } from "@/lib/look";
 import { player, usePlayer, usePosition } from "@/state/player";
-import { useSettings } from "@/state/settings";
 
 const FRAME_MS = 1000 / 30; // never more than 30 redraws a second
 
@@ -23,8 +22,8 @@ function placeholder(id: number) {
   return Array.from({ length: 400 }, (_, i) => 0.25 + 0.2 * Math.sin(i / 9) * Math.sin(i / 31) + r() * 0.12);
 }
 
-function cssColor(name: string) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#f2dc1a";
+function cssColor(name: string, fallback = "178, 160, 230") {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 }
 
 interface Style {
@@ -94,7 +93,7 @@ export default function Waveform({ track, height = 44, big = false, white = fals
   const { data } = useWaveform(track.waveformUrl);
   const durationS = usePlayer((s) => s.duration) || track.durationMs / 1000;
   const playing = usePlayer((s) => s.status === "playing" || s.status === "loading");
-  const position = usePosition((s) => s.position);
+  const wholeSec = usePosition((s) => Math.floor(s.position));
   const [hover, setHover] = useState<number | null>(null);
   const drag = useRef<number | null>(null);
   const kick = useRef<() => void>(() => {});
@@ -132,14 +131,12 @@ export default function Waveform({ track, height = 44, big = false, white = fals
       canvas.height = played.height = rest.height = h;
       const bar = big ? 3 : 2;
       const gap = 2;
-      // the studio design: the accent from the cover and grey bars ahead; the night: yellow and violet
-      const studio = document.documentElement.dataset.design === "studio";
       // --accent itself is still easing to the new colour when a palette arrives; its plain rgb copy is not
-      const accentRgb = white ? "255, 255, 255" : studio ? cssColor("--accent-rgb") : "242, 220, 26";
-      glow = white || studio ? `rgb(${accentRgb})` : cssColor("--glow");
+      const accentRgb = white ? "255, 255, 255" : cssColor("--accent-rgb");
+      glow = `rgb(${accentRgb})`;
       shadow = `rgba(${accentRgb}, 0.8)`;
-      paintBars(played.getContext("2d")!, peaks, w, h, dpr, { color: glow, alpha: 1, halo: `rgba(${accentRgb}, ${white ? 0.25 : studio ? 0.35 : 0.45})` }, track.id, bar, gap);
-      paintBars(rest.getContext("2d")!, peaks, w, h, dpr, { color: studio ? "#8e8e98" : "#6b55c8", alpha: studio ? 0.45 : 0.55, halo: null }, track.id, bar, gap);
+      paintBars(played.getContext("2d")!, peaks, w, h, dpr, { color: glow, alpha: 1, halo: `rgba(${accentRgb}, ${white ? 0.25 : 0.35})` }, track.id, bar, gap);
+      paintBars(rest.getContext("2d")!, peaks, w, h, dpr, { color: "#8e8e98", alpha: 0.45, halo: null }, track.id, bar, gap);
       dirty = true;
     };
 
@@ -209,11 +206,9 @@ export default function Waveform({ track, height = 44, big = false, white = fals
       paint();
       kick.current();
     });
-    // another design: other colours
-    const offDesign = useSettings.subscribe((s, prev) => {
-      if (s.prefs.look.design === prev.prefs.look.design) return;
-      paint();
-      kick.current();
+    // seeks and paused scrubs redraw instantaneously; smooth playback self-schedules per device pixel
+    const offPosition = usePosition.subscribe((s, prev) => {
+      if (usePlayer.getState().status !== "playing" || Math.abs(s.position - prev.position) > 1.2) kick.current();
     });
 
     return () => {
@@ -223,12 +218,12 @@ export default function Waveform({ track, height = 44, big = false, white = fals
       io.disconnect();
       offActivity();
       offPalette();
-      offDesign();
+      offPosition();
     };
   }, [data, track.id, height, big, white]);
 
-  // play/pause, a seek or a new duration: redraw (and keep going while playing)
-  useEffect(() => kick.current(), [position, playing, durationS]);
+  // play/pause or a new duration: redraw (and keep going while playing)
+  useEffect(() => kick.current(), [playing, durationS]);
 
   const timeAt = (clientX: number) => {
     const r = wrapRef.current!.getBoundingClientRect();
@@ -272,8 +267,8 @@ export default function Waveform({ track, height = 44, big = false, white = fals
       aria-label={t.seek}
       aria-valuemin={0}
       aria-valuemax={Math.round(durationS)}
-      aria-valuenow={Math.round(position)}
-      aria-valuetext={`${fmt(position * 1000)} / ${fmt(durationS * 1000)}`}
+      aria-valuenow={wholeSec}
+      aria-valuetext={`${fmt(wholeSec * 1000)} / ${fmt(durationS * 1000)}`}
       className="group relative w-full cursor-pointer touch-none rounded-sm"
       style={{ height }}
       onPointerDown={onPointerDown}

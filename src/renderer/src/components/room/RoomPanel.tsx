@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { RoomItem } from "@shared/social";
 import { useT, dateLocale } from "@/i18n";
 import { createPlaylist } from "@/lib/playlists";
+import { ask } from "@/state/dialog";
 import { room, useRoom, useRoomSheet } from "@/state/room";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
@@ -75,12 +76,17 @@ export default function RoomPanel() {
           ? null
           : t.roomPausedBy(name(r.by));
 
+  const leave = async () => {
+    if (host && !(await ask(t.leaveRoomConfirm, t.roomLeave, true))) return;
+    void room.leave();
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="mb-2 flex items-center gap-2 px-1">
         <Icon name="users" size={16} className="text-[var(--accent,var(--glow))]" />
         <b className="text-[13px] font-semibold text-text">{t.listenTogether}</b>
-        <button type="button" onClick={() => void room.leave()} className="ml-auto rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.06] hover:text-text">
+        <button type="button" onClick={() => void leave()} className="ml-auto rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.06] hover:text-text">
           {t.roomLeave}
         </button>
       </div>
@@ -156,11 +162,11 @@ export default function RoomPanel() {
                   {host && (
                     <>
                       {i > 0 && (
-                        <button type="button" className={`${small} opacity-0 group-hover:opacity-100`} aria-label={t.roomMoveUp} title={t.roomMoveUp} onClick={() => room.move(q.uid, i - 1)}>
+                        <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.roomMoveUp} title={t.roomMoveUp} onClick={() => room.move(q.uid, i - 1)}>
                           <Icon name="back" size={14} className="rotate-90" />
                         </button>
                       )}
-                      <button type="button" className={`${small} opacity-0 group-hover:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.remove(q.uid)}>
+                      <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.remove(q.uid)}>
                         <Icon name="close" size={14} />
                       </button>
                     </>
@@ -186,7 +192,7 @@ export default function RoomPanel() {
               {r.list.next.map((q) => (
                 <Row key={q.uid} item={q} who="">
                   {host && (
-                    <button type="button" className={`${small} opacity-0 group-hover:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.listRemove(q.uid)}>
+                    <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.listRemove(q.uid)}>
                       <Icon name="close" size={14} />
                     </button>
                   )}

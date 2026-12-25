@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { usePlaylists } from "@/api/queries";
 import NewPlaylist from "@/components/playlists/NewPlaylist";
 import PlaylistGrid from "@/components/playlists/PlaylistGrid";
-import { PaperButton } from "@/components/ui/Buttons";
+import { MarkerButton, PaperButton } from "@/components/ui/Buttons";
 import Icon from "@/components/ui/Icon";
 import Tabs from "@/components/ui/Tabs";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
@@ -89,7 +89,7 @@ export default function Playlists() {
   return (
     <Screen label={t.playlists}>
       <div className="mb-2 flex flex-wrap items-center gap-3">
-        <ScreenTitle>{t.playlists.toLowerCase()}</ScreenTitle>
+        <ScreenTitle>{t.playlists}</ScreenTitle>
         <div className="ml-auto flex items-center gap-2">
           {status.mode === "session" && status.user && (
             <PaperButton title={t.moveFromSoundCloudHint} disabled={!!moving} onClick={() => void moveMine()}>
@@ -105,9 +105,9 @@ export default function Playlists() {
           <PaperButton title={t.importOpenHint} onClick={() => go({ name: "import" })}>
             {importing ? t.importSearching(importing.done, importing.all) : t.importOpen}
           </PaperButton>
-          <PaperButton aria-expanded={making} onClick={() => setMaking((v) => !v)}>
+          <MarkerButton aria-expanded={making} onClick={() => setMaking((v) => !v)}>
             <Icon name="plus" size={16} /> {t.newPlaylist}
-          </PaperButton>
+          </MarkerButton>
         </div>
       </div>
       {making && <NewPlaylist className="mb-4 max-w-md" onMade={(p) => go({ name: "playlist", id: p.id })} />}

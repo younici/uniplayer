@@ -1,23 +1,41 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useUi } from "@/state/ui";
 
-/** A short typewriter message above the player ("Link copied"), gone after a couple of seconds. */
+/** A short Studio status message above the player ("Link copied"), optionally with an action button (e.g. Undo). */
 export default function Toast() {
   const toast = useUi((s) => s.toast);
+  const dismiss = useUi((s) => s.dismissToast);
   return (
-    <div aria-live="polite" className="pointer-events-none absolute inset-x-0 bottom-4 z-50 flex justify-center">
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      className="pointer-events-none fixed bottom-[96px] left-1/2 z-[90] -translate-x-1/2"
+    >
       <AnimatePresence>
         {toast && (
           <motion.div
             key={toast.id}
-            initial={{ opacity: 0, y: 8, rotate: 0 }}
-            animate={{ opacity: 1, y: 0, rotate: -1 }}
-            exit={{ opacity: 0, y: 6 }}
-            transition={{ duration: 0.16 }}
-            className="paper-fill sketch sketch-thin rounded-md px-4 py-2 font-type text-sm text-text shadow-[3px_5px_0_rgba(0,0,0,0.45)]"
+            initial={{ opacity: 0, y: 8, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 6, scale: 0.98 }}
+            transition={{ duration: 0.14, ease: "easeOut" }}
+            className="s-pop pointer-events-auto flex items-center gap-3 rounded-lg px-4 py-2 text-[13px] font-medium text-text shadow-[0_14px_36px_rgba(0,0,0,0.5)]"
           >
-            <span className="mr-2 text-glow">✦</span>
-            {toast.text}
+            <span>{toast.text}</span>
+            {toast.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = toast.action?.onClick;
+                  dismiss();
+                  fn?.();
+                }}
+                className="pointer-events-auto rounded px-2 py-0.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--s-hover)]"
+              >
+                {toast.action.label}
+              </button>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

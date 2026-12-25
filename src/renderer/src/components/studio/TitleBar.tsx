@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isMac } from "@shared/platform";
 import logo from "../../../../../assets/app-icon.png";
 import { errorText, useT } from "@/i18n";
 import { looksLikeLink, openLink } from "@/lib/links";
@@ -12,10 +13,11 @@ import { WindowButtons } from "../chrome/TitleBar";
 import Icon from "../ui/Icon";
 
 const SEARCH_ROUTE = JSON.stringify({ name: "search" });
+const SETTINGS_ROUTE = JSON.stringify({ name: "settings" });
 
 /**
- * The search box in the title bar: typing goes to Search with the words (Search keeps them as its own); Ctrl+K or
- * Ctrl+F puts the cursor here; Esc leaves it.
+ * The search box in the title bar: typing goes to Search with the words (Search keeps them as its own); Cmd/Ctrl+K or
+ * Cmd/Ctrl+F puts the cursor here; Esc leaves it.
  */
 function SearchBox() {
   const t = useT();
@@ -24,6 +26,7 @@ function SearchBox() {
   const toast = useUi((s) => s.showToast);
   const box = useRef<HTMLInputElement>(null);
   const [text, setText] = useState(() => String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
+  const mac = isMac();
 
   // what Search itself shows (its own box, a recent search picked there) comes back here
   useEffect(
@@ -36,7 +39,8 @@ function SearchBox() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyK") {
+      const mod = isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (mod && !e.shiftKey && !e.altKey && e.code === "KeyK") {
         e.preventDefault();
         box.current?.focus();
         box.current?.select();
@@ -53,7 +57,7 @@ function SearchBox() {
   };
 
   return (
-    <label className="s-search s-glass" data-titlebar-search>
+    <label className="s-search s-glass">
       <Icon name="search" size={14} />
       <input
         ref={box}
@@ -66,9 +70,10 @@ function SearchBox() {
         }}
         placeholder={t.searchEverywhere}
         aria-label={t.search}
+        data-titlebar-search="true"
         data-keys-own
       />
-      <kbd>Ctrl K</kbd>
+      <kbd>{mac ? "⌘ K" : "Ctrl K"}</kbd>
     </label>
   );
 }
@@ -90,8 +95,16 @@ function Status() {
   }, []);
   const signedIn = status?.mode === "session";
   const kind = !online ? "bad" : signedIn ? "" : "off";
+  const handleClick = () => {
+    if (signedIn) {
+      setViewValue(SETTINGS_ROUTE, "settings:tab", "account");
+      open("settings", { name: "settings" });
+    } else {
+      open("signin", { name: "signin" });
+    }
+  };
   return (
-    <button type="button" onClick={() => !signedIn && open("likes", { name: "likes" })} className={`s-stat s-glass ${kind}`} title={signedIn && status.user ? t.signedInAs(status.user.username) : undefined}>
+    <button type="button" onClick={handleClick} className={`s-stat s-glass ${kind}`} title={signedIn && status.user ? t.signedInAs(status.user.username) : undefined}>
       <i />
       {!online ? t.offline : signedIn ? t.connected : t.notSignedIn}
     </button>
