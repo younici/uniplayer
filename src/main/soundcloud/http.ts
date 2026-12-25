@@ -65,8 +65,19 @@ export class ScHttp {
 
     const run = this.slot(() => this.send<T>(url, method, token, opts.body)).then((data) => {
       if (method === "GET" && opts.ttl) {
-        if (this.cache.size > CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value!);
-        this.cache.set(key, { at: Date.now(), ttl: opts.ttl, data });
+        const now = Date.now();
+        if (this.cache.size >= CACHE_LIMIT) {
+          for (const [k, entry] of this.cache) {
+            if (now - entry.at >= entry.ttl) this.cache.delete(k);
+          }
+          // Evict oldest live entries FIFO only after pruning expired entries if still at capacity.
+          while (this.cache.size >= CACHE_LIMIT && !this.cache.has(key)) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest === undefined) break;
+            this.cache.delete(oldest);
+          }
+        }
+        this.cache.set(key, { at: now, ttl: opts.ttl, data });
       }
       return data;
     });

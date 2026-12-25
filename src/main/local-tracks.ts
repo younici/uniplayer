@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { access, mkdir, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { app, dialog, protocol, shell, type BrowserWindow } from "electron";
 import { parseFile } from "music-metadata";
@@ -21,6 +22,9 @@ export { isLocalTrack };
 
 const AUDIO: Record<string, string> = { ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav" };
 const MAX_FILES = 5000;
+const CONCURRENCY = 6;
+const SWEEP_CONCURRENCY = 16;
+const SWEEP_DEBOUNCE_MS = 150;
 
 interface LocalFile {
   id: number;
@@ -38,6 +42,67 @@ const store = () => (file ??= new JsonFile<{ next: number; files: LocalFile[] }>
 const covers = () => join(app.getPath("userData"), "local-covers");
 const byId = (id: number) => store().get().files.find((f) => f.id === id) ?? null;
 
+const missingPaths = new Set<string>();
+let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+let sweeping = false;
+let sweepQueued = false;
+let addTail: Promise<void> = Promise.resolve();
+
+/** Run an async task over items with a bounded number of concurrent workers. */
+async function runPool<T>(items: readonly T[], concurrency: number, task: (item: T, index: number) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await task(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+}
+
+function pruneMissing(files: readonly LocalFile[]) {
+  const active = new Set(files.map((f) => f.path));
+  for (const p of missingPaths) if (!active.has(p)) missingPaths.delete(p);
+}
+
+/** Background check of file presence without blocking the main thread. */
+async function runMissingSweep() {
+  if (sweeping) {
+    sweepQueued = true;
+    return;
+  }
+  sweeping = true;
+  try {
+    const files = store().get().files;
+    pruneMissing(files);
+    await runPool(files, SWEEP_CONCURRENCY, async (f) => {
+      try {
+        await access(f.path);
+        missingPaths.delete(f.path);
+      } catch {
+        missingPaths.add(f.path);
+      }
+    });
+    pruneMissing(store().get().files);
+  } finally {
+    sweeping = false;
+    if (sweepQueued) {
+      sweepQueued = false;
+      scheduleSweep();
+    }
+  }
+}
+
+function scheduleSweep() {
+  if (sweepTimer) clearTimeout(sweepTimer);
+  sweepTimer = setTimeout(() => {
+    sweepTimer = null;
+    void runMissingSweep();
+  }, SWEEP_DEBOUNCE_MS);
+  sweepTimer.unref?.();
+}
+
 function toTrack(f: LocalFile): Track {
   return {
     id: f.id,
@@ -49,23 +114,35 @@ function toTrack(f: LocalFile): Track {
     waveformUrl: null,
     permalinkUrl: "",
     // a file moved or deleted since: shown, but it can't play
-    playability: existsSync(f.path) ? "ok" : "blocked",
+    playability: missingPaths.has(f.path) ? "blocked" : "ok",
   };
 }
 
 /** Every file added, newest first. */
-export const localLibrary = (): Track[] => [...store().get().files].sort((a, b) => b.added - a.added).map(toTrack);
+export const localLibrary = (): Track[] => {
+  const files = store().get().files;
+  if (files.length || missingPaths.size) scheduleSweep();
+  return [...files].sort((a, b) => b.added - a.added).map(toTrack);
+};
 
-/** The files' tags read and kept; ones added before are skipped. How many were added. */
-async function addPaths(paths: string[]): Promise<number> {
+async function addPathsBatch(paths: string[]): Promise<number> {
   const s = store().get();
   const have = new Set(s.files.map((f) => f.path.toLowerCase()));
-  const added: LocalFile[] = [];
+  const jobs: Array<{ id: number; path: string }> = [];
   let next = s.next;
   for (const path of paths) {
     if (!AUDIO[extname(path).toLowerCase()] || have.has(path.toLowerCase())) continue;
-    if (s.files.length + added.length >= MAX_FILES) break;
-    const id = LOCAL_BASE + next++;
+    if (s.files.length + jobs.length >= MAX_FILES) break;
+    jobs.push({ id: LOCAL_BASE + next++, path });
+    have.add(path.toLowerCase());
+  }
+  if (!jobs.length) return 0;
+
+  const added = new Array<LocalFile>(jobs.length);
+  let coversReady: Promise<unknown> | null = null;
+  const ensureCoversDir = () => (coversReady ??= mkdir(covers(), { recursive: true }));
+
+  await runPool(jobs, CONCURRENCY, async ({ id, path }, index) => {
     const name = basename(path, extname(path));
     let title = name;
     let artist = "";
@@ -78,8 +155,8 @@ async function addPaths(paths: string[]): Promise<number> {
       durationMs = Math.round((meta.format.duration ?? 0) * 1000);
       const pic = meta.common.picture?.[0];
       if (pic && pic.data.length < 8 * 1024 * 1024) {
-        mkdirSync(covers(), { recursive: true });
-        writeFileSync(join(covers(), `${id}.jpg`), pic.data);
+        await ensureCoversDir();
+        await writeFile(join(covers(), `${id}.jpg`), pic.data);
         cover = true;
       }
     } catch (e) {
@@ -87,11 +164,25 @@ async function addPaths(paths: string[]): Promise<number> {
     }
     // "Artist - Title" file names, when the tags say nothing
     if (!artist && / - /.test(title)) [artist, title] = [title.slice(0, title.indexOf(" - ")).trim(), title.slice(title.indexOf(" - ") + 3).trim()];
-    added.push({ id, path, title: title.slice(0, 300), artist: (artist || "Unknown artist").slice(0, 200), durationMs, cover, added: Date.now() });
-    have.add(path.toLowerCase());
-  }
-  if (added.length) store().patch({ next, files: [...s.files, ...added] });
+    missingPaths.delete(path);
+    added[index] = { id, path, title: title.slice(0, 300), artist: (artist || "Unknown artist").slice(0, 200), durationMs, cover, added: 0 };
+  });
+
+  const addedAt = Date.now();
+  for (const entry of added) entry.added = addedAt;
+
+  store().patch({ next, files: [...store().get().files, ...added] });
   return added.length;
+}
+
+/** The files' tags read and kept; ones added before are skipped. How many were added. */
+function addPaths(paths: string[]): Promise<number> {
+  const run = addTail.then(() => addPathsBatch(paths));
+  addTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 /** Audio files under a folder (and its folders), up to the limit. */
@@ -131,6 +222,7 @@ export const addDroppedFiles = (paths: string[]) => addPaths(paths.flatMap((p) =
 export function removeLocalTrack(id: number) {
   const f = byId(id);
   if (!f) return;
+  missingPaths.delete(f.path);
   rmSync(join(covers(), `${id}.jpg`), { force: true });
   store().patch({ files: store().get().files.filter((x) => x.id !== id) });
 }
@@ -140,7 +232,14 @@ export function showLocalTrack(id: number) {
   if (f && existsSync(f.path)) shell.showItemInFolder(f.path);
 }
 
-export const flushLocalTracks = () => file?.flush();
+export const flushLocalTracks = () => {
+  if (sweepTimer) {
+    clearTimeout(sweepTimer);
+    sweepTimer = null;
+  }
+  sweepQueued = false;
+  file?.flush();
+};
 
 /** sclocal://file/<id> (the music, in pieces as asked) and sclocal://cover/<id>; only files added here. */
 export function serveLocalTracks() {
@@ -177,7 +276,13 @@ export function withLocalTracks(p: MusicProvider): MusicProvider {
     async getStreamUrl(id: number): Promise<StreamInfo> {
       if (!isLocalTrack(id)) return p.getStreamUrl(id);
       const f = local(id);
-      if (!existsSync(f.path)) throw new ScError("not_found", "The file isn't where it was (moved or deleted)");
+      try {
+        await access(f.path);
+        missingPaths.delete(f.path);
+      } catch {
+        missingPaths.add(f.path);
+        throw new ScError("not_found", "The file isn't where it was (moved or deleted)");
+      }
       return { url: `${LOCAL_SCHEME}://file/${id}`, protocol: "progressive", mime: AUDIO[extname(f.path).toLowerCase()] ?? "audio/mpeg", snipped: false };
     },
     async getTrackDetails(id: number): Promise<TrackDetails> {

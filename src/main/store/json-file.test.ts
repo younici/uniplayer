@@ -114,3 +114,52 @@ test("flush() does not throw when target path is a non-empty directory", () => {
   assert.ok(errors.length >= 1);
   assert.equal(readdirSync(dir).some((f) => f.includes(".tmp")), false);
 });
+
+test("debounced patch() writes asynchronously, updates .bak, and leaves no .tmp-* files", async () => {
+  const filePath = join(dir, "async", "state.json");
+  const errors: string[] = [];
+  const store = new JsonFile(filePath, { count: 0, name: "a" }, 20, (msg) => errors.push(msg));
+
+  const waitForFile = async (expected: { count: number; name: string }) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      try {
+        const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { count: number; name: string };
+        if (parsed.count === expected.count && parsed.name === expected.name) return;
+      } catch {
+        /* not written yet */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`Timed out waiting for ${JSON.stringify(expected)}`);
+  };
+
+  store.patch({ count: 1, name: "first" });
+  await waitForFile({ count: 1, name: "first" });
+  assert.deepEqual(errors, []);
+  assert.equal(readdirSync(join(dir, "async")).some((f) => f.includes(".tmp-")), false);
+
+  store.patch({ count: 2, name: "second" });
+  await waitForFile({ count: 2, name: "second" });
+  assert.deepEqual(JSON.parse(readFileSync(filePath, "utf8")), { count: 2, name: "second" });
+  assert.deepEqual(JSON.parse(readFileSync(`${filePath}.bak`, "utf8")), { count: 1, name: "first" });
+  assert.deepEqual(errors, []);
+  assert.equal(readdirSync(join(dir, "async")).some((f) => f.includes(".tmp")), false);
+});
+
+test("synchronous flush() supersedes an in-flight debounced write without stale overwrite", async () => {
+  const filePath = join(dir, "race.json");
+  const errors: string[] = [];
+  const store = new JsonFile(filePath, { count: 0 }, 10, (msg) => errors.push(msg));
+
+  store.patch({ count: 1 });
+  // Wait just past the debounce timer so the async write is starting/in-flight, then supersede synchronously.
+  await new Promise((resolve) => setTimeout(resolve, 11));
+  store.patch({ count: 2 });
+  store.flush();
+
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(JSON.parse(readFileSync(filePath, "utf8")), { count: 2 });
+  assert.deepEqual(errors, []);
+  assert.equal(readdirSync(dir).some((f) => f.includes(".tmp")), false);
+});
