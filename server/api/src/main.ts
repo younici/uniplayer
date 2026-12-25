@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { db } from "./db.ts";
 import { HttpError, ipOf, limit, send } from "./http.ts";
 import { route } from "./routes.ts";
 
@@ -16,7 +17,10 @@ const server = createServer(async (req, res) => {
     await route({ req, res, ip });
   } catch (e) {
     if (res.headersSent) return void res.destroy();
-    if (e instanceof HttpError) return send(res, e.status, { error: e.message, ...e.extra }, e.headers);
+    if (e instanceof HttpError) {
+      if (e.status === 413) res.once("finish", () => req.destroy());
+      return send(res, e.status, { error: e.message, ...e.extra }, e.headers);
+    }
     console.error(new Date().toISOString(), req.method, req.url, e);
     send(res, 500, { error: "server error" });
   }
@@ -26,4 +30,23 @@ server.requestTimeout = 60_000;
 server.headersTimeout = 15_000;
 server.listen(PORT, () => console.log(`uni player api on :${PORT}`));
 
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.close(() => process.exit(0)));
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Exit with failure if closing hangs (for example a stuck socket or database handle).
+  setTimeout(() => process.exit(1), 5000).unref();
+  server.close(() => {
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
+    process.exit(0);
+  });
+  server.closeIdleConnections?.();
+  // Give short in-flight requests a moment to finish before closing long-lived streams (such as room SSE).
+  setTimeout(() => server.closeAllConnections?.(), 250).unref();
+}
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, shutdown);

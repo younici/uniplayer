@@ -1,5 +1,7 @@
 # uni player server
 
+> **Note:** `server/api` is the self-hostable open-source Node reference server (messenger, rooms, workshop, sync, stats). The official hosted production server — which also serves `/v1/connect/*`, `/v1/subscription/*`, and `/v1/kek` — runs on a separate private Rust backend (`uniplayer-server`).
+
 One small VPS runs everything the app needs from its own side:
 
 | Part | Where | What |

@@ -32,20 +32,41 @@ export function send(res: ServerResponse, status: number, body: unknown, headers
 export function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > limit) return reject(new HttpError(413, "too large"));
+    if (declared > limit) {
+      req.on("error", () => {});
+      req.resume();
+      return reject(new HttpError(413, "too large", {}, { connection: "close" }));
+    }
     const parts: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+    const onData = (chunk: Buffer) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new HttpError(413, "too large"));
-        req.destroy();
+        // Stop buffering and drain incoming bytes so the 413 response can flush instead of resetting the socket.
+        cleanup();
+        req.on("error", () => {});
+        req.resume();
+        reject(new HttpError(413, "too large", {}, { connection: "close" }));
         return;
       }
       parts.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(parts)));
-    req.on("error", reject);
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(Buffer.concat(parts));
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 

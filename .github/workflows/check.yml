@@ -1,0 +1,63 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - run: npm ci
+
+      - run: npm run lint
+
+      - run: npm run typecheck
+
+      - run: npm test
+
+      - run: npx tsc -p server/api/tsconfig.json --noEmit
+
+      - run: node --test server/api/test/rooms.test.ts server/api/test/http.test.ts
+
+      - name: Server API smoke test & graceful shutdown
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/uniplayer-ci-data
+          DATA_DIR=/tmp/uniplayer-ci-data PORT=8099 TRUST_PROXY=0 ADMIN_TOKEN=dev-admin-token-0123456789 node server/api/src/main.ts &
+          pid=$!
+          cleanup() {
+            if kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              wait "$pid" || true
+            fi
+            rm -rf /tmp/uniplayer-ci-data
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8099/v1/health > /dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -sf http://127.0.0.1:8099/v1/health > /dev/null
+          ADMIN_TOKEN=dev-admin-token-0123456789 node server/api/test/smoke.ts http://127.0.0.1:8099
+          trap - EXIT
+          kill -TERM "$pid"
+          wait "$pid"
+          rm -rf /tmp/uniplayer-ci-data
