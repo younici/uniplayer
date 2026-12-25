@@ -1,21 +1,61 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { quarantineCorruptFile, writeFileAtomic } from "./atomic.ts";
 
-/** A small JSON document on disk: read once, written atomically (tmp + rename) and debounced. */
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function readJsonObject(filePath: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+  if (!isPlainObject(parsed)) throw new Error("expected a JSON object");
+  return parsed;
+}
+
+const MAX_FLUSH_RETRIES = 5;
+
+/** A small JSON document on disk: read once, written atomically (fsync + tmp + rename), backed up, and debounced. */
 export class JsonFile<T extends object> {
+  private readonly path: string;
+  private readonly delay: number;
+  private readonly onError: (msg: string) => void;
   private data: T;
   private timer: NodeJS.Timeout | null = null;
+  private retries = 0;
 
   constructor(
-    private readonly path: string,
+    path: string,
     defaults: T,
-    private readonly delay = 400,
+    delay = 400,
+    onError?: (msg: string) => void,
   ) {
+    this.path = path;
+    this.delay = delay;
+    this.onError = onError ?? ((msg) => console.error(msg));
+
     let stored: Partial<T> = {};
     try {
-      stored = JSON.parse(readFileSync(path, "utf8")) as Partial<T>;
-    } catch {
-      /* first run or a damaged file — start from the defaults */
+      stored = readJsonObject(path) as Partial<T>;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        const quarantined = quarantineCorruptFile(path);
+        const backupPath = `${path}.bak`;
+        const moved = quarantined ? ` (moved to ${quarantined})` : " (could not quarantine)";
+        try {
+          stored = readJsonObject(backupPath) as Partial<T>;
+          this.onError(`JsonFile: corrupt file ${path}${moved}; recovered from backup ${backupPath}`);
+          // Restore the primary file immediately so a subsequent startup without a write does not hit ENOENT.
+          if (quarantined) {
+            try {
+              writeFileAtomic(path, JSON.stringify(stored));
+            } catch (restoreErr) {
+              const r = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+              this.onError(`JsonFile: could not restore ${path} from backup (${r})`);
+            }
+          }
+        } catch {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.onError(`JsonFile: corrupt file ${path}${moved} (${reason}); falling back to defaults`);
+        }
+      }
     }
     this.data = { ...defaults, ...stored };
   }
@@ -26,6 +66,7 @@ export class JsonFile<T extends object> {
 
   patch(patch: Partial<T>) {
     this.data = { ...this.data, ...patch };
+    this.retries = 0;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => this.flush(), this.delay);
   }
@@ -33,9 +74,20 @@ export class JsonFile<T extends object> {
   flush() {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    mkdirSync(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data));
-    renameSync(tmp, this.path);
+    try {
+      writeFileAtomic(this.path, JSON.stringify(this.data), { backup: true });
+      this.retries = 0;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (this.retries < MAX_FLUSH_RETRIES) {
+        const backoff = Math.min(30_000, Math.max(this.delay, 1000) * 2 ** this.retries);
+        this.retries++;
+        this.onError(`JsonFile: failed to write ${this.path} (${reason}); retrying in ${backoff}ms (${this.retries}/${MAX_FLUSH_RETRIES})`);
+        this.timer = setTimeout(() => this.flush(), backoff);
+        this.timer.unref();
+      } else {
+        this.onError(`JsonFile: failed to write ${this.path} (${reason}); giving up after ${MAX_FLUSH_RETRIES} retries`);
+      }
+    }
   }
 }

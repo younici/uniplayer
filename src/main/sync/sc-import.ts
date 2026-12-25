@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { app } from "electron";
 import type { MusicProvider } from "@shared/provider";
@@ -6,6 +6,7 @@ import type { Playlist, ScImportStatus, Track } from "@shared/types";
 import { addFollows, followsData } from "../local-follows";
 import { addImportedLikes, likesData, setPlaylistSaved } from "../local-likes";
 import { copiesOf, copyLocal } from "../local-playlists";
+import { writeFileAtomic } from "../store/atomic";
 import { log } from "../system/log";
 import { accountReady, setImportStatus, syncNow, vaultEntry, vaultHasPlaylistFrom } from "./engine";
 import { ImportStopped, newMemory, runImport, type Memory, type Sink } from "./import-core";
@@ -32,9 +33,7 @@ function read(): Saved {
   }
 }
 function write(s: Saved) {
-  const tmp = `${path()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(s));
-  renameSync(tmp, path());
+  writeFileAtomic(path(), JSON.stringify(s));
 }
 
 let provider: MusicProvider | null = null;

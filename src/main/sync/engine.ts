@@ -1,5 +1,5 @@
 import { createDecipheriv, randomBytes } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { app, net, type BrowserWindow } from "electron";
 import { isLocalTrack, type ListeningHistory, type ScImportStatus, type SyncStatus, type Track } from "@shared/types";
@@ -10,6 +10,7 @@ import { applyPlaylists, importLocal, onPlaylistsChange, playlistsData, renamePl
 import { applyOwnLyrics, mergeOwnLyrics, onOwnLyricsChange, ownLyricsData } from "../lyrics";
 import { adoptFriendSecret, friendSecret, serverBase } from "../social";
 import { prefs } from "../store";
+import { writeFileAtomic } from "../store/atomic";
 import { getSecret, setSecret } from "../store/secrets";
 import { log } from "../system/log";
 import { send } from "../windows/main-window";
@@ -83,9 +84,7 @@ function state(): State {
 }
 
 function saveState() {
-  const tmp = `${statePath()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state()));
-  renameSync(tmp, statePath());
+  writeFileAtomic(statePath(), JSON.stringify(state()));
 }
 
 /** Forget the documents (a different vault: everything here is new to it, so the next sync is a first one). */

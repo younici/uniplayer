@@ -1,7 +1,8 @@
-import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { app, safeStorage } from "electron";
 import { log } from "../system/log";
+import { quarantineCorruptFile, writeFileAtomic } from "./atomic";
 
 /**
  * Tokens and secrets, encrypted with the OS (DPAPI on Windows) through safeStorage. If encryption is unavailable they
@@ -35,19 +36,56 @@ function prepare() {
     log("main", "secrets: no keyring on this desktop — kept in a file only this user can read");
   } else log("main", `secrets: ${backend}`);
 }
+/** Set when secrets.bin is corrupt and could not be moved aside, so future writes don't clobber it. */
+let corruptUnrecovered = false;
+
 const save = (all: Sealed) => {
-  writeFileSync(path(), JSON.stringify(all), { mode: 0o600 });
-  // a file written before keeps its mode: this user only (no-op on Windows)
-  if (process.platform !== "win32") chmodSync(path(), 0o600);
+  if (corruptUnrecovered) {
+    log("main", `secrets: refusing to overwrite unquarantined corrupt file ${path()}`);
+    return;
+  }
+  writeFileAtomic(path(), JSON.stringify(all), { mode: 0o600, backup: true });
 };
 
 type Sealed = Record<string, string | string[]>;
 
+const isPlainObject = (value: unknown): value is Sealed =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function readSealedFile(filePath: string): Sealed {
+  const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+  if (!isPlainObject(parsed)) throw new Error("expected a JSON object");
+  return parsed;
+}
+
 function load(): Sealed {
+  const filePath = path();
   try {
-    return JSON.parse(readFileSync(path(), "utf8")) as Sealed;
-  } catch {
-    return {};
+    return readSealedFile(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+    const quarantined = quarantineCorruptFile(filePath);
+    if (!quarantined) corruptUnrecovered = true;
+    const moved = quarantined ? ` (moved to ${quarantined})` : " (could not quarantine)";
+    const backupPath = `${filePath}.bak`;
+    try {
+      const recovered = readSealedFile(backupPath);
+      log("main", `secrets: corrupt file ${filePath}${moved}; recovered from ${backupPath}`);
+      // Restore secrets.bin immediately so subsequent reads do not hit ENOENT and drop remaining keys.
+      if (quarantined) {
+        try {
+          writeFileAtomic(filePath, JSON.stringify(recovered), { mode: 0o600 });
+        } catch (restoreErr) {
+          const r = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+          log("main", `secrets: could not restore ${filePath} from backup (${r})`);
+        }
+      }
+      return recovered;
+    } catch {
+      const reason = err instanceof Error ? err.message : String(err);
+      log("main", `secrets: corrupt file ${filePath}${moved} (${reason}); starting empty`);
+      return {};
+    }
   }
 }
 
@@ -116,5 +154,7 @@ export function setSecret(key: Key, value: string | null) {
 
 export function clearSecrets() {
   memory.clear();
+  corruptUnrecovered = false;
   rmSync(path(), { force: true });
+  rmSync(`${path()}.bak`, { force: true });
 }

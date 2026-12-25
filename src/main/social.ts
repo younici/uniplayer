@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join as joinPath } from "node:path";
 import { app, nativeImage, net, Notification, type BrowserWindow } from "electron";
@@ -7,6 +7,7 @@ import type { Look } from "@shared/ipc";
 import type { Friends, Message, ModRoles, RoomInvite, SocialProfile, SocialStatus, SocialTrack, SocialUpdate, SubscriptionPlan, SubscriptionStatus, ThemeLook, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "@shared/social";
 import { ScError } from "./soundcloud";
 import { prefs } from "./store";
+import { writeFileAtomic } from "./store/atomic";
 import { getSecret, setSecret } from "./store/secrets";
 import { readBackground, saveBackground } from "./system/background";
 import { log } from "./system/log";
@@ -58,8 +59,9 @@ function loc(): Local {
   return local;
 }
 function saveLocal() {
+  if (!local) return;
   try {
-    writeFileSync(localPath(), JSON.stringify(local));
+    writeFileAtomic(localPath(), JSON.stringify(local));
   } catch {
     /* next time */
   }
