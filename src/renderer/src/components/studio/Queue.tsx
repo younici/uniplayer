@@ -1,5 +1,5 @@
 import { Fragment, useState, type KeyboardEvent } from "react";
-import type { Playlist, QueueSource, Track } from "@shared/types";
+import type { AutopilotMode, Playlist, QueueSource, Track } from "@shared/types";
 import { artwork } from "@shared/types";
 import { queryClient } from "@/api/queries";
 import { useT, dateLocale } from "@/i18n";
@@ -46,7 +46,7 @@ function Cover({ url, size }: { url: string | null; size: number }) {
   );
 }
 
-function Item({ track, index, alt, dragging, over, drag }: { track: Track; index: number; alt: boolean; dragging: boolean; over: boolean; drag: { start: () => void; over: () => void; drop: () => void; end: () => void } }) {
+function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Track; index: number; alt: boolean; isAuto: boolean; dragging: boolean; over: boolean; drag: { start: () => void; over: () => void; drop: () => void; end: () => void } }) {
   const t = useT();
   const onKey = (e: KeyboardEvent) => {
     if (e.target !== e.currentTarget) return;
@@ -87,10 +87,17 @@ function Item({ track, index, alt, dragging, over, drag }: { track: Track; index
         </span>
         <span className="s block">{track.artist}</span>
       </span>
-      <span className="d group-hover:hidden">{duration(track.durationMs)}</span>
-      <button type="button" aria-label={`${t.remove}: ${track.title}`} title={t.remove} onClick={() => player.removeAt(index)} className="ml-auto hidden h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text group-focus-within:grid group-hover:grid">
-        <Icon name="close" size={12} />
-      </button>
+      <span className="d group-hover:hidden group-focus-within:hidden">{duration(track.durationMs)}</span>
+      <span className="ml-auto hidden items-center gap-0.5 group-focus-within:flex group-hover:flex">
+        {isAuto && (
+          <button type="button" aria-label={`${t.autopilotDislike}: ${track.title}`} title={t.autopilotDislike} onClick={() => player.dislikeAutopilotTrack(index)} className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text">
+            <Icon name="block" size={12} />
+          </button>
+        )}
+        <button type="button" aria-label={`${t.remove}: ${track.title}`} title={t.remove} onClick={() => player.removeAt(index)} className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text">
+          <Icon name="close" size={12} />
+        </button>
+      </span>
     </li>
   );
 }
@@ -106,9 +113,20 @@ export function QueueList() {
   const from = useSourceLabel();
   const [drag, setDrag] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshAutopilot = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await player.refreshAutopilot();
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const current = queue[index];
   const upcoming = queue.slice(index + 1, index + 1 + SHOWN);
   const more = queue.length - (index + 1) + pending;
+  const autoHeaderAt = autoFrom >= 0 ? Math.max(index + 1, autoFrom) : -1;
 
   return (
     <>
@@ -132,11 +150,19 @@ export function QueueList() {
             const qi = index + 1 + i;
             return (
               <Fragment key={`${track.id}-${qi}`}>
-                {qi === autoFrom && <div className="s-lbl mx-1.5 mb-1 mt-3">{t.autopilotHeading}</div>}
+                {qi === autoHeaderAt && (
+                  <li role="presentation" className="mx-1.5 mb-1 mt-3 flex items-center gap-2">
+                    <span className="s-lbl truncate">{t.autopilotHeading}</span>
+                    <button type="button" disabled={refreshing} onClick={() => void refreshAutopilot()} title={t.autopilotRefresh} className="ml-auto shrink-0 text-[11px] text-[var(--s-dim)] hover:text-text disabled:opacity-50">
+                      {t.autopilotRefresh}
+                    </button>
+                  </li>
+                )}
                 <Item
                   track={track}
                   index={qi}
                   alt={substitute && track.playability !== "ok"}
+                  isAuto={autoFrom >= 0 && qi >= autoFrom}
                   dragging={drag === qi}
                   over={over === qi && drag !== null && drag !== qi}
                   drag={{
@@ -191,6 +217,7 @@ export default function StudioQueue() {
   const t = useT();
   const [tab, setTab] = useState<"next" | "history">("next");
   const autopilot = useSettings((s) => s.prefs.autopilot);
+  const autopilotMode = useSettings((s) => s.prefs.autopilotMode);
   const setPref = useSettings((s) => s.setPref);
   const hasUpcoming = usePlayer((s) => s.queue.length > s.index + 1);
   const inRoom = useRoom((s) => !!s.room);
@@ -247,6 +274,28 @@ export default function StudioQueue() {
         </span>
         <span className={`s-sw ${autopilot ? "on" : ""}`} />
       </button>
+      {autopilot && (
+        <div className="s-seg mt-1.5 flex w-full" role="radiogroup" aria-label={t.autopilotMode}>
+          {(
+            [
+              ["similar", t.autopilotModeSimilar],
+              ["discovery", t.autopilotModeDiscovery],
+              ["familiar", t.autopilotModeFamiliar],
+            ] as const satisfies readonly (readonly [AutopilotMode, string])[]
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={autopilotMode === mode}
+              className={`flex-1 whitespace-nowrap !px-1.5 ${autopilotMode === mode ? "on" : ""}`}
+              onClick={() => setPref("autopilotMode", mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
     </aside>
   );
 }

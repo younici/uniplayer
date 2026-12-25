@@ -24,6 +24,14 @@ export interface User extends UserRef {
  */
 export type Playability = "ok" | "preview" | "blocked" | "drm";
 
+/**
+ * How Autopilot picks the next tracks when a queue finishes:
+ * - `similar`: balanced recommendations around what was just playing;
+ * - `discovery`: prefers unliked and unfamiliar tracks;
+ * - `familiar`: blends in related tracks from liked and history artists.
+ */
+export type AutopilotMode = "similar" | "discovery" | "familiar";
+
 export interface Track {
   id: number;
   title: string;
@@ -35,6 +43,11 @@ export interface Track {
   waveformUrl: string | null;
   permalinkUrl: string;
   playability: Playability;
+  /** optional lightweight metadata for ranking Autopilot candidates (omitted when absent) */
+  genre?: string | null;
+  tags?: string[];
+  plays?: number | null;
+  likes?: number | null;
 }
 
 export type PlaylistRelation = "own" | "liked";

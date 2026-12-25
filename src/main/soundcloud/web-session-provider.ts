@@ -256,7 +256,7 @@ export class WebSessionProvider implements MusicProvider {
   }
 
   async getRelated(trackId: number): Promise<Track[]> {
-    const res = await this.http.json<RawCollection<RawTrack>>(`/tracks/${trackId}/related`, { limit: 20 }, { ttl: LIST_TTL });
+    const res = await this.http.json<RawCollection<RawTrack>>(`/tracks/${trackId}/related`, { limit: 40 }, { ttl: LIST_TTL });
     return this.tracks(collection(res, "related"));
   }
 

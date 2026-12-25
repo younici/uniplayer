@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { PREFS_DEFAULTS, type AppInfo, type HotkeyAction, type NetCheck } from "@shared/ipc";
+import type { AutopilotMode } from "@shared/types";
 import Appearance from "@/components/settings/Appearance";
 import Equalizer from "@/components/settings/Equalizer";
 import HotkeyRecorder from "@/components/settings/HotkeyRecorder";
@@ -364,6 +365,20 @@ export default function Settings() {
             <Row label={t.autopilot} hint={t.autopilotHint}>
               <Toggle on={prefs.autopilot} onChange={(v) => setPref("autopilot", v)} label={t.autopilot} />
             </Row>
+            {prefs.autopilot && (
+              <Row label={t.autopilotMode} hint={t.autopilotModeHint}>
+                <Choice
+                  label={t.autopilotMode}
+                  value={prefs.autopilotMode}
+                  options={[
+                    ["similar", t.autopilotModeSimilar],
+                    ["discovery", t.autopilotModeDiscovery],
+                    ["familiar", t.autopilotModeFamiliar],
+                  ]}
+                  onChange={(v) => setPref("autopilotMode", v as AutopilotMode)}
+                />
+              </Row>
+            )}
             <Row label={t.crossfade} hint={t.crossfadeHint}>
               <span className="w-12 text-right font-type text-sm text-muted">{prefs.crossfade ? t.seconds(prefs.crossfade) : t.off}</span>
               <Slider value={prefs.crossfade} min={0} max={12} step={1} onChange={(v) => setPref("crossfade", v)} label={t.crossfade} />

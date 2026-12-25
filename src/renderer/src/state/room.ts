@@ -3,6 +3,7 @@ import { correction, roomPosition, SETTLING_FAR } from "@shared/roomSync";
 import type { Room, RoomOp, RoomState, SocialTrack } from "@shared/social";
 import { isLocalTrack, type QueueSource, type Track } from "@shared/types";
 import { tr as t } from "@/i18n";
+import { isAlteredVersion, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
 import { call, on } from "@/lib/sky";
 import { canPlay, roomPlayer, usePlayer, type Remote } from "./player";
 import { useSettings } from "./settings";
@@ -122,12 +123,62 @@ function topUp(room: Room, target: number) {
   if (toppedFor === room.track.id && Date.now() - toppedAt < 15_000) return;
   toppedFor = room.track.id;
   toppedAt = Date.now();
-  const played = new Set(room.history.map((h) => h.track.id));
-  void call("data:related", room.track.id)
-    .then(async (related) => {
-      const picks = related.filter((x) => canPlay(x) && !played.has(x.id)).slice(0, 5);
-      for (const tr of picks) await act({ op: "queueAdd", track: toSocial(tr), auto: true });
-      if (ended && picks.length) await act({ op: "next" });
+  const roomId = room.id;
+  const current = room.track;
+  const seeds = pickWeightedAutopilotSeeds({
+    anchorId: current.id,
+    completedIds: room.history.slice(-3).map((h) => h.track.id),
+    fallbackId: current.id,
+  });
+  if (!seeds.length) return;
+  const recentIds = new Set<number>([
+    ...room.history.map((h) => h.track.id),
+    ...room.queue.map((q) => q.track.id),
+    current.id,
+  ]);
+  const recentTitleKeys = new Set<string>(
+    [...room.history.map((h) => h.track), ...room.queue.map((q) => q.track), current]
+      .map((tr) => normalizeTrackKey(tr.artist, tr.title))
+      .filter(Boolean),
+  );
+  const tailArtists = [...room.history.slice(-3).map((h) => h.track), current].map(primaryArtistKey);
+  void Promise.allSettled(seeds.map((s) => call("data:related", s.id)))
+    .then(async (settled) => {
+      const seedLists: Track[][] = [];
+      const seedWeights: number[] = [];
+      for (let i = 0; i < settled.length; i++) {
+        const res = settled[i]!;
+        if (res.status !== "fulfilled") continue;
+        const list = res.value.filter(canPlay);
+        if (!list.length) continue;
+        seedLists.push(list);
+        seedWeights.push(seeds[i]!.weight);
+      }
+      if (!seedLists.length) return;
+      const nowRoom = useRoom.getState().room;
+      if (!nowRoom || nowRoom.id !== roomId || !isHost()) return;
+      const picks = rankAutopilotCandidates(seedLists, {
+        recentIds,
+        recentTitleKeys,
+        tailArtists,
+        skippedArtists: new Map(),
+        seedWeights,
+        keyOf: primaryArtistKey,
+        anchorDurationMs: current.durationMs,
+        anchorAltered: isAlteredVersion(current.title),
+        preferFullPlayable: true,
+        maxPerArtist: 1,
+        limit: 5,
+      });
+      for (const tr of picks) {
+        const live = useRoom.getState().room;
+        if (!live || live.id !== roomId || !isHost()) return;
+        await act({ op: "queueAdd", track: toSocial(tr), auto: true });
+      }
+      if (ended && picks.length) {
+        const live = useRoom.getState().room;
+        if (live && live.id === roomId && isHost()) await act({ op: "next" });
+      }
     })
     .catch(() => undefined);
 }

@@ -6,11 +6,13 @@ import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
 import { useT, numberLocale } from "@/i18n";
+import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
 import { useVisibleTracks } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { useAuth } from "@/state/auth";
+import { useLikes } from "@/state/likes";
 import { useNav } from "@/state/nav";
-import { player, useCurrentTrack } from "@/state/player";
+import { canPlay, player, useCurrentTrack } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
 import Login from "./Login";
@@ -39,11 +41,42 @@ export function Albums() {
   );
 }
 
-/** Start a station: the seed track, then tracks like it; the autopilot keeps it going after that. */
+/** Start a station: the seed track, then ranked tracks like it; the autopilot keeps it going after that. */
 export async function startStation(seed: Track) {
   const related = await call("data:related", seed.id);
   void call("history:recordStation", seed).catch(() => undefined);
-  player.playFrom([seed, ...related.filter((r) => r.id !== seed.id)], 0, { kind: "static" });
+  const { history, prefs, autopilotRejected } = useSettings.getState();
+  const recentHistory = history.slice(0, 150);
+  const recentIds = new Set<number>([seed.id, ...recentHistory.map((t) => t.id)]);
+  const recentTitleKeys = new Set<string>(
+    [seed, ...recentHistory].map((t) => normalizeTrackKey(t.artist, t.title)).filter(Boolean),
+  );
+  const familiarArtists = new Set(recentHistory.map(primaryArtistKey).filter(Boolean));
+  const cutoff = Date.now() - AUTOPILOT_REJECTED_TTL_MS;
+  const rejectedIds = new Set<number>(
+    (autopilotRejected ?? []).filter((e) => e.at >= cutoff).map((e) => e.id),
+  );
+  const candidates = related.filter(canPlay);
+  const picks = candidates.length
+    ? rankAutopilotCandidates([candidates], {
+        recentIds,
+        recentTitleKeys,
+        tailArtists: [primaryArtistKey(seed)],
+        skippedArtists: new Map(),
+        seedTracks: [seed],
+        likedIds: useLikes.getState().ids,
+        familiarArtists,
+        rejectedIds,
+        mode: prefs.autopilotMode,
+        anchorDurationMs: seed.durationMs,
+        anchorAltered: isAlteredVersion(seed.title),
+        keyOf: primaryArtistKey,
+        preferFullPlayable: true,
+        maxPerArtist: 1,
+        limit: 12,
+      })
+    : [];
+  player.playFrom([seed, ...picks], 0, { kind: "static" }, { autoFrom: picks.length ? 1 : -1 });
 }
 
 /** Stations: endless music from a track (the one playing, or one played lately). */

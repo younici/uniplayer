@@ -124,11 +124,18 @@ function playability(raw: RawTrack): Playability {
   return "ok";
 }
 
+/** "tag1 \"two words\" tag3" → ["tag1", "two words", "tag3"] */
+function tags(list: string | undefined): string[] {
+  return [...(list ?? "").matchAll(/"([^"]+)"|(\S+)/g)].map((m) => (m[1] ?? m[2] ?? "").trim()).filter(Boolean).slice(0, 12);
+}
+
 /** Playlists list some tracks as stubs (only an id); those come back as null and are fetched by id later. */
 export function mapTrack(raw: RawTrack | undefined): Track | null {
   if (!raw || typeof raw.id !== "number") apiChanged("track without id");
   if (typeof raw.title !== "string" || !raw.user) return null;
   const user = mapUserRef(raw.user);
+  const genre = raw.genre?.trim();
+  const parsedTags = tags(raw.tag_list);
   return {
     id: raw.id,
     title: raw.title,
@@ -139,6 +146,10 @@ export function mapTrack(raw: RawTrack | undefined): Track | null {
     waveformUrl: raw.waveform_url ?? null,
     permalinkUrl: raw.permalink_url ?? "",
     playability: playability(raw),
+    ...(genre ? { genre } : {}),
+    ...(parsedTags.length ? { tags: parsedTags } : {}),
+    ...(typeof raw.playback_count === "number" ? { plays: raw.playback_count } : {}),
+    ...(typeof raw.likes_count === "number" ? { likes: raw.likes_count } : {}),
   };
 }
 
@@ -159,11 +170,6 @@ export function mapPlaylist(raw: RawPlaylist | undefined, relation: PlaylistRela
     releaseDate: raw.release_date || raw.published_at || raw.created_at || null,
     genre: raw.genre?.trim() || null,
   };
-}
-
-/** "tag1 \"two words\" tag3" → ["tag1", "two words", "tag3"] */
-function tags(list: string | undefined): string[] {
-  return [...(list ?? "").matchAll(/"([^"]+)"|(\S+)/g)].map((m) => (m[1] ?? m[2] ?? "").trim()).filter(Boolean).slice(0, 12);
 }
 
 export function mapTrackDetails(raw: RawTrack | undefined, track: Track): TrackDetails {

@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Track } from "../../../shared/types.ts";
-import { isAlteredVersion, normalizeTrackKey, pickAutopilotSeeds, rankAutopilotCandidates } from "./autopilot.ts";
+import {
+  isAlteredVersion,
+  isNonMusicNoise,
+  normalizeTrackKey,
+  pickAutopilotSeeds,
+  pickWeightedAutopilotSeeds,
+  primaryArtistKey,
+  rankAutopilotCandidates,
+} from "./autopilot.ts";
 import { artistKey, balancedShuffle, spaceBatch } from "./smart-shuffle.ts";
 
 function makeRng(seed = 1337): () => number {
@@ -199,11 +207,13 @@ test("normalizeTrackKey and rankAutopilotCandidates preserve noise-only titles a
   const realShared = makeTrack(305, "Artist D", "Real Track");
 
   // Unrelated punctuation-only tracks across seeds must not merge or gain a +3 co-occurrence boost.
+  // Enable anchorAltered so the noise-only "[Instrumental]" title exercises key deduplication rather than altered-version filtering.
   const ranked = rankAutopilotCandidates([[punct1, noise1, realShared], [punct2, noise2, realShared]], {
     recentIds: new Set(),
     recentTitleKeys: new Set([normalizeTrackKey("Artist X", "???")]),
     tailArtists: [],
     skippedArtists: new Map(),
+    anchorAltered: true,
     rng: () => 0.1,
   });
 
@@ -246,4 +256,264 @@ test("balancedShuffle handles single-artist playlists cleanly", () => {
     shuffled.map((t) => t.id).sort((a, b) => a - b),
     tracks.map((t) => t.id),
   );
+});
+
+test("primaryArtistKey strips collaboration tails, diacritics, and - Topic suffixes with user id fallback", () => {
+  assert.equal(primaryArtistKey({ artist: "  Daft Punk - Topic " }), "daft punk");
+  assert.equal(primaryArtistKey({ artist: "Beyoncé feat. Jay-Z" }), "beyonce");
+  assert.equal(primaryArtistKey({ artist: "Artist A ft. Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A featuring Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A prod. by Producer" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A prod. Producer" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A x Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A & Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A vs Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A vs. Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A with Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A, Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A; Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A / Artist B" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "Artist A (feat. Artist B)" }), "artist a");
+  assert.equal(primaryArtistKey({ artist: "   ", user: { id: 0 } }), "u:0");
+  assert.equal(primaryArtistKey({ artist: "", userId: 77 }), "u:77");
+});
+
+test("isAlteredVersion detects expanded English/Cyrillic edits and isNonMusicNoise flags non-music uploads", () => {
+  for (const title of [
+    "Track (slowed+reverb)",
+    "Track - Speed Up",
+    "Track (Daycore)",
+    "Track [Reverb]",
+    "Track (Bass Boosted)",
+    "Track (TikTok Version)",
+    "Track (Pitched Up)",
+    "Track (Chopped & Screwed)",
+    "Track (Karaoke)",
+    "Track (Instrumental)",
+    "Track (Acapella)",
+    "Track (Cover)",
+    "Track (Live at Wembley)",
+    "Track (Live Version)",
+    "Трек (замедленная)",
+    "Трек (ускоренная)",
+    "Трек (реверб)",
+    "Трек (басс буст)",
+    "Трек (караоке)",
+    "Трек (минус)",
+    "Трек (акапелла)",
+  ]) {
+    assert.equal(isAlteredVersion(title), true, `Expected altered for: ${title}`);
+  }
+  assert.equal(isAlteredVersion("Midnight (Original Mix)"), false);
+
+  for (const title of [
+    "Episode 12 Podcast",
+    "Exclusive Interview",
+    "Full Album 2026",
+    "Dark Trap Type Beat",
+    "New Snippet",
+    "Album Teaser",
+    "Sci-Fi Audiobook",
+    "Ночной подкаст",
+    "Большое интервью",
+    "Свежий сниппет",
+  ]) {
+    assert.equal(isNonMusicNoise(title, 180_000), true, `Expected noise for: ${title}`);
+  }
+  assert.equal(isNonMusicNoise("Short Clip", 25_000), true);
+  assert.equal(isNonMusicNoise("Real Song", 0), false);
+  assert.equal(isNonMusicNoise("Real Song", 180_000), false);
+});
+
+test("pickWeightedAutopilotSeeds orders liked, completed, anchor, and fallback seeds with weights", () => {
+  assert.deepEqual(
+    pickWeightedAutopilotSeeds({
+      anchorId: 10,
+      likedSessionIds: [50, 60],
+      completedIds: [20, 30, 40],
+      fallbackId: 99,
+    }),
+    [
+      { id: 60, weight: 1.35 },
+      { id: 40, weight: 1.2 },
+      { id: 30, weight: 1.0 },
+    ],
+  );
+
+  // Stale anchor is skipped once 2+ stronger seeds exist.
+  assert.deepEqual(
+    pickWeightedAutopilotSeeds({
+      anchorId: 10,
+      anchorStale: true,
+      completedIds: [20, 30],
+      fallbackId: 99,
+    }),
+    [
+      { id: 30, weight: 1.2 },
+      { id: 20, weight: 1.0 },
+    ],
+  );
+
+  // Stale anchor is included at reduced weight when fewer than 2 seeds exist, preventing fallback from crowding it out.
+  assert.deepEqual(
+    pickWeightedAutopilotSeeds({
+      anchorId: 10,
+      anchorStale: true,
+      completedIds: [20],
+      fallbackId: 99,
+    }),
+    [
+      { id: 20, weight: 1.2 },
+      { id: 10, weight: 0.65 },
+    ],
+  );
+
+  // Fallback is used only when fewer than 2 seeds were collected.
+  assert.deepEqual(
+    pickWeightedAutopilotSeeds({
+      anchorId: null,
+      completedIds: [20],
+      fallbackId: 99,
+    }),
+    [
+      { id: 20, weight: 1.2 },
+      { id: 99, weight: 0.9 },
+    ],
+  );
+
+  // Duplicate ID keeps the highest weight.
+  assert.deepEqual(
+    pickWeightedAutopilotSeeds({
+      anchorId: 30,
+      likedSessionIds: [30],
+      completedIds: [30, 20],
+      fallbackId: 30,
+    }),
+    [
+      { id: 30, weight: 1.35 },
+      { id: 20, weight: 1.2 },
+    ],
+  );
+});
+
+test("rankAutopilotCandidates prefers higher RRF rank, full playability, and genre/tag coherence", () => {
+  const fillers = Array.from({ length: 18 }, (_, i) => makeTrack(500 + i, `Filler ${i}`, `Song ${i}`));
+  const topHit = makeTrack(601, "Top Artist", "Top Hit");
+  const deepHit = makeTrack(602, "Deep Artist", "Deep Hit");
+
+  const rrfRanked = rankAutopilotCandidates([[topHit, ...fillers, deepHit]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    limit: 20,
+    rng: () => 0,
+  });
+  assert.ok(rrfRanked.findIndex((t) => t.id === 601) < rrfRanked.findIndex((t) => t.id === 602));
+
+  const okTrack: Track = { ...makeTrack(701, "Artist OK", "Same Tune"), playability: "ok" };
+  const previewTrack: Track = { ...makeTrack(702, "Artist Preview", "Preview Tune"), playability: "preview" };
+  const drmTrack: Track = { ...makeTrack(703, "Artist DRM", "DRM Tune"), playability: "drm" };
+  const mergedDupPreview: Track = { ...makeTrack(701, "Artist OK", "Same Tune"), playability: "preview" };
+
+  const playabilityRanked = rankAutopilotCandidates([[mergedDupPreview, previewTrack, drmTrack], [okTrack]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    rng: () => 0,
+  });
+  assert.equal(playabilityRanked[0]?.id, 701);
+  assert.equal(playabilityRanked[0]?.playability, "ok");
+  assert.ok(playabilityRanked.findIndex((t) => t.id === 701) < playabilityRanked.findIndex((t) => t.id === 703));
+  assert.ok(playabilityRanked.findIndex((t) => t.id === 703) < playabilityRanked.findIndex((t) => t.id === 702));
+
+  const seedTrack: Track = { ...makeTrack(800, "Seed Artist", "Seed Song"), genre: "Electronic", tags: ["house", "synth"] };
+  const matching: Track = { ...makeTrack(801, "Match Artist", "Match"), genre: "electronic", tags: ["House", "synth"] };
+  const spoken: Track = { ...makeTrack(802, "Talk Host", "Daily Talk"), genre: "Podcast", tags: ["talk"] };
+  const neutral: Track = { ...makeTrack(803, "Other Artist", "Other"), genre: "Indie", tags: ["guitar"] };
+
+  const genreRanked = rankAutopilotCandidates([[spoken, neutral, matching]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seedTrack],
+    rng: () => 0,
+  });
+  assert.equal(genreRanked[0]?.id, 801);
+  assert.equal(genreRanked[2]?.id, 802);
+});
+
+test("rankAutopilotCandidates excludes rejectedIds/noise, applies boostedArtists, modes, and maxPerArtist cap", () => {
+  const rejected = makeTrack(901, "Rejected Artist", "Bad Track");
+  const noise = makeTrack(902, "Podcaster", "Weekly Podcast");
+  const boosted = makeTrack(903, "Boosted Artist", "Great Track");
+  const liked = makeTrack(904, "Familiar Artist", "Liked Track");
+  const fresh = makeTrack(905, "Fresh Artist", "New Track");
+  const dupArtist1 = makeTrack(906, "Repeat Artist", "Repeat 1");
+  const dupArtist2 = makeTrack(907, "Repeat Artist", "Repeat 2");
+  const alt1 = makeTrack(908, "Alt 1", "Alt Track 1");
+  const alt2 = makeTrack(909, "Alt 2", "Alt Track 2");
+  const alt3 = makeTrack(910, "Alt 3", "Alt Track 3");
+
+  const discovery = rankAutopilotCandidates([[rejected, noise, liked, fresh, boosted, dupArtist1, dupArtist2, alt1, alt2, alt3]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    rejectedIds: new Set([901]),
+    boostedArtists: new Map([["boosted artist", 2]]),
+    likedIds: new Set([904]),
+    familiarArtists: new Set(["familiar artist"]),
+    mode: "discovery",
+    limit: 5,
+    maxPerArtist: 1,
+    rng: () => 0,
+  });
+  const discoveryIds = discovery.map((t) => t.id);
+  assert.equal(discoveryIds.includes(901), false);
+  assert.equal(discoveryIds.includes(902), false);
+  assert.equal(discoveryIds.includes(904), false);
+  assert.equal(discovery[0]?.id, 903);
+  assert.equal(discovery.filter((t) => primaryArtistKey(t) === "repeat artist").length <= 1, true);
+
+  // Discovery falls back to liked track when fewer than limit non-liked candidates exist.
+  const discoveryFallback = rankAutopilotCandidates([[liked, fresh]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    likedIds: new Set([904]),
+    familiarArtists: new Set(["familiar artist"]),
+    mode: "discovery",
+    limit: 2,
+    rng: () => 0,
+  });
+  assert.deepEqual(discoveryFallback.map((t) => t.id), [905, 904]);
+
+  const familiar = rankAutopilotCandidates([[fresh, liked]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    likedIds: new Set([904]),
+    familiarArtists: new Set(["familiar artist"]),
+    mode: "familiar",
+    limit: 2,
+    rng: () => 0,
+  });
+  assert.equal(familiar[0]?.id, 904);
+
+  // maxPerArtist: 1 gracefully relaxes when only one artist remains to fill limit.
+  const relaxedCap = rankAutopilotCandidates([[dupArtist1, dupArtist2]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    limit: 2,
+    maxPerArtist: 1,
+    rng: () => 0,
+  });
+  assert.equal(relaxedCap.length, 2);
 });

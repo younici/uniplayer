@@ -1,6 +1,6 @@
 import type { SearchKind } from "./provider";
 import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
-import type { AppErrorInfo, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
+import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
  * The one contract between main and renderer. main registers a handler for every InvokeMap channel, preload exposes
@@ -119,6 +119,8 @@ export type PopupCorner = "bottom-right" | "top-right" | "bottom-left" | "top-le
 export interface Prefs {
   /** when the list runs out (repeat off), keep playing similar tracks */
   autopilot: boolean;
+  /** how Autopilot balances similarity, discovery, and familiar artists */
+  autopilotMode: AutopilotMode;
   /** the window's ✕ hides it to the tray instead of quitting */
   closeToTray: boolean;
   startWithWindows: boolean;
@@ -195,6 +197,7 @@ export const EQ_BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] a
 
 export const PREFS_DEFAULTS: Prefs = {
   autopilot: true,
+  autopilotMode: "similar",
   closeToTray: true,
   startWithWindows: false,
   startMinimized: true,
@@ -234,10 +237,11 @@ export const PREFS_DEFAULTS: Prefs = {
 /** Fills in anything missing from stored prefs (new options in a newer version). */
 export function withPrefDefaults(stored: Partial<Prefs> | undefined): Prefs {
   const p = { ...PREFS_DEFAULTS, ...stored };
+  const autopilotMode: AutopilotMode = p.autopilotMode === "similar" || p.autopilotMode === "discovery" || p.autopilotMode === "familiar" ? p.autopilotMode : "similar";
   const proxy = { ...PREFS_DEFAULTS.proxy, ...stored?.proxy };
   // "system" was the default before "auto" existed: such settings move to the new default once (v marks it done)
   if (stored?.proxy && !stored.proxy.v) Object.assign(proxy, { v: 2, mode: proxy.mode === "system" ? "auto" : proxy.mode });
-  return { ...p, hotkeys: { ...PREFS_DEFAULTS.hotkeys, ...stored?.hotkeys }, eq: { ...PREFS_DEFAULTS.eq, ...stored?.eq }, proxy, look: { ...PREFS_DEFAULTS.look, ...stored?.look, design: "studio" }, spectrum: { ...PREFS_DEFAULTS.spectrum, ...stored?.spectrum } };
+  return { ...p, autopilotMode, hotkeys: { ...PREFS_DEFAULTS.hotkeys, ...stored?.hotkeys }, eq: { ...PREFS_DEFAULTS.eq, ...stored?.eq }, proxy, look: { ...PREFS_DEFAULTS.look, ...stored?.look, design: "studio" }, spectrum: { ...PREFS_DEFAULTS.spectrum, ...stored?.spectrum } };
 }
 
 /** State the renderer keeps in main's store (settings.json in userData). */
@@ -269,6 +273,8 @@ export interface RendererState {
   /** playlists pinned to the sidebar */
   pinnedPlaylists: PinnedPlaylist[];
   history: Track[];
+  /** tracks explicitly skipped early or dismissed from Autopilot, kept with timestamps for time-decayed avoidance */
+  autopilotRejected: { id: number; at: number }[];
   searchHistory: string[];
   prefs: Prefs;
   player: PlayerSnapshot | null;
@@ -281,6 +287,7 @@ export const RENDERER_DEFAULTS: RendererState = {
   savedProfiles: [],
   pinnedPlaylists: [],
   history: [],
+  autopilotRejected: [],
   searchHistory: [],
   prefs: PREFS_DEFAULTS,
   player: null,
