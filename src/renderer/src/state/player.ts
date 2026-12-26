@@ -286,13 +286,22 @@ export function fallAsleep() {
   else engine.pause();
 }
 
+/** Cancels any pending nonstop retry timer and restores paused state if the player was waiting on it. */
+function cancelRetryAndSettle() {
+  const wasRetrying = topUpController.hasActiveRetry();
+  topUpController.cancelRetry();
+  if (wasRetrying && get().status === "loading") {
+    set({ status: "paused" });
+  }
+}
+
 /** the sleep timer's "stop at the end of this track": no crossfade, no next track */
 let stopAtEnd = false;
 let onStopAtEnd: (() => void) | null = null;
 export function stopAfterTrack(on: boolean, done?: () => void) {
   stopAtEnd = on;
   onStopAtEnd = on ? (done ?? null) : null;
-  if (on) topUpController.cancelRetry();
+  if (on) cancelRetryAndSettle();
 }
 
 /**
@@ -303,7 +312,7 @@ export function stopAfterTrack(on: boolean, done?: () => void) {
 let holds = 0;
 export function holdTrack(): () => void {
   holds++;
-  topUpController.cancelRetry();
+  cancelRetryAndSettle();
   let released = false;
   return () => {
     if (!released) holds = Math.max(0, holds - 1);
@@ -907,7 +916,7 @@ export const player = {
   clearUpcoming() {
     if (remote) return;
     rebuild++;
-    topUpController.cancelRetry();
+    cancelRetryAndSettle();
     engine.clearPrefetch();
     const { queue, index } = get();
     set({ queue: queue.slice(0, index + 1), pending: [], source: { kind: "static" }, autoFrom: -1 });
@@ -1102,7 +1111,7 @@ useSettings.subscribe((s) => {
       if (!remote && get().index >= 0) void topUp();
     } else if (!remote && get().source.kind !== "station") {
       rebuild++;
-      topUpController.cancelRetry();
+      cancelRetryAndSettle();
       const { queue, index, autoFrom } = get();
       if (autoFrom >= 0) {
         const cut = Math.max(index + 1, autoFrom);

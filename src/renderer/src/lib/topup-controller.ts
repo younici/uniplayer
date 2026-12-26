@@ -482,7 +482,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           finalState.source.kind !== "static" && finalState.source.kind !== "station" && !!finalState.source.cursor;
         if (
           finalState.queue.length - finalState.index <= deps.ahead &&
-          (finalState.pending.length > 0 || hasCursor)
+          (finalState.pending.length > 0 || hasCursor || (!appendedAny && nonstopAllowed()))
         ) {
           return { kind: "failed", reason: "guardExhausted" };
         }
@@ -503,6 +503,10 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
   }
 
   const scheduleRetryAttempt = (auto: boolean, attempt: number) => {
+    if (retryTimer !== null) {
+      deps.clearTimer(retryTimer);
+      retryTimer = null;
+    }
     if (attempt >= retryDelays.length || !nonstopAllowed()) {
       deps.onStopPaused();
       return;
@@ -517,9 +521,12 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
       if (
         myNonce !== retryNonce ||
         deps.getRebuildGen() !== expectedRebuild ||
-        deps.getStartsGen() !== expectedStarts ||
-        !nonstopAllowed()
+        deps.getStartsGen() !== expectedStarts
       ) {
+        return;
+      }
+      if (!nonstopAllowed()) {
+        if (!deps.isRemote()) deps.onStopPaused();
         return;
       }
       void (async () => {
@@ -527,9 +534,12 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
         if (
           myNonce !== retryNonce ||
           deps.getRebuildGen() !== expectedRebuild ||
-          deps.getStartsGen() !== expectedStarts ||
-          !nonstopAllowed()
+          deps.getStartsGen() !== expectedStarts
         ) {
+          return;
+        }
+        if (!nonstopAllowed()) {
+          if (!deps.isRemote()) deps.onStopPaused();
           return;
         }
         const { index, repeat } = deps.getState();
@@ -549,10 +559,18 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
 
   async function advance(auto: boolean): Promise<void> {
     cancelRetry();
+    const myNonce = ++retryNonce;
     const expectedRebuild = deps.getRebuildGen();
     const expectedStarts = deps.getStartsGen();
     const outcome = await topUp(true);
-    if (deps.getRebuildGen() !== expectedRebuild || deps.getStartsGen() !== expectedStarts || deps.isRemote()) {
+    if (myNonce !== retryNonce || deps.getStartsGen() !== expectedStarts || deps.isRemote()) {
+      return;
+    }
+    if (deps.getRebuildGen() !== expectedRebuild) {
+      const s = deps.getState();
+      if (deps.nextIndex(s.index, s.repeat === "all" || !auto) < 0) {
+        deps.onStopPaused();
+      }
       return;
     }
     const { index, repeat } = deps.getState();

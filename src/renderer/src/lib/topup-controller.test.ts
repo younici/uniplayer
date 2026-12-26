@@ -317,13 +317,13 @@ test("5. rebuilding queue, starting another track, entering a room, or turning o
   assert.equal(c.started.length, 0);
   assert.equal(c.pausedCount, 0);
 
-  // Turning autopilot off cancels retry on non-station queue.
+  // Turning autopilot off cancels retry on non-station queue and settles loading status to paused.
   const d = makeFailing();
   await d.controller.advance(true);
   d.signals.autopilotEnabled = false;
   await d.flushNextTimer();
   assert.equal(d.started.length, 0);
-  assert.equal(d.pausedCount, 0);
+  assert.equal(d.pausedCount, 1);
 });
 
 test("2. all candidates filtered out triggers 3-stage fallback while strictly keeping rejectedIds excluded", async () => {
@@ -544,4 +544,57 @@ test("station queue source keeps autopilot and retries active even when autopilo
   await station.flushNextTimer();
   assert.deepEqual(station.started, [1]);
   assert.equal(station.state.queue[1]?.id, 301);
+});
+
+test("retry aborted by intentional stop calls onStopPaused so loading state never sticks", async () => {
+  const h = createHarness({
+    fetchRelated: async () => {
+      throw new Error("offline");
+    },
+  });
+  await h.controller.advance(true);
+  assert.equal(h.controller.hasActiveRetry(), true);
+  assert.equal(h.pausedCount, 0);
+
+  // User opens lyrics editor (holds = 1) while retry timer is pending.
+  h.setHolds(1);
+  await h.flushNextTimer();
+  assert.equal(h.pausedCount, 1);
+  assert.equal(h.controller.hasActiveRetry(), false);
+});
+
+test("concurrent advance calls do not leak duplicate retry timers", async () => {
+  let resolveFirst!: () => void;
+  const gate = new Promise<void>((r) => {
+    resolveFirst = r;
+  });
+  let calls = 0;
+  const h = createHarness({
+    fetchRelated: async () => {
+      calls++;
+      if (calls === 1) await gate;
+      throw new Error("still offline");
+    },
+  });
+
+  const p1 = h.controller.advance(true);
+  const p2 = h.controller.advance(true);
+  resolveFirst();
+  await Promise.all([p1, p2]);
+
+  // Only the second advance call should schedule a retry timer; the first was superseded.
+  assert.equal(h.scheduledDelays.length, 1);
+  assert.equal(h.controller.hasActiveRetry(), true);
+});
+
+test("exact 20th empty pending batch returns guardExhausted instead of filled", async () => {
+  const exact20Batches = Array.from({ length: 20 * 20 }, (_, i) => 5000 + i);
+  const h = createHarness(
+    {
+      fetchTracks: async () => [],
+    },
+    { pending: exact20Batches },
+  );
+  const outcome = await h.controller.topUp(true);
+  assert.deepEqual(outcome, { kind: "failed", reason: "guardExhausted" });
 });
