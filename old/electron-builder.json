@@ -1,0 +1,145 @@
+{
+  "appId": "com.younici.uniplayer",
+  "productName": "UniPlayer",
+  "copyright": "younici",
+  "protocols": [
+    {
+      "name": "uniplayer",
+      "schemes": [
+        "uniplayer"
+      ]
+    }
+  ],
+  "directories": {
+    "output": "dist",
+    "buildResources": "build"
+  },
+  "files": [
+    "out/**/*",
+    "resources/**/*",
+    "package.json",
+    "!node_modules/onnxruntime-node/{lib,script}/**"
+  ],
+  "asar": true,
+  "asarUnpack": [
+    "node_modules/onnxruntime-node/bin/**"
+  ],
+  "extraResources": [
+    {
+      "from": "LICENSE",
+      "to": "LICENSE.uniplayer.txt"
+    }
+  ],
+  "mac": {
+    "icon": "build/icon.png",
+    "target": [
+      {
+        "target": "dmg"
+      },
+      {
+        "target": "zip"
+      }
+    ],
+    "category": "public.app-category.music",
+    "identity": "-",
+    "hardenedRuntime": false,
+    "gatekeeperAssess": false,
+    "notarize": false,
+    "electronLanguages": [
+      "en",
+      "ru",
+      "uk"
+    ],
+    "files": [
+      "out/**/*",
+      "resources/**/*",
+      "package.json",
+      "!node_modules/onnxruntime-node/{lib,script}/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/{win32,linux}/**"
+    ]
+  },
+  "dmg": {
+    "contents": [
+      {
+        "x": 130,
+        "y": 220
+      },
+      {
+        "x": 410,
+        "y": 220,
+        "type": "link",
+        "path": "/Applications"
+      }
+    ],
+    "window": {
+      "width": 540,
+      "height": 380
+    }
+  },
+  "win": {
+    "icon": "build/icon.png",
+    "target": [
+      "nsis",
+      "portable"
+    ],
+    "files": [
+      "out/**/*",
+      "resources/**/*",
+      "package.json",
+      "!node_modules/onnxruntime-node/{lib,script}/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/{darwin,linux}/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/{DirectML.dll,dxcompiler.dll,dxil.dll}"
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "shortcutName": "UniPlayer"
+  },
+  "linux": {
+    "icon": "build/icon.png",
+    "target": [
+      "AppImage",
+      "deb"
+    ],
+    "executableName": "uniplayer",
+    "category": "Audio",
+    "synopsis": "SoundCloud music player",
+    "maintainer": "younici <https://github.com/younici/uniplayer>",
+    "desktop": {
+      "entry": {
+        "Name": "UniPlayer",
+        "Comment": "SoundCloud music player",
+        "Categories": "AudioVideo;Audio;Player;"
+      }
+    },
+    "files": [
+      "out/**/*",
+      "resources/**/*",
+      "package.json",
+      "!node_modules/onnxruntime-node/{lib,script}/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/{win32,darwin}/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/linux/arm64/**"
+    ]
+  },
+  "electronLanguages": [
+    "en-US",
+    "ru",
+    "uk"
+  ],
+  "compression": "maximum",
+  "toolsets": {
+    "appimage": "1.0.3"
+  },
+  "appImage": {
+    "compression": "zstd"
+  },
+  "publish": {
+    "provider": "github",
+    "owner": "younici",
+    "repo": "uniplayer"
+  }
+}

@@ -1,31 +1,23 @@
 {
   "name": "uniplayer",
   "productName": "UniPlayer",
-  "version": "3.2.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "UniPlayer Music — a SoundCloud desktop music player for Windows, macOS and Linux",
+  "description": "UniPlayer Music — a SoundCloud desktop and Android music player",
   "author": "younici",
   "license": "GPL-3.0-only",
   "engines": {
     "node": ">=24.7"
   },
-  "main": "out/main/index.js",
   "type": "module",
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "npm run typecheck && electron-vite build",
-    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "dev": "vite --config vite.tauri.config.ts",
+    "build": "vite build --config vite.tauri.config.ts",
+    "typecheck": "tsc -p tsconfig.web.json --noEmit",
     "lint": "eslint .",
-    "start": "electron-vite preview",
-    "postinstall": "node node_modules/electron/install.js",
-    "dev:debug": "electron-vite dev --remoteDebuggingPort 9223",
+    "start": "vite preview --config vite.tauri.config.ts",
     "stats": "node scripts/stats.mjs",
     "icon": "node scripts/make-icon.mjs",
-    "dist": "node scripts/dist.mjs",
-    "build:win": "node scripts/build-win.mjs",
-    "build:mac": "node scripts/build-mac.mjs",
-    "build:linux": "node scripts/build-linux.mjs",
-    "build:all": "node scripts/build-all.mjs",
     "test": "node --test \"src/**/*.test.ts\""
   },
   "devDependencies": {
@@ -61,151 +53,6 @@
     "typescript-eslint": "8.71.2",
     "vite": "8.3.4",
     "zustand": "5.0.15"
-  },
-  "build": {
-    "appId": "com.younici.uniplayer",
-    "productName": "UniPlayer",
-    "copyright": "younici",
-    "protocols": [
-      {
-        "name": "uniplayer",
-        "schemes": [
-          "uniplayer"
-        ]
-      }
-    ],
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "files": [
-      "out/**/*",
-      "resources/**/*",
-      "package.json",
-      "!node_modules/onnxruntime-node/{lib,script}/**"
-    ],
-    "asar": true,
-    "asarUnpack": [
-      "node_modules/onnxruntime-node/bin/**"
-    ],
-    "extraResources": [
-      {
-        "from": "LICENSE",
-        "to": "LICENSE.uniplayer.txt"
-      }
-    ],
-    "mac": {
-      "icon": "build/icon.png",
-      "target": [
-        {
-          "target": "dmg"
-        },
-        {
-          "target": "zip"
-        }
-      ],
-      "category": "public.app-category.music",
-      "identity": "-",
-      "hardenedRuntime": false,
-      "gatekeeperAssess": false,
-      "notarize": false,
-      "electronLanguages": [
-        "en",
-        "ru",
-        "uk"
-      ],
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "package.json",
-        "!node_modules/onnxruntime-node/{lib,script}/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/{win32,linux}/**"
-      ]
-    },
-    "dmg": {
-      "contents": [
-        {
-          "x": 130,
-          "y": 220
-        },
-        {
-          "x": 410,
-          "y": 220,
-          "type": "link",
-          "path": "/Applications"
-        }
-      ],
-      "window": {
-        "width": 540,
-        "height": 380
-      }
-    },
-    "win": {
-      "icon": "build/icon.png",
-      "target": [
-        "nsis",
-        "portable"
-      ],
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "package.json",
-        "!node_modules/onnxruntime-node/{lib,script}/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/{darwin,linux}/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/{DirectML.dll,dxcompiler.dll,dxil.dll}"
-      ]
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "shortcutName": "UniPlayer"
-    },
-    "linux": {
-      "icon": "build/icon.png",
-      "target": [
-        "AppImage",
-        "deb"
-      ],
-      "executableName": "uniplayer",
-      "category": "Audio",
-      "synopsis": "SoundCloud music player",
-      "maintainer": "younici <https://github.com/younici/uniplayer>",
-      "desktop": {
-        "entry": {
-          "Name": "UniPlayer",
-          "Comment": "SoundCloud music player",
-          "Categories": "AudioVideo;Audio;Player;"
-        }
-      },
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "package.json",
-        "!node_modules/onnxruntime-node/{lib,script}/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/{win32,darwin}/**",
-        "!node_modules/onnxruntime-node/bin/napi-v6/linux/arm64/**"
-      ]
-    },
-    "electronLanguages": [
-      "en-US",
-      "ru",
-      "uk"
-    ],
-    "compression": "maximum",
-    "toolsets": {
-      "appimage": "1.0.3"
-    },
-    "appImage": {
-      "compression": "zstd"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "younici",
-      "repo": "uniplayer"
-    }
   },
   "dependencies": {
     "mediabunny": "^1.62.1",
