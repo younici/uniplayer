@@ -6,10 +6,12 @@ pub mod queue;
 pub mod smart_shuffle;
 
 pub use autopilot::{
-    AUTOPILOT_REJECTED_TTL_MS, RankAutopilotOptions, WeightedAutopilotSeedOptions, WeightedSeed,
-    active_rejected_ids, is_altered_version, is_non_music_noise, normalize_track_key,
-    pick_autopilot_seeds, pick_weighted_autopilot_seeds, primary_artist_key,
-    primary_artist_key_parts, rank_autopilot_candidates, rank_autopilot_candidates_with,
+    AUTOPILOT_REJECTED_TTL_MS, AutopilotScoreBreakdown, AutopilotScoringVersion, GenreFamily,
+    RankAutopilotOptions, RankedAutopilotCandidate, WeightedAutopilotSeedOptions, WeightedSeed,
+    active_rejected_ids, classify_genre_family, is_altered_version, is_non_music_noise,
+    normalize_track_key, pick_autopilot_seeds, pick_weighted_autopilot_seeds, primary_artist_key,
+    primary_artist_key_parts, rank_autopilot_candidates, rank_autopilot_candidates_detailed,
+    rank_autopilot_candidates_detailed_with, rank_autopilot_candidates_with,
 };
 pub use filter::{
     QUALITY_ACTIVE_BATCH, QUALITY_ACTIVE_TAIL_MS, QUALITY_DROP_SHARE, QUALITY_HITCH_MS,

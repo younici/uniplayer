@@ -1,7 +1,34 @@
 import type { AutopilotMode, Playability, Track } from "@shared/types";
+import type { AutopilotScoreBreakdown, AutopilotScoringVersion } from "./autopilot-telemetry";
+
+export type { AutopilotScoreBreakdown, AutopilotScoringVersion };
 
 /** How long explicitly rejected/dismissed autopilot tracks stay suppressed (14 days). */
 export const AUTOPILOT_REJECTED_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** Canonical high-level genre families mapped from SoundCloud's free-text genre strings. */
+export type GenreFamily =
+  | "hiphop"
+  | "electronic"
+  | "rock"
+  | "pop"
+  | "rnb"
+  | "chill"
+  | "jazz"
+  | "classical"
+  | "metal"
+  | "latin"
+  | "country"
+  | "reggae"
+  | "soundtrack";
+
+/** Detailed ranking result returned by `rankAutopilotCandidatesDetailed`. */
+export interface RankedAutopilotCandidate {
+  track: Track;
+  seedIds: number[];
+  genreFamily: GenreFamily | null;
+  breakdown: AutopilotScoreBreakdown;
+}
 
 const ALTERED_RE =
   /\b(?:slowed|slowedreverb|sped\s*up|speed\s*up|spedup|nightcore|daycore|8d|reverb|bass\s*boost(?:ed)?|tik\s*tok\s+version|pitched|chopped\s*(?:&|and|n)\s*screwed|karaoke|instrumental|a\s*capp?ella|acapella|cover|live\s+(?:at|version))\b|(?:замедлен|ускорен|реверб|бас{1,2}\s*буст|караоке|минус|акапел+а)/i;
@@ -10,6 +37,65 @@ const NON_MUSIC_NOISE_RE =
   /\b(?:podcast|interview|full\s+album|type\s+beat|snippet|teaser|audiobook|audio\s+book|radio\s+episode)\b|(?:подкаст|интервью|сниппет|аудиокниг)/i;
 
 const SPOKEN_GENRE_RE = /\b(?:spoken(?:\s*word)?|podcast|audiobook|audio\s*book|speech|news)\b/i;
+
+const NEUTRAL_GENRE_RE = /^(?:other|none|unknown|misc|various|другое|разное)$/i;
+
+const GENRE_FAMILY_RULES: readonly { family: GenreFamily; pattern: RegExp }[] = [
+  {
+    family: "metal",
+    pattern: / (?:metal|metalcore|deathcore|hardcore|heavy metal|black metal|death metal|thrash|doom|djent|nu metal|grindcore|метал) /u,
+  },
+  {
+    family: "chill",
+    pattern: / (?:ambient|lofi|lo fi|chill|chillout|chillwave|chillhop|downtempo|instrumental|study|sleep|meditation|лаунж|эмбиент|лоу фай|чилл?) /u,
+  },
+  {
+    family: "hiphop",
+    pattern: / (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|рэп|хип хоп|трэп|фонк|дрилл?) /u,
+  },
+  {
+    family: "rnb",
+    pattern: / (?:r ?b|rnb|rhythm and blues|soul|neo soul|funk|motown|соул|фанк) /u,
+  },
+  {
+    family: "pop",
+    pattern: / (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|pop|поп|попса) /u,
+  },
+  {
+    family: "electronic",
+    pattern:
+      / (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс) /u,
+  },
+  {
+    family: "rock",
+    pattern:
+      / (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|инди|альтернатив\p{L}*) /u,
+  },
+  {
+    family: "jazz",
+    pattern: / (?:jazz|bebop|swing|bossa nova|fusion|blues|джаз|блюз) /u,
+  },
+  {
+    family: "classical",
+    pattern: / (?:classical|orchestra\p{L}*|symphon\p{L}*|piano|opera|baroque|chamber|классик\p{L}*) /u,
+  },
+  {
+    family: "latin",
+    pattern: / (?:latin|reggaeton|salsa|bachata|cumbia|baile funk|brazilian|latin pop|urbano|латино|реггетон) /u,
+  },
+  {
+    family: "country",
+    pattern: / (?:country|americana|bluegrass|folk|singer songwriter|acoustic|кантри|фолк) /u,
+  },
+  {
+    family: "reggae",
+    pattern: / (?:reggae|dub|dancehall|ska|ragga|регги|даб) /u,
+  },
+  {
+    family: "soundtrack",
+    pattern: / (?:soundtrack|ost|score|film|movie|anime|game|video game|vgm|саундтрек) /u,
+  },
+];
 
 const BRACKET_NOISE_WORDS =
   /\b(?:slowed|slow|sped\s*up|speed\s*up|spedup|nightcore|daycore|reverb|remix|rmx|8d|feat|ft|featuring|prod|official|audio|video|lyrics?|edit|vip|bootleg|flip|mashup|instrumental|acoustic|live|explicit|clean|hq|hd|version|ver|bass\s*boost(?:ed)?|remaster(?:ed)?|original|mix|tik\s*tok|pitched|chopped|screwed|karaoke|a\s*capp?ella|acapella|cover)\b|(?:замедлен|ускорен|реверб|бас{1,2}\s*буст|караоке|минус|акапел+а)/i;
@@ -26,12 +112,27 @@ const PLAYABILITY_RANK: Record<Playability, number> = {
   blocked: 0,
 };
 
-const PLAYABILITY_SCORE: Record<Playability, number> = {
+const PLAYABILITY_SCORE_V2: Record<Playability, number> = {
   ok: 2.0,
   preview: -2.5,
   drm: -1.5,
   blocked: -5.0,
 };
+
+const PLAYABILITY_SCORE_V3: Record<Playability, number> = {
+  ok: 1.2,
+  preview: -2.5,
+  drm: -1.5,
+  blocked: -5.0,
+};
+
+const DEFAULT_TEMPERATURE: Record<AutopilotMode, number> = {
+  similar: 0.55,
+  familiar: 0.45,
+  discovery: 1.1,
+};
+
+const SOFTMAX_TOP_K = 12;
 
 const stripDiacritics = (value: string): string =>
   value
@@ -48,6 +149,23 @@ const collapseWords = (value: string): string =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+
+/**
+ * Classifies a free-text SoundCloud genre string into a canonical genre family, returning `null`
+ * for empty, `"Other"`, `"None"`, `"Unknown"`, spoken, or unrecognized labels so they stay neutral.
+ */
+export function classifyGenreFamily(genre: string | null | undefined): GenreFamily | null {
+  if (!genre) return null;
+  const normalized = collapseWords(stripDiacritics(genre));
+  if (!normalized || NEUTRAL_GENRE_RE.test(normalized) || SPOKEN_GENRE_RE.test(normalized)) {
+    return null;
+  }
+  const padded = ` ${normalized} `;
+  for (const rule of GENRE_FAMILY_RULES) {
+    if (rule.pattern.test(padded)) return rule.family;
+  }
+  return null;
+}
 
 /**
  * Extracts the primary artist key by lowercasing, stripping diacritics, and dropping collaboration tails and
@@ -209,6 +327,7 @@ export interface RankAutopilotOptions {
   anchorAltered?: boolean;
   limit?: number;
   rng?: () => number;
+  seedIds?: number[];
   seedWeights?: number[];
   seedTracks?: Track[];
   boostedArtists?: Map<string, number>;
@@ -216,6 +335,8 @@ export interface RankAutopilotOptions {
   familiarArtists?: Set<string>;
   rejectedIds?: Set<number>;
   mode?: AutopilotMode;
+  scoringVersion?: AutopilotScoringVersion;
+  temperature?: number;
   preferFullPlayable?: boolean;
   maxPerArtist?: number;
   cooldownWindow?: number;
@@ -247,14 +368,51 @@ const hasArtist = (set: Set<string> | undefined, artist: string, rawArtist: stri
   return set.has(artist) || (rawArtist !== artist && set.has(rawArtist));
 };
 
+function sampleSoftmaxIndex(
+  eligibleIndices: number[],
+  getScore: (poolIndex: number) => number,
+  temperature: number,
+  rng: () => number,
+): number {
+  const first = eligibleIndices[0]!;
+  if (temperature <= 0 || eligibleIndices.length <= 1) return first;
+
+  const top = eligibleIndices.slice(0, SOFTMAX_TOP_K);
+  if (top.length <= 1) return first;
+
+  const maxScore = getScore(top[0]!);
+  const weights: number[] = [];
+  let sumWeights = 0;
+  for (const poolIdx of top) {
+    const w = Math.exp((getScore(poolIdx) - maxScore) / temperature);
+    weights.push(w);
+    sumWeights += w;
+  }
+  if (!(sumWeights > 0) || !Number.isFinite(sumWeights)) return first;
+
+  const u = Math.min(Math.max(rng(), 0), 0.9999999999999999);
+  const target = u * sumWeights;
+  let acc = 0;
+  for (let i = 0; i < top.length; i++) {
+    acc += weights[i]!;
+    if (target < acc) return top[i]!;
+  }
+  return top[top.length - 1]!;
+}
+
 /**
- * Deduplicates, filters, scores (RRF + co-occurrence, playability, genre/tag coherence, duration proximity, engagement,
- * mode, and user feedback), and orders related-track candidates while enforcing artist caps and cooldown windows.
+ * Deduplicates, filters, scores (RRF + co-occurrence, playability, genre/tag coherence, duration
+ * proximity, engagement, mode, and user feedback), and returns selected tracks together with their
+ * provenance seed IDs, classified genre family, and component score breakdown.
  */
-export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilotOptions): Track[] {
+export function rankAutopilotCandidatesDetailed(
+  seedLists: Track[][],
+  opts: RankAutopilotOptions,
+): RankedAutopilotCandidate[] {
   const limit = opts.limit ?? 8;
   if (limit <= 0 || seedLists.length === 0) return [];
 
+  const scoringVersion: AutopilotScoringVersion = opts.scoringVersion ?? "v3";
   const rng = opts.rng ?? Math.random;
   const keyOf = opts.keyOf ?? primaryArtistKey;
   const allowAltered = opts.anchorAltered ?? false;
@@ -266,8 +424,10 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
   const cooldownSize = opts.cooldownWindow ?? 4;
   const targetDurationMs = medianDuration(seedTracks, opts.anchorDurationMs);
   const longAnchor = (opts.anchorDurationMs ?? 0) > 600_000 || (targetDurationMs !== null && targetDurationMs > 600_000);
+  const temperature = opts.temperature ?? DEFAULT_TEMPERATURE[mode];
 
   const seedGenres = new Set<string>();
+  const seedFamilies = new Set<GenreFamily>();
   const seedTags = new Set<string>();
   let seedIsSpoken = false;
   for (const st of seedTracks) {
@@ -277,6 +437,8 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
         seedGenres.add(g);
         if (SPOKEN_GENRE_RE.test(g)) seedIsSpoken = true;
       }
+      const fam = classifyGenreFamily(st.genre);
+      if (fam) seedFamilies.add(fam);
     }
     if (st.tags) {
       for (const tag of st.tags) {
@@ -347,24 +509,40 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
     }
   }
 
+  if (scoringVersion === "v3" && preferFullPlayable) {
+    const okOnly = candidateEntries.filter((entry) => entry.track.playability === "ok");
+    if (okOnly.length >= limit) {
+      candidateEntries = okOnly;
+    }
+  }
+
   const scored = candidateEntries.map((entry) => {
     const { track } = entry;
+    const isV3 = scoringVersion === "v3";
+    const candFamily = classifyGenreFamily(track.genre);
+    const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
 
     let rrf = 0;
+    const rrfNum = isV3 ? 42 : 12;
     for (const [seedIndex, rank] of entry.seedRanks) {
       const weight = opts.seedWeights?.[seedIndex] ?? 1;
-      rrf += weight * (12 / (12 + rank));
+      rrf += weight * (rrfNum / (12 + rank));
     }
-    const coOccurrence = (entry.seedRanks.size - 1) * 2.5;
+    const coOccurrence = (entry.seedRanks.size - 1) * (isV3 ? 1.8 : 2.5);
 
-    const playabilityBonus = preferFullPlayable ? PLAYABILITY_SCORE[track.playability] : 0;
+    const playabilityBonus = preferFullPlayable
+      ? (isV3 ? PLAYABILITY_SCORE_V3 : PLAYABILITY_SCORE_V2)[track.playability]
+      : 0;
 
     let genreTagScore = 0;
-    const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
-    if (candGenre) {
+    if (isV3) {
+      if (candFamily && seedFamilies.has(candFamily)) genreTagScore += 0.8;
+      if (candGenre && !seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
+    } else if (candGenre) {
       if (seedGenres.has(candGenre)) genreTagScore += 1.2;
       if (!seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
     }
+
     if (seedTags.size > 0 && track.tags && track.tags.length > 0) {
       const seenCandTags = new Set<string>();
       let matches = 0;
@@ -375,14 +553,14 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
           matches++;
         }
       }
-      genreTagScore += Math.min(0.8, matches * 0.4);
+      genreTagScore += isV3 ? Math.min(0.6, matches * 0.3) : Math.min(0.8, matches * 0.4);
     }
 
     const dur = track.durationMs;
     let durationScore = 0;
-    if (!longAnchor && dur >= 60_000 && dur <= 600_000) durationScore += 1.0;
+    if (!longAnchor && dur >= 60_000 && dur <= 600_000) durationScore += isV3 ? 0.4 : 1.0;
     if (targetDurationMs !== null && dur >= targetDurationMs * 0.5 && dur <= targetDurationMs * 1.8) {
-      durationScore += 0.4;
+      durationScore += isV3 ? 0.3 : 0.4;
     }
     if ((dur > 0 && dur < 45_000) || (!longAnchor && dur > 720_000)) {
       durationScore -= 2.0;
@@ -391,11 +569,15 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
     let engagementScore = 0;
     if (typeof track.plays === "number") {
       if (track.plays < 50) {
-        engagementScore -= 0.8;
+        engagementScore -= isV3 ? 0.6 : 0.8;
       } else {
-        engagementScore += Math.min(0.4, Math.log10(track.plays + 1) * 0.07);
+        engagementScore += isV3
+          ? Math.min(0.3, Math.log10(track.plays + 1) * 0.05)
+          : Math.min(0.4, Math.log10(track.plays + 1) * 0.07);
         if (typeof track.likes === "number" && track.plays > 0) {
-          engagementScore += Math.min(0.25, Math.max(0, (track.likes / track.plays) * 5));
+          engagementScore += isV3
+            ? Math.min(0.2, Math.max(0, (track.likes / track.plays) * 4))
+            : Math.min(0.25, Math.max(0, (track.likes / track.plays) * 5));
         }
       }
     }
@@ -403,59 +585,110 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
     let modeBonus = 0;
     if (mode === "discovery") {
       if (opts.familiarArtists && !hasArtist(opts.familiarArtists, entry.artist, entry.rawArtist)) {
-        modeBonus += 0.6;
+        modeBonus += isV3 ? 0.5 : 0.6;
       }
-      if (entry.isLiked) modeBonus -= 1.5;
+      if (entry.isLiked) modeBonus -= isV3 ? 1.2 : 1.5;
     } else if (mode === "familiar") {
       if (hasArtist(opts.familiarArtists, entry.artist, entry.rawArtist) || entry.isLiked) {
-        modeBonus += 1.4;
+        modeBonus += isV3 ? 1.0 : 1.4;
       }
     }
 
-    const skipPenalty = -4 * lookupArtistMap(opts.skippedArtists, entry.artist, entry.rawArtist);
-    const artistBoost = 2.2 * Math.min(3, lookupArtistMap(opts.boostedArtists, entry.artist, entry.rawArtist));
-    const jitter = rng() * (mode === "discovery" ? 1.5 : 1.0);
+    const skipPenalty = (isV3 ? -4.5 : -4) * lookupArtistMap(opts.skippedArtists, entry.artist, entry.rawArtist);
+    const artistBoost = isV3
+      ? 1.2 * Math.min(2, lookupArtistMap(opts.boostedArtists, entry.artist, entry.rawArtist))
+      : 2.2 * Math.min(3, lookupArtistMap(opts.boostedArtists, entry.artist, entry.rawArtist));
+    const scriptPenalty = 0;
+    const popularityPenalty = 0;
+    const jitter = isV3 ? 0 : rng() * (mode === "discovery" ? 1.5 : 1.0);
+
+    const deterministicTotal =
+      rrf +
+      coOccurrence +
+      playabilityBonus +
+      genreTagScore +
+      durationScore +
+      engagementScore +
+      modeBonus +
+      scriptPenalty +
+      popularityPenalty +
+      skipPenalty +
+      artistBoost;
+    const score = deterministicTotal + jitter;
+
+    const seedIds: number[] = [];
+    for (let seedIndex = 0; seedIndex < seedLists.length; seedIndex++) {
+      if (!entry.seedRanks.has(seedIndex)) continue;
+      const id = opts.seedIds?.[seedIndex] ?? seedTracks[seedIndex]?.id;
+      if (isValidTrackId(id) && !seedIds.includes(id)) seedIds.push(id);
+    }
 
     return {
       ...entry,
-      score:
-        rrf +
-        coOccurrence +
-        playabilityBonus +
-        genreTagScore +
-        durationScore +
-        engagementScore +
-        modeBonus +
-        skipPenalty +
-        artistBoost +
-        jitter,
+      seedIds,
+      genreFamily: candFamily,
+      breakdown: {
+        rrf,
+        coOccurrence,
+        playability: playabilityBonus,
+        genreTag: genreTagScore,
+        duration: durationScore,
+        engagement: engagementScore,
+        modeBonus,
+        scriptPenalty,
+        popularityPenalty,
+        skipPenalty,
+        artistBoost,
+        total: score,
+      },
+      score,
     };
   });
 
   scored.sort((a, b) => b.score - a.score);
 
-  const selected: Track[] = [];
+  const selected: RankedAutopilotCandidate[] = [];
   const recentArtists = [...opts.tailArtists];
   const artistCounts = new Map<string, number>();
   const pool = [...scored];
 
   while (selected.length < limit && pool.length > 0) {
     const cooldownWindow = cooldownSize > 0 ? recentArtists.slice(-cooldownSize) : [];
-    let idx = pool.findIndex((candidate) => {
+    const collectEligible = (predicate: (candidate: (typeof pool)[number]) => boolean) => {
+      const indices: number[] = [];
+      for (let i = 0; i < pool.length; i++) {
+        if (predicate(pool[i]!)) indices.push(i);
+      }
+      return indices;
+    };
+
+    let eligible = collectEligible((candidate) => {
       if (!candidate.artist) return true;
       const inCooldown = cooldownWindow.includes(candidate.artist);
       const atCap = (artistCounts.get(candidate.artist) ?? 0) >= maxPerArtist;
       return !inCooldown && !atCap;
     });
     // Relax maxPerArtist first while keeping the cooldown window intact.
-    if (idx < 0) {
-      idx = pool.findIndex((candidate) => !candidate.artist || !cooldownWindow.includes(candidate.artist));
+    if (eligible.length === 0) {
+      eligible = collectEligible((candidate) => !candidate.artist || !cooldownWindow.includes(candidate.artist));
     }
     // Relax the artist cooldown only when every remaining candidate is inside the cooldown window.
-    if (idx < 0) idx = 0;
+    if (eligible.length === 0) {
+      eligible = pool.map((_, i) => i);
+    }
+
+    const idx =
+      scoringVersion === "v3"
+        ? sampleSoftmaxIndex(eligible, (poolIndex) => pool[poolIndex]!.score, temperature, rng)
+        : eligible[0]!;
 
     const [picked] = pool.splice(idx, 1);
-    selected.push(picked!.track);
+    selected.push({
+      track: picked!.track,
+      seedIds: picked!.seedIds,
+      genreFamily: picked!.genreFamily,
+      breakdown: picked!.breakdown,
+    });
     recentArtists.push(picked!.artist);
     if (picked!.artist) {
       artistCounts.set(picked!.artist, (artistCounts.get(picked!.artist) ?? 0) + 1);
@@ -463,4 +696,12 @@ export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilo
   }
 
   return selected;
+}
+
+/**
+ * Deduplicates, filters, scores (RRF + co-occurrence, playability, genre/tag coherence, duration proximity, engagement,
+ * mode, and user feedback), and orders related-track candidates while enforcing artist caps and cooldown windows.
+ */
+export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilotOptions): Track[] {
+  return rankAutopilotCandidatesDetailed(seedLists, opts).map((item) => item.track);
 }

@@ -3,7 +3,7 @@ import type { PlayerSnapshot, RepeatMode } from "@shared/ipc";
 import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
-import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
+import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
 import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
@@ -501,6 +501,7 @@ const topUpController = createTopUpController({
   isAlteredVersion,
   pickWeightedAutopilotSeeds,
   rankAutopilotCandidates,
+  rankAutopilotCandidatesDetailed,
   getAutopilotScoringVersion,
   onAutopilotPicked: (picks) => {
     for (const pick of picks) {

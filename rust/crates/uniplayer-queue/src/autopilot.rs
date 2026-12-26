@@ -14,12 +14,175 @@ use uniplayer_types::{AutopilotMode, AutopilotRejected, Playability, Track};
 /// How long explicitly rejected or dismissed autopilot tracks stay suppressed (14 days).
 pub const AUTOPILOT_REJECTED_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
+/// Scoring algorithm version used by Autopilot ranking (`V2` legacy baseline vs `V3` rebalanced).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AutopilotScoringVersion {
+    /// Legacy v2 scoring weights and additive jitter.
+    V2,
+    /// Rebalanced v3 scoring weights, genre families, hard preview filter, and softmax sampling.
+    #[default]
+    V3,
+}
+
+/// Canonical high-level genre families mapped from SoundCloud's free-text genre strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenreFamily {
+    /// Hip-hop, rap, trap, drill, phonk.
+    Hiphop,
+    /// House, techno, EDM, drum & bass, dubstep, trance, garage.
+    Electronic,
+    /// Rock, punk, indie, alternative, grunge, shoegaze.
+    Rock,
+    /// Pop, synthpop, hyperpop, k-pop, dance pop.
+    Pop,
+    /// R&B, soul, funk.
+    Rnb,
+    /// Ambient, lo-fi, chillhop, downtempo, instrumental.
+    Chill,
+    /// Jazz, blues, bossa nova.
+    Jazz,
+    /// Classical, orchestral, piano, symphonic.
+    Classical,
+    /// Metal, metalcore, deathcore, hardcore.
+    Metal,
+    /// Latin, reggaeton, salsa, baile funk.
+    Latin,
+    /// Country, americana, folk, bluegrass.
+    Country,
+    /// Reggae, dub, dancehall, ska.
+    Reggae,
+    /// Soundtrack, OST, score, game/anime music.
+    Soundtrack,
+}
+
+impl GenreFamily {
+    /// Canonical lowercase identifier matching the TypeScript `GenreFamily` union.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hiphop => "hiphop",
+            Self::Electronic => "electronic",
+            Self::Rock => "rock",
+            Self::Pop => "pop",
+            Self::Rnb => "rnb",
+            Self::Chill => "chill",
+            Self::Jazz => "jazz",
+            Self::Classical => "classical",
+            Self::Metal => "metal",
+            Self::Latin => "latin",
+            Self::Country => "country",
+            Self::Reggae => "reggae",
+            Self::Soundtrack => "soundtrack",
+        }
+    }
+}
+
+/// Component-level score breakdown captured when an Autopilot candidate is selected.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AutopilotScoreBreakdown {
+    /// Weighted Reciprocal Rank Fusion contribution.
+    pub rrf: f64,
+    /// Multi-seed co-occurrence bonus.
+    pub co_occurrence: f64,
+    /// Stream playability adjustment.
+    pub playability: f64,
+    /// Genre family and tag coherence contribution.
+    pub genre_tag: f64,
+    /// Duration proximity and extreme-length adjustment.
+    pub duration: f64,
+    /// Play count and like-ratio engagement adjustment.
+    pub engagement: f64,
+    /// Autopilot mode (`similar` / `discovery` / `familiar`) bonus.
+    pub mode_bonus: f64,
+    /// Script mismatch penalty.
+    pub script_penalty: f64,
+    /// Popularity gap penalty.
+    pub popularity_penalty: f64,
+    /// Early-skip penalty for the artist.
+    pub skip_penalty: f64,
+    /// In-session artist like boost.
+    pub artist_boost: f64,
+    /// Total candidate score (including v2 jitter when scoring in v2 mode).
+    pub total: f64,
+}
+
+/// Detailed ranking result returned by [`rank_autopilot_candidates_detailed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedAutopilotCandidate {
+    /// Selected track.
+    pub track: Track,
+    /// Provenance seed track IDs that suggested this candidate.
+    pub seed_ids: Vec<u64>,
+    /// Classified genre family of the selected track, or `None` when neutral.
+    pub genre_family: Option<GenreFamily>,
+    /// Component-level score breakdown.
+    pub breakdown: AutopilotScoreBreakdown,
+}
+
 const ALTERED_PATTERN: &str = r"(?i)\b(?:slowed|slowedreverb|sped\s*up|speed\s*up|spedup|nightcore|daycore|8d|reverb|bass\s*boost(?:ed)?|tik\s*tok\s+version|pitched|chopped\s*(?:&|and|n)\s*screwed|karaoke|instrumental|a\s*capp?ella|acapella|cover|live\s+(?:at|version))\b|(?:замедлен|ускорен|реверб|бас{1,2}\s*буст|караоке|минус|акапел+а)";
 
 const NON_MUSIC_NOISE_PATTERN: &str = r"(?i)\b(?:podcast|interview|full\s+album|type\s+beat|snippet|teaser|audiobook|audio\s+book|radio\s+episode)\b|(?:подкаст|интервью|сниппет|аудиокниг)";
 
 const SPOKEN_GENRE_PATTERN: &str =
-    r"(?i)\b(?:spoken(?:\s*word)?|podcast|audiobook|audio\s+book|speech|news)\b";
+    r"(?i)\b(?:spoken(?:\s*word)?|podcast|audiobook|audio\s*book|speech|news)\b";
+
+const NEUTRAL_GENRE_PATTERN: &str = r"^(?:other|none|unknown|misc|various|другое|разное)$";
+
+const SOFTMAX_TOP_K: usize = 12;
+
+const GENRE_FAMILY_PATTERNS: &[(GenreFamily, &str)] = &[
+    (
+        GenreFamily::Metal,
+        r" (?:metal|metalcore|deathcore|hardcore|heavy metal|black metal|death metal|thrash|doom|djent|nu metal|grindcore|метал) ",
+    ),
+    (
+        GenreFamily::Chill,
+        r" (?:ambient|lofi|lo fi|chill|chillout|chillwave|chillhop|downtempo|instrumental|study|sleep|meditation|лаунж|эмбиент|лоу фай|чилл?) ",
+    ),
+    (
+        GenreFamily::Hiphop,
+        r" (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|рэп|хип хоп|трэп|фонк|дрилл?) ",
+    ),
+    (
+        GenreFamily::Rnb,
+        r" (?:r ?b|rnb|rhythm and blues|soul|neo soul|funk|motown|соул|фанк) ",
+    ),
+    (
+        GenreFamily::Pop,
+        r" (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|pop|поп|попса) ",
+    ),
+    (
+        GenreFamily::Electronic,
+        r" (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс) ",
+    ),
+    (
+        GenreFamily::Rock,
+        r" (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|инди|альтернатив\p{L}*) ",
+    ),
+    (
+        GenreFamily::Jazz,
+        r" (?:jazz|bebop|swing|bossa nova|fusion|blues|джаз|блюз) ",
+    ),
+    (
+        GenreFamily::Classical,
+        r" (?:classical|orchestra\p{L}*|symphon\p{L}*|piano|opera|baroque|chamber|классик\p{L}*) ",
+    ),
+    (
+        GenreFamily::Latin,
+        r" (?:latin|reggaeton|salsa|bachata|cumbia|baile funk|brazilian|latin pop|urbano|латино|реггетон) ",
+    ),
+    (
+        GenreFamily::Country,
+        r" (?:country|americana|bluegrass|folk|singer songwriter|acoustic|кантри|фолк) ",
+    ),
+    (
+        GenreFamily::Reggae,
+        r" (?:reggae|dub|dancehall|ska|ragga|регги|даб) ",
+    ),
+    (
+        GenreFamily::Soundtrack,
+        r" (?:soundtrack|ost|score|film|movie|anime|game|video game|vgm|саундтрек) ",
+    ),
+];
 
 const BRACKET_NOISE_PATTERN: &str = r"(?i)\b(?:slowed|slow|sped\s*up|speed\s*up|spedup|nightcore|daycore|reverb|remix|rmx|8d|feat|ft|featuring|prod|official|audio|video|lyrics?|edit|vip|bootleg|flip|mashup|instrumental|acoustic|live|explicit|clean|hq|hd|version|ver|bass\s*boost(?:ed)?|remaster(?:ed)?|original|mix|tik\s*tok|pitched|chopped|screwed|karaoke|a\s*capp?ella|acapella|cover)\b|(?:замедлен|ускорен|реверб|бас{1,2}\s*буст|караоке|минус|акапел+а)";
 
@@ -56,6 +219,22 @@ fn spoken_genre_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(SPOKEN_GENRE_PATTERN).ok())
         .as_ref()
+}
+
+fn neutral_genre_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(NEUTRAL_GENRE_PATTERN).ok())
+        .as_ref()
+}
+
+fn genre_family_res() -> &'static [(GenreFamily, Option<Regex>)] {
+    static RULES: OnceLock<Vec<(GenreFamily, Option<Regex>)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        GENRE_FAMILY_PATTERNS
+            .iter()
+            .map(|&(family, pat)| (family, Regex::new(pat).ok()))
+            .collect()
+    })
 }
 
 fn bracket_noise_re() -> Option<&'static Regex> {
@@ -121,13 +300,45 @@ fn playability_rank(playability: Playability) -> u8 {
     }
 }
 
-fn playability_score(playability: Playability) -> f64 {
-    match playability {
-        Playability::Ok => 2.0,
-        Playability::Preview => -2.5,
-        Playability::Drm => -1.5,
-        Playability::Blocked => -5.0,
+fn playability_score(playability: Playability, version: AutopilotScoringVersion) -> f64 {
+    match (version, playability) {
+        (AutopilotScoringVersion::V3, Playability::Ok) => 1.2,
+        (AutopilotScoringVersion::V2, Playability::Ok) => 2.0,
+        (_, Playability::Preview) => -2.5,
+        (_, Playability::Drm) => -1.5,
+        (_, Playability::Blocked) => -5.0,
     }
+}
+
+fn default_temperature(mode: AutopilotMode) -> f64 {
+    match mode {
+        AutopilotMode::Similar => 0.55,
+        AutopilotMode::Familiar => 0.45,
+        AutopilotMode::Discovery => 1.1,
+    }
+}
+
+/// Classifies a free-text SoundCloud genre string into a canonical genre family, returning `None`
+/// for empty, `"Other"`, `"None"`, `"Unknown"`, spoken, or unrecognized labels so they stay neutral.
+pub fn classify_genre_family(genre: Option<&str>) -> Option<GenreFamily> {
+    let raw = genre?;
+    let normalized = collapse_words(&strip_diacritics(raw));
+    if normalized.is_empty()
+        || neutral_genre_re().is_some_and(|re| re.is_match(&normalized))
+        || spoken_genre_re().is_some_and(|re| re.is_match(&normalized))
+    {
+        return None;
+    }
+    let padded = format!(" {normalized} ");
+    for (family, re) in genre_family_res() {
+        if re
+            .as_ref()
+            .is_some_and(|compiled| compiled.is_match(&padded))
+        {
+            return Some(*family);
+        }
+    }
+    None
 }
 
 fn strip_combining_marks(value: &str) -> String {
@@ -419,8 +630,10 @@ pub struct RankAutopilotOptions {
     pub anchor_altered: bool,
     /// Maximum number of ranked tracks to return.
     pub limit: usize,
-    /// Optional deterministic seed for ranking jitter.
+    /// Optional deterministic seed for ranking sampling/jitter.
     pub seed: Option<u64>,
+    /// Explicit seed track IDs aligned with `seed_lists` (falls back to `seed_tracks[i].id`).
+    pub seed_ids: Vec<u64>,
     /// Relative RRF weights aligned with each list in `seed_lists`.
     pub seed_weights: Vec<f64>,
     /// Seed track metadata used for median duration, genre, and tag affinity.
@@ -440,7 +653,11 @@ pub struct RankAutopilotOptions {
     pub now_ms: Option<u64>,
     /// Ranking strategy.
     pub mode: AutopilotMode,
-    /// When `true`, full playable streams are scored above previews, DRM, and blocked tracks.
+    /// Scoring algorithm version (`V3` by default; `V2` keeps legacy weights for A/B comparison).
+    pub scoring_version: AutopilotScoringVersion,
+    /// Optional softmax sampling temperature override (`<= 0.0` picks greedily).
+    pub temperature: Option<f64>,
+    /// When `true`, full playable streams are preferred (and exclude previews in v3 when enough exist).
     pub prefer_full_playable: bool,
     /// Soft cap on tracks from the same artist per batch before relaxing.
     pub max_per_artist: usize,
@@ -459,6 +676,7 @@ impl Default for RankAutopilotOptions {
             anchor_altered: false,
             limit: 8,
             seed: None,
+            seed_ids: Vec::new(),
             seed_weights: Vec::new(),
             seed_tracks: Vec::new(),
             boosted_artists: HashMap::new(),
@@ -468,6 +686,8 @@ impl Default for RankAutopilotOptions {
             autopilot_rejected: Vec::new(),
             now_ms: None,
             mode: AutopilotMode::Similar,
+            scoring_version: AutopilotScoringVersion::V3,
+            temperature: None,
             prefer_full_playable: true,
             max_per_artist: 1,
             cooldown_window: 4,
@@ -514,7 +734,48 @@ fn has_artist(set: Option<&HashSet<String>>, artist: &str, raw_artist: &str) -> 
     set.contains(artist) || (raw_artist != artist && set.contains(raw_artist))
 }
 
-/// Ranks related-track candidates using [`primary_artist_key`] and jitter seeded from
+fn sample_softmax_index<R: FnMut() -> f64>(
+    eligible_indices: &[usize],
+    scores: &[f64],
+    temperature: f64,
+    rng: &mut R,
+) -> usize {
+    let Some(&first) = eligible_indices.first() else {
+        return 0;
+    };
+    if temperature <= 0.0 || eligible_indices.len() <= 1 {
+        return first;
+    }
+    let top_len = eligible_indices.len().min(SOFTMAX_TOP_K);
+    let top = &eligible_indices[..top_len];
+    if top.len() <= 1 {
+        return first;
+    }
+    let max_score = scores.get(first).copied().unwrap_or(0.0);
+    let mut weights = Vec::with_capacity(top.len());
+    let mut sum_weights = 0.0;
+    for &pool_idx in top {
+        let s = scores.get(pool_idx).copied().unwrap_or(max_score);
+        let w = ((s - max_score) / temperature).exp();
+        weights.push(w);
+        sum_weights += w;
+    }
+    if sum_weights <= 0.0 || !sum_weights.is_finite() {
+        return first;
+    }
+    let u = rng().clamp(0.0, 0.9999999999999999);
+    let target = u * sum_weights;
+    let mut acc = 0.0;
+    for (i, &w) in weights.iter().enumerate() {
+        acc += w;
+        if target < acc {
+            return top.get(i).copied().unwrap_or(first);
+        }
+    }
+    top.last().copied().unwrap_or(first)
+}
+
+/// Ranks related-track candidates using [`primary_artist_key`] and sampling seeded from
 /// `opts.seed` (or an OS-seeded PRNG when `opts.seed` is `None`).
 pub fn rank_autopilot_candidates(
     seed_lists: &[Vec<Track>],
@@ -527,15 +788,48 @@ pub fn rank_autopilot_candidates(
     rank_autopilot_candidates_with(seed_lists, opts, primary_artist_key, || rng.random::<f64>())
 }
 
-/// Deduplicates, filters, scores (RRF + co-occurrence, playability, genre/tag coherence, duration
-/// proximity, engagement, mode, and user feedback), and orders related-track candidates while
-/// enforcing artist caps and cooldown windows.
+/// Ranks related-track candidates and returns full telemetry metadata (seed IDs, genre family,
+/// and score breakdown) for each pick.
+pub fn rank_autopilot_candidates_detailed(
+    seed_lists: &[Vec<Track>],
+    opts: &RankAutopilotOptions,
+) -> Vec<RankedAutopilotCandidate> {
+    let mut rng = match opts.seed {
+        Some(seed) => StdRng::seed_from_u64(seed),
+        None => StdRng::from_rng(&mut rand::rng()),
+    };
+    rank_autopilot_candidates_detailed_with(seed_lists, opts, primary_artist_key, || {
+        rng.random::<f64>()
+    })
+}
+
+/// Deduplicates, filters, scores, and orders related-track candidates with injected artist-key
+/// and RNG functions.
 pub fn rank_autopilot_candidates_with<K, R>(
     seed_lists: &[Vec<Track>],
     opts: &RankAutopilotOptions,
     key_of: K,
-    mut rng: R,
+    rng: R,
 ) -> Vec<Track>
+where
+    K: Fn(&Track) -> String,
+    R: FnMut() -> f64,
+{
+    rank_autopilot_candidates_detailed_with(seed_lists, opts, key_of, rng)
+        .into_iter()
+        .map(|item| item.track)
+        .collect()
+}
+
+/// Deduplicates, filters, scores (RRF + co-occurrence, playability, genre/tag coherence, duration
+/// proximity, engagement, mode, and user feedback), and returns selected tracks with provenance
+/// seed IDs, classified genre family, and component score breakdown.
+pub fn rank_autopilot_candidates_detailed_with<K, R>(
+    seed_lists: &[Vec<Track>],
+    opts: &RankAutopilotOptions,
+    key_of: K,
+    mut rng: R,
+) -> Vec<RankedAutopilotCandidate>
 where
     K: Fn(&Track) -> String,
     R: FnMut() -> f64,
@@ -544,6 +838,7 @@ where
         return Vec::new();
     }
 
+    let is_v3 = opts.scoring_version == AutopilotScoringVersion::V3;
     let allow_altered = opts.anchor_altered;
     let allow_noise = opts
         .seed_tracks
@@ -553,6 +848,9 @@ where
     let target_duration_ms = median_duration(&opts.seed_tracks, opts.anchor_duration_ms);
     let long_anchor = opts.anchor_duration_ms.unwrap_or(0) > 600_000
         || target_duration_ms.is_some_and(|d| d > 600_000.0);
+    let temperature = opts
+        .temperature
+        .unwrap_or_else(|| default_temperature(opts.mode));
 
     let mut effective_rejected = opts.rejected_ids.clone();
     if let Some(now_ms) = opts.now_ms {
@@ -560,6 +858,7 @@ where
     }
 
     let mut seed_genres: HashSet<String> = HashSet::new();
+    let mut seed_families: HashSet<GenreFamily> = HashSet::new();
     let mut seed_tags: HashSet<String> = HashSet::new();
     let mut seed_is_spoken = false;
     for st in &opts.seed_tracks {
@@ -570,6 +869,9 @@ where
                     seed_is_spoken = true;
                 }
                 seed_genres.insert(g);
+            }
+            if let Some(fam) = classify_genre_family(Some(genre.as_str())) {
+                seed_families.insert(fam);
             }
         }
         if let Some(tags) = &st.tags {
@@ -665,7 +967,7 @@ where
         }
     }
 
-    let candidate_entries: Vec<Entry> =
+    let mut candidate_entries: Vec<Entry> =
         if opts.mode == AutopilotMode::Discovery && !opts.liked_ids.is_empty() {
             let non_liked_count = entries.iter().filter(|entry| !entry.is_liked).count();
             if non_liked_count >= opts.limit {
@@ -680,38 +982,72 @@ where
             entries
         };
 
-    let mut scored: Vec<(Entry, f64)> = candidate_entries
+    if is_v3 && opts.prefer_full_playable {
+        let ok_count = candidate_entries
+            .iter()
+            .filter(|entry| entry.track.playability == Playability::Ok)
+            .count();
+        if ok_count >= opts.limit {
+            candidate_entries.retain(|entry| entry.track.playability == Playability::Ok);
+        }
+    }
+
+    struct ScoredEntry {
+        entry: Entry,
+        seed_ids: Vec<u64>,
+        genre_family: Option<GenreFamily>,
+        breakdown: AutopilotScoreBreakdown,
+        score: f64,
+    }
+
+    let mut scored: Vec<ScoredEntry> = candidate_entries
         .into_iter()
         .map(|entry| {
             let track = &entry.track;
+            let cand_family = classify_genre_family(track.genre.as_deref());
+            let cand_genre = track
+                .genre
+                .as_deref()
+                .map(|g| collapse_words(&strip_diacritics(g)))
+                .unwrap_or_default();
 
             let mut rrf = 0.0;
+            let rrf_num = if is_v3 { 42.0 } else { 12.0 };
             for (&seed_index, &rank) in &entry.seed_ranks {
                 let weight = opts.seed_weights.get(seed_index).copied().unwrap_or(1.0);
-                rrf += weight * (12.0 / (12.0 + rank as f64));
+                rrf += weight * (rrf_num / (12.0 + rank as f64));
             }
-            let co_occurrence = (entry.seed_ranks.len().saturating_sub(1) as f64) * 2.5;
+            let co_occurrence =
+                (entry.seed_ranks.len().saturating_sub(1) as f64) * if is_v3 { 1.8 } else { 2.5 };
 
             let playability_bonus = if opts.prefer_full_playable {
-                playability_score(track.playability)
+                playability_score(track.playability, opts.scoring_version)
             } else {
                 0.0
             };
 
             let mut genre_tag_score = 0.0;
-            if let Some(genre) = &track.genre {
-                let cand_genre = collapse_words(&strip_diacritics(genre));
-                if !cand_genre.is_empty() {
-                    if seed_genres.contains(&cand_genre) {
-                        genre_tag_score += 1.2;
-                    }
-                    if !seed_is_spoken
-                        && spoken_genre_re().is_some_and(|re| re.is_match(&cand_genre))
-                    {
-                        genre_tag_score -= 2.0;
+            if is_v3 {
+                if let Some(fam) = cand_family {
+                    if seed_families.contains(&fam) {
+                        genre_tag_score += 0.8;
                     }
                 }
+                if !cand_genre.is_empty()
+                    && !seed_is_spoken
+                    && spoken_genre_re().is_some_and(|re| re.is_match(&cand_genre))
+                {
+                    genre_tag_score -= 2.0;
+                }
+            } else if !cand_genre.is_empty() {
+                if seed_genres.contains(&cand_genre) {
+                    genre_tag_score += 1.2;
+                }
+                if !seed_is_spoken && spoken_genre_re().is_some_and(|re| re.is_match(&cand_genre)) {
+                    genre_tag_score -= 2.0;
+                }
             }
+
             if !seed_tags.is_empty() {
                 if let Some(tags) = &track.tags {
                     let mut seen_cand_tags: HashSet<String> = HashSet::new();
@@ -725,19 +1061,23 @@ where
                             matches += 1;
                         }
                     }
-                    genre_tag_score += (matches as f64 * 0.4).min(0.8);
+                    genre_tag_score += if is_v3 {
+                        (matches as f64 * 0.3).min(0.6)
+                    } else {
+                        (matches as f64 * 0.4).min(0.8)
+                    };
                 }
             }
 
             let dur = track.duration_ms;
             let mut duration_score = 0.0;
             if !long_anchor && (60_000..=600_000).contains(&dur) {
-                duration_score += 1.0;
+                duration_score += if is_v3 { 0.4 } else { 1.0 };
             }
             if let Some(target) = target_duration_ms {
                 let dur_f = dur as f64;
                 if dur_f >= target * 0.5 && dur_f <= target * 1.8 {
-                    duration_score += 0.4;
+                    duration_score += if is_v3 { 0.3 } else { 0.4 };
                 }
             }
             if (dur > 0 && dur < 45_000) || (!long_anchor && dur > 720_000) {
@@ -747,12 +1087,20 @@ where
             let mut engagement_score = 0.0;
             if let Some(plays) = track.plays {
                 if plays < 50 {
-                    engagement_score -= 0.8;
+                    engagement_score -= if is_v3 { 0.6 } else { 0.8 };
                 } else {
-                    engagement_score += ((plays as f64 + 1.0).log10() * 0.07).min(0.4);
+                    engagement_score += if is_v3 {
+                        ((plays as f64 + 1.0).log10() * 0.05).min(0.3)
+                    } else {
+                        ((plays as f64 + 1.0).log10() * 0.07).min(0.4)
+                    };
                     if let Some(likes) = track.likes {
                         if plays > 0 {
-                            let ratio = ((likes as f64 / plays as f64) * 5.0).clamp(0.0, 0.25);
+                            let ratio = if is_v3 {
+                                ((likes as f64 / plays as f64) * 4.0).clamp(0.0, 0.2)
+                            } else {
+                                ((likes as f64 / plays as f64) * 5.0).clamp(0.0, 0.25)
+                            };
                             engagement_score += ratio;
                         }
                     }
@@ -769,10 +1117,10 @@ where
                             &entry.raw_artist,
                         )
                     {
-                        mode_bonus += 0.6;
+                        mode_bonus += if is_v3 { 0.5 } else { 0.6 };
                     }
                     if entry.is_liked {
-                        mode_bonus -= 1.5;
+                        mode_bonus -= if is_v3 { 1.2 } else { 1.5 };
                     }
                 }
                 AutopilotMode::Familiar => {
@@ -782,23 +1130,33 @@ where
                         &entry.raw_artist,
                     ) || entry.is_liked
                     {
-                        mode_bonus += 1.4;
+                        mode_bonus += if is_v3 { 1.0 } else { 1.4 };
                     }
                 }
                 AutopilotMode::Similar => {}
             }
 
-            let skip_penalty =
-                -4.0 * lookup_artist_map(&opts.skipped_artists, &entry.artist, &entry.raw_artist);
-            let artist_boost = 2.2
-                * lookup_artist_map(&opts.boosted_artists, &entry.artist, &entry.raw_artist)
-                    .min(3.0);
-            let jitter = rng()
-                * if opts.mode == AutopilotMode::Discovery {
-                    1.5
-                } else {
-                    1.0
-                };
+            let skip_penalty = (if is_v3 { -4.5 } else { -4.0 })
+                * lookup_artist_map(&opts.skipped_artists, &entry.artist, &entry.raw_artist);
+            let artist_boost = if is_v3 {
+                1.2 * lookup_artist_map(&opts.boosted_artists, &entry.artist, &entry.raw_artist)
+                    .min(2.0)
+            } else {
+                2.2 * lookup_artist_map(&opts.boosted_artists, &entry.artist, &entry.raw_artist)
+                    .min(3.0)
+            };
+            let script_penalty = 0.0;
+            let popularity_penalty = 0.0;
+            let jitter = if is_v3 {
+                0.0
+            } else {
+                rng()
+                    * if opts.mode == AutopilotMode::Discovery {
+                        1.5
+                    } else {
+                        1.0
+                    }
+            };
 
             let score = rrf
                 + co_occurrence
@@ -807,20 +1165,61 @@ where
                 + duration_score
                 + engagement_score
                 + mode_bonus
+                + script_penalty
+                + popularity_penalty
                 + skip_penalty
                 + artist_boost
                 + jitter;
 
-            (entry, score)
+            let mut seed_ids = Vec::new();
+            for seed_index in 0..seed_lists.len() {
+                if !entry.seed_ranks.contains_key(&seed_index) {
+                    continue;
+                }
+                let id = opts
+                    .seed_ids
+                    .get(seed_index)
+                    .copied()
+                    .or_else(|| opts.seed_tracks.get(seed_index).map(|t| t.id));
+                if let Some(valid_id) = is_valid_track_id(id) {
+                    if !seed_ids.contains(&valid_id) {
+                        seed_ids.push(valid_id);
+                    }
+                }
+            }
+
+            let breakdown = AutopilotScoreBreakdown {
+                rrf,
+                co_occurrence,
+                playability: playability_bonus,
+                genre_tag: genre_tag_score,
+                duration: duration_score,
+                engagement: engagement_score,
+                mode_bonus,
+                script_penalty,
+                popularity_penalty,
+                skip_penalty,
+                artist_boost,
+                total: score,
+            };
+
+            ScoredEntry {
+                entry,
+                seed_ids,
+                genre_family: cand_family,
+                breakdown,
+                score,
+            }
         })
         .collect();
 
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    let mut selected: Vec<Track> = Vec::with_capacity(opts.limit.min(scored.len()));
+    let mut selected: Vec<RankedAutopilotCandidate> =
+        Vec::with_capacity(opts.limit.min(scored.len()));
     let mut recent_artists: Vec<String> = opts.tail_artists.clone();
     let mut artist_counts: HashMap<String, usize> = HashMap::new();
-    let mut pool: Vec<Entry> = scored.into_iter().map(|(entry, _)| entry).collect();
+    let mut pool = scored;
 
     while selected.len() < opts.limit && !pool.is_empty() {
         let cooldown_start = recent_artists.len().saturating_sub(opts.cooldown_window);
@@ -830,32 +1229,61 @@ where
             &[]
         };
 
-        let mut pick_idx = pool.iter().position(|candidate| {
-            if candidate.artist.is_empty() {
-                return true;
-            }
-            let in_cooldown = cooldown_window.iter().any(|a| a == &candidate.artist);
-            let at_cap =
-                artist_counts.get(&candidate.artist).copied().unwrap_or(0) >= max_per_artist;
-            !in_cooldown && !at_cap
-        });
+        let mut eligible: Vec<usize> = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, candidate)| {
+                if candidate.entry.artist.is_empty() {
+                    return Some(i);
+                }
+                let in_cooldown = cooldown_window.iter().any(|a| a == &candidate.entry.artist);
+                let at_cap = artist_counts
+                    .get(&candidate.entry.artist)
+                    .copied()
+                    .unwrap_or(0)
+                    >= max_per_artist;
+                (!in_cooldown && !at_cap).then_some(i)
+            })
+            .collect();
 
         // Relax max_per_artist first while keeping the cooldown window intact.
-        if pick_idx.is_none() {
-            pick_idx = pool.iter().position(|candidate| {
-                candidate.artist.is_empty()
-                    || !cooldown_window.iter().any(|a| a == &candidate.artist)
-            });
+        if eligible.is_empty() {
+            eligible = pool
+                .iter()
+                .enumerate()
+                .filter_map(|(i, candidate)| {
+                    (candidate.entry.artist.is_empty()
+                        || !cooldown_window.iter().any(|a| a == &candidate.entry.artist))
+                    .then_some(i)
+                })
+                .collect();
         }
 
         // Relax the artist cooldown only when every remaining candidate is inside the window.
-        let idx = pick_idx.unwrap_or(0);
-        let picked = pool.remove(idx);
-        if !picked.artist.is_empty() {
-            *artist_counts.entry(picked.artist.clone()).or_insert(0) += 1;
+        if eligible.is_empty() {
+            eligible = (0..pool.len()).collect();
         }
-        recent_artists.push(picked.artist);
-        selected.push(picked.track);
+
+        let idx = if is_v3 {
+            let scores: Vec<f64> = pool.iter().map(|c| c.score).collect();
+            sample_softmax_index(&eligible, &scores, temperature, &mut rng)
+        } else {
+            eligible.first().copied().unwrap_or(0)
+        };
+
+        let picked = pool.remove(idx);
+        if !picked.entry.artist.is_empty() {
+            *artist_counts
+                .entry(picked.entry.artist.clone())
+                .or_insert(0) += 1;
+        }
+        recent_artists.push(picked.entry.artist);
+        selected.push(RankedAutopilotCandidate {
+            track: picked.entry.track,
+            seed_ids: picked.seed_ids,
+            genre_family: picked.genre_family,
+            breakdown: picked.breakdown,
+        });
     }
 
     selected
@@ -1052,5 +1480,335 @@ mod tests {
             rank_autopilot_candidates_with(&[vec![a1, a2, b1]], &opts, primary_artist_key, || 0.0);
         let keys: Vec<String> = ranked.iter().map(primary_artist_key).collect();
         assert_eq!(keys, vec!["same", "other", "same"]);
+    }
+
+    fn make_lcg(mut state: u32) -> impl FnMut() -> f64 {
+        move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(state) / 4294967296.0
+        }
+    }
+
+    #[test]
+    fn classify_genre_family_matches_ts_parity() {
+        assert_eq!(classify_genre_family(None), None);
+        assert_eq!(classify_genre_family(Some("")), None);
+        assert_eq!(classify_genre_family(Some("Other")), None);
+        assert_eq!(classify_genre_family(Some("none")), None);
+        assert_eq!(classify_genre_family(Some("Unknown")), None);
+        assert_eq!(classify_genre_family(Some("Podcast")), None);
+
+        assert_eq!(
+            classify_genre_family(Some("Hip-Hop & Rap")),
+            Some(GenreFamily::Hiphop)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Phonk")),
+            Some(GenreFamily::Hiphop)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Рэп")),
+            Some(GenreFamily::Hiphop)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Drum & Bass")),
+            Some(GenreFamily::Electronic)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Deep House")),
+            Some(GenreFamily::Electronic)
+        );
+        assert_eq!(
+            classify_genre_family(Some("UK Garage")),
+            Some(GenreFamily::Electronic)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Indie Rock")),
+            Some(GenreFamily::Rock)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Shoegaze")),
+            Some(GenreFamily::Rock)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Metalcore")),
+            Some(GenreFamily::Metal)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Synthpop")),
+            Some(GenreFamily::Pop)
+        );
+        assert_eq!(classify_genre_family(Some("K-Pop")), Some(GenreFamily::Pop));
+        assert_eq!(
+            classify_genre_family(Some("Dance Pop")),
+            Some(GenreFamily::Pop)
+        );
+        assert_eq!(
+            classify_genre_family(Some("R&B & Soul")),
+            Some(GenreFamily::Rnb)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Lo-Fi")),
+            Some(GenreFamily::Chill)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Chillhop")),
+            Some(GenreFamily::Chill)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Ambient")),
+            Some(GenreFamily::Chill)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Bossa Nova")),
+            Some(GenreFamily::Jazz)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Symphonic")),
+            Some(GenreFamily::Classical)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Reggaeton")),
+            Some(GenreFamily::Latin)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Americana")),
+            Some(GenreFamily::Country)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Dancehall")),
+            Some(GenreFamily::Reggae)
+        );
+        assert_eq!(
+            classify_genre_family(Some("Anime OST")),
+            Some(GenreFamily::Soundtrack)
+        );
+    }
+
+    #[test]
+    fn v3_calibration_prevents_secondary_signal_from_overtaking_top3() {
+        let mut seed = make_track(1, "Seed Artist", "Seed Song");
+        seed.genre = Some("Hip-Hop".to_string());
+        seed.tags = Some(vec!["trap".to_string(), "dark".to_string()]);
+        seed.plays = Some(50_000);
+        seed.likes = Some(2_500);
+
+        let mut top3_plain = make_track(101, "Top3 Artist", "Top3 Song");
+        top3_plain.genre = Some("Other".to_string());
+        top3_plain.duration_ms = 650_000;
+        top3_plain.plays = None;
+        top3_plain.likes = None;
+
+        let fillers: Vec<Track> = (0..34)
+            .map(|i| {
+                let mut f =
+                    make_track(200 + i, &format!("Filler {i}"), &format!("Filler Song {i}"));
+                f.genre = Some("Other".to_string());
+                f.duration_ms = 650_000;
+                f.plays = None;
+                f.likes = None;
+                f
+            })
+            .collect();
+
+        let mut rank35_genre_only = make_track(103, "GenreOnly Artist", "Rank35 GenreOnly");
+        rank35_genre_only.genre = Some("Trap".to_string());
+        rank35_genre_only.duration_ms = 650_000;
+        rank35_genre_only.plays = None;
+        rank35_genre_only.likes = None;
+
+        let mut rank35_dur_only = make_track(104, "Dur Artist", "Rank35 Dur");
+        rank35_dur_only.genre = Some("Other".to_string());
+        rank35_dur_only.duration_ms = 180_000;
+        rank35_dur_only.plays = None;
+        rank35_dur_only.likes = None;
+
+        let mut rank35_eng_only = make_track(105, "Eng Artist", "Rank35 Eng");
+        rank35_eng_only.genre = Some("Other".to_string());
+        rank35_eng_only.duration_ms = 650_000;
+        rank35_eng_only.plays = Some(10_000_000);
+        rank35_eng_only.likes = Some(1_000_000);
+
+        let mut list = vec![fillers[0].clone(), fillers[1].clone(), top3_plain];
+        list.extend(fillers[2..].iter().cloned());
+        list.push(rank35_genre_only);
+        list.push(rank35_dur_only);
+        list.push(rank35_eng_only);
+
+        let opts = RankAutopilotOptions {
+            seed_tracks: vec![seed],
+            temperature: Some(0.0),
+            limit: 40,
+            ..Default::default()
+        };
+        let ranked = rank_autopilot_candidates(&[list], &opts);
+        let ids: Vec<u64> = ranked.iter().map(|t| t.id).collect();
+        let top3_idx = ids.iter().position(|&id| id == 101).unwrap();
+        assert!(top3_idx < ids.iter().position(|&id| id == 103).unwrap());
+        assert!(top3_idx < ids.iter().position(|&id| id == 104).unwrap());
+        assert!(top3_idx < ids.iter().position(|&id| id == 105).unwrap());
+    }
+
+    #[test]
+    fn v3_skip_penalty_and_hard_preview_filter() {
+        let skipped_top = make_track(11, "Skipped Artist", "Top Hit");
+        let good_second = make_track(12, "Good Artist", "Solid Track");
+        let filler = make_track(13, "Filler Artist", "Filler Track");
+        let mut skipped_artists = HashMap::new();
+        skipped_artists.insert("skipped artist".to_string(), 1.0);
+        let skip_opts = RankAutopilotOptions {
+            skipped_artists,
+            temperature: Some(0.0),
+            limit: 3,
+            ..Default::default()
+        };
+        let ranked =
+            rank_autopilot_candidates(&[vec![skipped_top, filler, good_second]], &skip_opts);
+        let ids: Vec<u64> = ranked.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![13, 12, 11]);
+
+        let ok1 = make_track(1, "Artist 1", "OK 1");
+        let ok2 = make_track(2, "Artist 2", "OK 2");
+        let mut preview_top = make_track(3, "Artist 3", "Preview Hit");
+        preview_top.playability = Playability::Preview;
+        let mut drm_top = make_track(4, "Artist 4", "DRM Hit");
+        drm_top.playability = Playability::Drm;
+        let mut blocked_top = make_track(5, "Artist 5", "Blocked Hit");
+        blocked_top.playability = Playability::Blocked;
+
+        let strict_opts = RankAutopilotOptions {
+            prefer_full_playable: true,
+            temperature: Some(0.0),
+            limit: 2,
+            ..Default::default()
+        };
+        let strict = rank_autopilot_candidates(
+            &[vec![
+                preview_top.clone(),
+                drm_top.clone(),
+                blocked_top.clone(),
+                ok1.clone(),
+                ok2.clone(),
+            ]],
+            &strict_opts,
+        );
+        assert_eq!(strict.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        let fallback_opts = RankAutopilotOptions {
+            prefer_full_playable: true,
+            temperature: Some(0.0),
+            limit: 4,
+            ..Default::default()
+        };
+        let fallback = rank_autopilot_candidates(
+            &[vec![blocked_top, preview_top, drm_top, ok1, ok2]],
+            &fallback_opts,
+        );
+        assert_eq!(
+            fallback.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 2, 4, 3]
+        );
+    }
+
+    #[test]
+    fn v3_golden_parity_vectors_match_ts() {
+        let mut seed1 = make_track(100, "Seed One", "Seed Track");
+        seed1.genre = Some("Trap".to_string());
+        seed1.tags = Some(vec!["dark".to_string(), "808".to_string()]);
+        let mut seed2 = make_track(101, "Seed Two", "Second Seed");
+        seed2.genre = Some("Hip-Hop".to_string());
+        seed2.tags = Some(vec!["808".to_string()]);
+
+        let with_meta = |id: u64, artist: &str, title: &str, genre: &str, tags: &[&str]| {
+            let mut t = make_track(id, artist, title);
+            t.genre = Some(genre.to_string());
+            if !tags.is_empty() {
+                t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+            }
+            t
+        };
+
+        let candidates1 = vec![
+            with_meta(1, "Artist A", "Track 1", "Phonk", &["dark"]),
+            with_meta(2, "Artist B", "Track 2", "Trap", &["808"]),
+            with_meta(3, "Artist C", "Track 3", "Electronic", &["edm"]),
+            with_meta(4, "Artist D", "Track 4", "Other", &[]),
+            with_meta(5, "Artist E", "Track 5", "Rap", &["dark", "808"]),
+            with_meta(6, "Artist F", "Track 6", "Hip Hop", &[]),
+        ];
+        let candidates2 = vec![
+            with_meta(4, "Artist D", "Track 4", "Other", &[]),
+            with_meta(5, "Artist E", "Track 5", "Rap", &["dark", "808"]),
+            with_meta(7, "Artist G", "Track 7", "Rock", &[]),
+            with_meta(8, "Artist H", "Track 8", "Hip-Hop", &[]),
+        ];
+
+        let mut boosted = HashMap::new();
+        boosted.insert("artist c".to_string(), 5.0);
+
+        let greedy_opts = RankAutopilotOptions {
+            boosted_artists: boosted.clone(),
+            seed_tracks: vec![seed1.clone(), seed2.clone()],
+            seed_weights: vec![1.2, 1.0],
+            temperature: Some(0.0),
+            limit: 6,
+            ..Default::default()
+        };
+        let greedy = rank_autopilot_candidates_detailed(
+            &[candidates1.clone(), candidates2.clone()],
+            &greedy_opts,
+        );
+        assert_eq!(
+            greedy.iter().map(|r| r.track.id).collect::<Vec<_>>(),
+            vec![5, 4, 3, 1, 2, 6]
+        );
+        let item3 = greedy.iter().find(|r| r.track.id == 3).unwrap();
+        assert_eq!(item3.genre_family, Some(GenreFamily::Electronic));
+        assert_eq!(item3.seed_ids, vec![100]);
+        assert!((item3.breakdown.artist_boost - 2.4).abs() < 1e-9);
+        assert!((item3.breakdown.rrf - 1.2 * (42.0 / 14.0)).abs() < 1e-9);
+
+        let item5 = greedy.iter().find(|r| r.track.id == 5).unwrap();
+        assert_eq!(item5.genre_family, Some(GenreFamily::Hiphop));
+        assert_eq!(item5.seed_ids, vec![100, 101]);
+        assert!((item5.breakdown.co_occurrence - 1.8).abs() < 1e-9);
+
+        let sampled_opts = RankAutopilotOptions {
+            boosted_artists: boosted.clone(),
+            seed_tracks: vec![seed1.clone(), seed2.clone()],
+            seed_weights: vec![1.2, 1.0],
+            limit: 6,
+            ..Default::default()
+        };
+        let sampled = rank_autopilot_candidates_with(
+            &[candidates1.clone(), candidates2.clone()],
+            &sampled_opts,
+            primary_artist_key,
+            make_lcg(424242),
+        );
+        assert_eq!(
+            sampled.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![5, 4, 1, 3, 2, 7]
+        );
+
+        let legacy_opts = RankAutopilotOptions {
+            boosted_artists: boosted,
+            seed_tracks: vec![seed1, seed2],
+            seed_weights: vec![1.2, 1.0],
+            scoring_version: AutopilotScoringVersion::V2,
+            limit: 6,
+            ..Default::default()
+        };
+        let legacy = rank_autopilot_candidates_detailed_with(
+            &[candidates1, candidates2],
+            &legacy_opts,
+            primary_artist_key,
+            || 0.0,
+        );
+        assert_eq!(
+            legacy.iter().map(|r| r.track.id).collect::<Vec<_>>(),
+            vec![3, 5, 4, 2, 6, 8]
+        );
+        assert!((legacy[0].breakdown.artist_boost - 6.6).abs() < 1e-9);
     }
 }
