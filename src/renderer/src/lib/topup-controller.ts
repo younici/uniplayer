@@ -1,4 +1,5 @@
 import type { AutopilotMode, Page, QueueSource, RepeatMode, Track } from "@shared/types";
+import type { AutopilotScoreBreakdown, AutopilotScoringVersion } from "./autopilot-telemetry";
 
 /** Queue source shape supported by the top-up controller. */
 export type TopUpSource = QueueSource;
@@ -48,17 +49,38 @@ export interface RankCandidatesOptions {
   skippedArtists: Map<string, number>;
   boostedArtists?: Map<string, number>;
   keyOf?: (track: Track) => string;
+  seedIds?: number[];
   seedWeights?: number[];
   seedTracks?: Track[];
   likedIds?: Set<number>;
   familiarArtists?: Set<string>;
   rejectedIds?: Set<number>;
   mode?: AutopilotMode;
+  scoringVersion?: AutopilotScoringVersion;
+  temperature?: number;
+  isFirstBatch?: boolean;
   anchorDurationMs?: number;
   anchorAltered?: boolean;
   preferFullPlayable?: boolean;
   maxPerArtist?: number;
   cooldownWindow?: number;
+}
+
+/** Detailed pick metadata passed to telemetry when Autopilot selects candidates. */
+export interface AutopilotPickTelemetry {
+  track: Track;
+  scoringVersion: AutopilotScoringVersion;
+  seedIds: number[];
+  genreFamily: string | null;
+  breakdown: AutopilotScoreBreakdown;
+}
+
+/** Detailed output shape returned by `rankAutopilotCandidatesDetailed`. */
+export interface RankedAutopilotCandidate {
+  track: Track;
+  seedIds: number[];
+  genreFamily: string | null;
+  breakdown: AutopilotScoreBreakdown;
 }
 
 /** Dependencies injected by `player.ts` (or unit tests) to keep this module pure and runtime-agnostic. */
@@ -99,6 +121,9 @@ export interface TopUpDeps {
     fallbackId: number | null;
   }) => { id: number; weight: number }[];
   rankAutopilotCandidates: (seedLists: Track[][], opts: RankCandidatesOptions) => Track[];
+  rankAutopilotCandidatesDetailed?: (seedLists: Track[][], opts: RankCandidatesOptions) => RankedAutopilotCandidate[];
+  getAutopilotScoringVersion?: () => AutopilotScoringVersion;
+  onAutopilotPicked?: (picks: AutopilotPickTelemetry[]) => void;
   nextIndex: (from: number, wrap: boolean) => number;
   onStart: (index: number) => void;
   onRetryLoading: () => void;
@@ -118,6 +143,21 @@ export interface TopUpController {
 }
 
 const DEFAULT_RETRY_DELAYS_MS = [1500, 4000, 8000];
+
+const zeroBreakdown = (): AutopilotScoreBreakdown => ({
+  rrf: 0,
+  coOccurrence: 0,
+  playability: 0,
+  genreTag: 0,
+  duration: 0,
+  engagement: 0,
+  modeBonus: 0,
+  scriptPenalty: 0,
+  popularityPenalty: 0,
+  skipPenalty: 0,
+  artistBoost: 0,
+  total: 0,
+});
 
 /**
  * Coordinates queue lookahead refilling (`topUp`) and track advancement (`advance`) with
@@ -309,6 +349,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           );
           const tailArtists = qNow.slice(-4).map(deps.primaryArtistKey);
           const familiarArtists = new Set(recentHistory.map(deps.primaryArtistKey).filter(Boolean));
+          const scoringVersion: AutopilotScoringVersion = deps.getAutopilotScoringVersion?.() ?? "v3";
           const anchorForRules = sig.anchorTrack ?? cur;
           const baseRankOpts: RankCandidatesOptions = {
             recentIds,
@@ -317,27 +358,42 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             skippedArtists: sig.skippedArtists,
             boostedArtists: sig.boostedArtists,
             keyOf: deps.primaryArtistKey,
+            seedIds: seedTracks.map((t) => t.id),
             seedWeights,
             seedTracks,
             likedIds: sig.likedIds,
             familiarArtists,
             rejectedIds: sig.rejectedIds,
             mode: sig.autopilotMode,
+            scoringVersion,
             anchorDurationMs: anchorForRules?.durationMs,
             anchorAltered: anchorForRules ? deps.isAlteredVersion(anchorForRules.title) : false,
             preferFullPlayable: true,
             maxPerArtist: 1,
           };
 
-          let picks: Track[] = [];
+          const runRank = (lists: Track[][], opts: RankCandidatesOptions): RankedAutopilotCandidate[] => {
+            if (deps.rankAutopilotCandidatesDetailed) {
+              return deps.rankAutopilotCandidatesDetailed(lists, opts);
+            }
+            const fallbackSeedIds = (opts.seedIds ?? opts.seedTracks?.map((t) => t.id) ?? []).filter((id) => id > 0);
+            return deps.rankAutopilotCandidates(lists, opts).map((track) => ({
+              track,
+              seedIds: fallbackSeedIds,
+              genreFamily: null,
+              breakdown: zeroBreakdown(),
+            }));
+          };
+
+          let detailedPicks: RankedAutopilotCandidate[] = [];
           let fallbackStage = "primary";
           if (seedLists.length > 0) {
             stage = "rank";
-            picks = deps.rankAutopilotCandidates(seedLists, baseRankOpts);
+            detailedPicks = runRank(seedLists, baseRankOpts);
 
             // Stage 1: relax recent history, discovery likes filter, and altered-version filter.
             // `rejectedIds` is NEVER relaxed.
-            if (!picks.length) {
+            if (!detailedPicks.length) {
               stage = "fallback1";
               fallbackStage = "stage1";
               const relaxedRecentIds = new Set<number>([
@@ -350,21 +406,21 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
                 tail.map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
               );
               const discoveryLikedOverride = sig.autopilotMode === "discovery" ? undefined : sig.likedIds;
-              picks = deps.rankAutopilotCandidates(seedLists, {
+              detailedPicks = runRank(seedLists, {
                 ...baseRankOpts,
                 recentIds: relaxedRecentIds,
                 likedIds: discoveryLikedOverride,
               });
-              if (!picks.length) {
-                picks = deps.rankAutopilotCandidates(seedLists, {
+              if (!detailedPicks.length) {
+                detailedPicks = runRank(seedLists, {
                   ...baseRankOpts,
                   recentIds: relaxedNoHistoryIds,
                   recentTitleKeys: relaxedHistoryTitleKeys,
                   likedIds: discoveryLikedOverride,
                 });
               }
-              if (!picks.length) {
-                picks = deps.rankAutopilotCandidates(seedLists, {
+              if (!detailedPicks.length) {
+                detailedPicks = runRank(seedLists, {
                   ...baseRankOpts,
                   recentIds: relaxedNoHistoryIds,
                   recentTitleKeys: relaxedHistoryTitleKeys,
@@ -376,7 +432,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           }
 
           // Stage 2: expand seeds (2nd hop) using recent autopilot tracks or older completed tracks.
-          if (!picks.length) {
+          if (!detailedPicks.length) {
             const primaryIds = new Set(seeds.map((s) => s.id));
             const secondary: Track[] = [];
             const seenSec = new Set<number>();
@@ -410,10 +466,11 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
                 const relaxedSecTitleKeys = new Set<string>(
                   tail.map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
                 );
-                picks = deps.rankAutopilotCandidates(secLists, {
+                detailedPicks = runRank(secLists, {
                   ...baseRankOpts,
                   recentIds: relaxedSecRecentIds,
                   recentTitleKeys: relaxedSecTitleKeys,
+                  seedIds: secTracks.map((t) => t.id),
                   seedWeights: secWeights,
                   seedTracks: secTracks,
                   likedIds: sig.autopilotMode === "discovery" ? undefined : sig.likedIds,
@@ -424,7 +481,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           }
 
           // Stage 3: emergency reserve (seed artist tracks, then shuffled user likes).
-          if (!picks.length) {
+          if (!detailedPicks.length) {
             stage = "fallback3";
             fallbackStage = "stage3";
             const reserveSeed =
@@ -436,25 +493,48 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
               try {
                 const artistPage = await deps.fetchUserTracks(reserveSeed.user.id, null);
                 if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
-                picks = filterReserve(artistPage.items).slice(0, 8);
+                detailedPicks = filterReserve(artistPage.items)
+                  .slice(0, 8)
+                  .map((track) => ({
+                    track,
+                    seedIds: [reserveSeed.id],
+                    genreFamily: null,
+                    breakdown: zeroBreakdown(),
+                  }));
               } catch (err) {
                 warn("[topUp]", "fallback3:userTracks", err);
               }
             }
-            if (!picks.length) {
+            if (!detailedPicks.length) {
               try {
                 const likesPage = await deps.fetchLikes(null);
                 if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
-                picks = deps.shuffled(filterReserve(likesPage.items)).slice(0, 8);
+                detailedPicks = deps
+                  .shuffled(filterReserve(likesPage.items))
+                  .slice(0, 8)
+                  .map((track) => ({
+                    track,
+                    seedIds: [],
+                    genreFamily: null,
+                    breakdown: zeroBreakdown(),
+                  }));
               } catch (err) {
                 warn("[topUp]", "fallback3:likes", err);
               }
             }
           }
 
+          const picks = detailedPicks.map((item) => item.track);
           const from = deps.getState().queue.length;
           const added = append(picks);
-          if (added > 0) appendedAny = true;
+          if (added > 0) {
+            appendedAny = true;
+            deps.onAutopilotPicked?.(
+              detailedPicks
+                .filter((item) => deps.playable(item.track))
+                .map((item) => ({ ...item, scoringVersion })),
+            );
+          }
           if (deps.isDev) {
             debug("[autopilot]", {
               stage: fallbackStage,

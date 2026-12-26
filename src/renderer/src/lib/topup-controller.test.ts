@@ -587,6 +587,33 @@ test("concurrent advance calls do not leak duplicate retry timers", async () => 
   assert.equal(h.controller.hasActiveRetry(), true);
 });
 
+test("topUp passes scoringVersion and emits picked telemetry metadata on added tracks", async () => {
+  const rec = makeTrack(401, "Picked Artist", "Picked Track");
+  const pickedCalls: unknown[] = [];
+  let seenVersion: string | undefined;
+  const h = createHarness({
+    fetchRelated: async () => [rec],
+    getAutopilotScoringVersion: () => "v2",
+    rankAutopilotCandidates: (lists, opts) => {
+      seenVersion = opts.scoringVersion;
+      return rankAutopilotCandidates(lists, opts);
+    },
+    onAutopilotPicked: (picks) => {
+      pickedCalls.push(picks);
+    },
+  });
+
+  const outcome = await h.controller.topUp(true);
+  assert.deepEqual(outcome, { kind: "filled" });
+  assert.equal(seenVersion, "v2");
+  assert.equal(pickedCalls.length, 1);
+  const firstBatch = pickedCalls[0] as { track: Track; scoringVersion: string; seedIds: number[] }[];
+  assert.equal(firstBatch.length, 1);
+  assert.equal(firstBatch[0]?.track.id, 401);
+  assert.equal(firstBatch[0]?.scoringVersion, "v2");
+  assert.deepEqual(firstBatch[0]?.seedIds, [1]);
+});
+
 test("exact 20th empty pending batch returns guardExhausted instead of filled", async () => {
   const exact20Batches = Array.from({ length: 20 * 20 }, (_, i) => 5000 + i);
   const h = createHarness(

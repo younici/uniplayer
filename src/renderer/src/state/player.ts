@@ -4,6 +4,7 @@ import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track }
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
 import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
+import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { artistKey, balancedShuffle, spaceBatch } from "@/lib/smart-shuffle";
@@ -185,16 +186,17 @@ function resetSessionSignals(anchor: Track | null) {
   sessionRerolledIds.clear();
 }
 
-function recordCompleted(track: Track | null, natural: boolean) {
-  if (!track || isLocalTrack(track.id)) return;
+function recordCompleted(track: Track | null, natural: boolean): boolean {
+  if (!track || isLocalTrack(track.id)) return false;
   const pos = currentPlaybackPosition();
   const dur = get().duration || track.durationMs / 1000;
   const qualified = natural || pos >= 45 || (dur > 0 && pos / dur >= 0.6);
-  if (!qualified) return;
+  if (!qualified) return false;
   const idx = completedTracks.findIndex((t) => t.id === track.id);
   if (idx >= 0) completedTracks.splice(idx, 1);
   completedTracks.push(track);
   if (completedTracks.length > COMPLETED_MAX) completedTracks.shift();
+  return true;
 }
 
 /** Rejected track IDs still within their 14-day TTL, unioned with tracks discarded by refresh in this session. */
@@ -499,6 +501,18 @@ const topUpController = createTopUpController({
   isAlteredVersion,
   pickWeightedAutopilotSeeds,
   rankAutopilotCandidates,
+  getAutopilotScoringVersion,
+  onAutopilotPicked: (picks) => {
+    for (const pick of picks) {
+      recordAutopilotPick({
+        trackId: pick.track.id,
+        scoringVersion: pick.scoringVersion,
+        seedIds: pick.seedIds,
+        genreFamily: pick.genreFamily,
+        breakdown: pick.breakdown,
+      });
+    }
+  },
   nextIndex,
   onStart: (index) => start(index),
   onRetryLoading: () => set({ status: "loading" }),
@@ -562,7 +576,11 @@ engine.bindEngine({
       engine.play();
       return;
     }
-    recordCompleted(currentTrack(), true);
+    const endedTrack = currentTrack();
+    const { autoFrom, index } = get();
+    if (recordCompleted(endedTrack, true) && endedTrack && autoFrom >= 0 && index >= autoFrom) {
+      recordAutopilotOutcome(endedTrack.id, "completed");
+    }
     void advance(true);
   },
   peekNext: () => {
@@ -588,14 +606,17 @@ engine.bindEngine({
     });
   },
   advanced: (track) => {
-    const { queue, index } = get();
+    const { queue, index, autoFrom } = get();
     let at = queue.indexOf(track, index + 1);
     if (at < 0) at = queue.findIndex((t, i) => i > index && t.id === track.id);
     // with "repeat all" the cross-fade from the last track goes into the first one: the queue starts over
     if (at < 0) at = queue.indexOf(track);
     if (at < 0) at = queue.findIndex((t) => t.id === track.id);
     if (at < 0) return;
-    recordCompleted(queue[index] ?? null, true);
+    const prevTrack = queue[index] ?? null;
+    if (recordCompleted(prevTrack, true) && prevTrack && autoFrom >= 0 && index >= autoFrom) {
+      recordAutopilotOutcome(prevTrack.id, "completed");
+    }
     tracksPlayedSinceStart++;
     starts++;
     trackLoadedInEngine = true;
@@ -702,9 +723,14 @@ export const player = {
     const { autoFrom, index } = get();
     const cur = currentTrack();
     const pos = currentPlaybackPosition();
-    recordCompleted(cur, false);
-    if (cur && autoFrom >= 0 && index >= autoFrom && pos < 25) {
-      recordRejectedTrack(cur, 1);
+    const completed = recordCompleted(cur, false);
+    if (cur && autoFrom >= 0 && index >= autoFrom) {
+      if (pos < 25) {
+        recordRejectedTrack(cur, 1);
+        recordAutopilotOutcome(cur.id, "skip<25s");
+      } else if (completed) {
+        recordAutopilotOutcome(cur.id, "completed");
+      }
     } else if (cur && pos < 15 && !isLocalTrack(cur.id)) {
       const key = primaryArtistKey(cur);
       if (key) skippedArtists.set(key, (skippedArtists.get(key) ?? 0) + 0.5);
@@ -874,7 +900,10 @@ export const player = {
     if (remote) return;
     const { queue, index, autoFrom } = get();
     if (queueIndex < 0 || queueIndex >= queue.length) return;
-    recordRejectedTrack(queue[queueIndex]!, 2);
+    const target = queue[queueIndex];
+    if (!target) return;
+    recordRejectedTrack(target, 2);
+    recordAutopilotOutcome(target.id, "disliked");
     if (queueIndex === index) {
       void advance(false);
       return;
@@ -1089,6 +1118,7 @@ useLikes.subscribe((s) => {
     const cur = queue[index];
     const match = cur?.id === id ? cur : queue.find((t) => t.id === id);
     if (!match) continue;
+    recordAutopilotOutcome(match.id, "liked");
     const existingIdx = likedSessionTracks.findIndex((t) => t.id === match.id);
     if (existingIdx >= 0) likedSessionTracks.splice(existingIdx, 1);
     likedSessionTracks.push(match);
@@ -1127,4 +1157,15 @@ useSettings.subscribe((s) => {
 });
 
 // dev only: inspect the queue from DevTools (window.__player.getState()) and drive it (window.__actions.playFrom(…))
-if (import.meta.env.DEV) Object.assign(window, { __player: usePlayer, __actions: player });
+if (import.meta.env.DEV) {
+  Object.assign(window, {
+    __player: usePlayer,
+    __actions: player,
+    __autopilot: {
+      getScoring: getAutopilotScoringVersion,
+      setScoring: setAutopilotScoringVersion,
+      report: summarizeAutopilotTelemetry,
+      entries: getAutopilotTelemetryEntries,
+    },
+  });
+}
