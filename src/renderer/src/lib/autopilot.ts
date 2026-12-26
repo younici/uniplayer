@@ -22,6 +22,9 @@ export type GenreFamily =
   | "reggae"
   | "soundtrack";
 
+/** Canonical script family detected from a track's title (or artist fallback). */
+export type TrackScript = "cyrillic" | "latin" | "cjk" | "mixed";
+
 /** Detailed ranking result returned by `rankAutopilotCandidatesDetailed`. */
 export interface RankedAutopilotCandidate {
   track: Track;
@@ -133,6 +136,77 @@ const DEFAULT_TEMPERATURE: Record<AutopilotMode, number> = {
 };
 
 const SOFTMAX_TOP_K = 12;
+
+const LETTER_RE = /\p{L}/gu;
+const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
+const LATIN_RE = /\p{Script=Latin}/u;
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function detectScriptFromText(text: string): TrackScript | null {
+  const letters = text.match(LETTER_RE);
+  if (!letters || letters.length === 0) return null;
+  let cyrillic = 0;
+  let latin = 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of letters) {
+    if (CYRILLIC_RE.test(ch)) cyrillic++;
+    else if (LATIN_RE.test(ch)) latin++;
+    else if (CJK_RE.test(ch)) cjk++;
+    else other++;
+  }
+  const total = letters.length;
+  const majorCount =
+    (cyrillic * 4 >= total ? 1 : 0) +
+    (latin * 4 >= total ? 1 : 0) +
+    (cjk * 4 >= total ? 1 : 0) +
+    (other * 4 >= total ? 1 : 0);
+  if (majorCount >= 2) return "mixed";
+  if (cyrillic * 4 >= total) return "cyrillic";
+  if (latin * 4 >= total) return "latin";
+  if (cjk * 4 >= total) return "cjk";
+  return "mixed";
+}
+
+/**
+ * Detects the primary Unicode script of a track by inspecting title letters first and falling back to
+ * the artist name only when the title contains no letters. Returns `"mixed"` when two or more scripts
+ * reach 25% of letters or when no recognized script dominates, keeping `"mixed"` strictly neutral.
+ */
+export function detectTrackScript(title: string, artist = ""): TrackScript {
+  return detectScriptFromText(title) ?? detectScriptFromText(artist) ?? "mixed";
+}
+
+function resolveDominantSeedScript(seedTracks: Track[]): Exclude<TrackScript, "mixed"> | null {
+  const counts: Record<Exclude<TrackScript, "mixed">, number> = {
+    cyrillic: 0,
+    latin: 0,
+    cjk: 0,
+  };
+  let nonMixed = 0;
+  for (const st of seedTracks) {
+    const script = detectTrackScript(st.title, st.artist);
+    if (script === "mixed") continue;
+    counts[script]++;
+    nonMixed++;
+  }
+  if (nonMixed === 0) return null;
+  for (const script of ["cyrillic", "latin", "cjk"] as const) {
+    if (counts[script] * 10 >= nonMixed * 7) return script;
+  }
+  return null;
+}
+
+function medianSeedLogPlays(seedTracks: Track[]): number | null {
+  const logs = seedTracks
+    .map((t) => t.plays)
+    .filter((p): p is number => typeof p === "number" && Number.isFinite(p) && p > 0)
+    .map((p) => Math.log10(p + 1))
+    .sort((a, b) => a - b);
+  if (logs.length === 0) return null;
+  const mid = Math.floor(logs.length / 2);
+  return logs.length % 2 === 1 ? logs[mid]! : (logs[mid - 1]! + logs[mid]!) / 2;
+}
 
 const stripDiacritics = (value: string): string =>
   value
@@ -413,6 +487,7 @@ export function rankAutopilotCandidatesDetailed(
   if (limit <= 0 || seedLists.length === 0) return [];
 
   const scoringVersion: AutopilotScoringVersion = opts.scoringVersion ?? "v3";
+  const isV3 = scoringVersion === "v3";
   const rng = opts.rng ?? Math.random;
   const keyOf = opts.keyOf ?? primaryArtistKey;
   const allowAltered = opts.anchorAltered ?? false;
@@ -509,17 +584,65 @@ export function rankAutopilotCandidatesDetailed(
     }
   }
 
-  if (scoringVersion === "v3" && preferFullPlayable) {
+  if (isV3 && preferFullPlayable) {
     const okOnly = candidateEntries.filter((entry) => entry.track.playability === "ok");
     if (okOnly.length >= limit) {
       candidateEntries = okOnly;
     }
   }
 
-  const scored = candidateEntries.map((entry) => {
+  const dominantSeedScript = isV3 ? resolveDominantSeedScript(seedTracks) : null;
+  const seedMedianLogPlays = isV3 ? medianSeedLogPlays(seedTracks) : null;
+
+  const countTagMatches = (track: Track): number => {
+    if (seedTags.size === 0 || !track.tags || track.tags.length === 0) return 0;
+    const seen = new Set<string>();
+    let matches = 0;
+    for (const tag of track.tags) {
+      const norm = collapseWords(stripDiacritics(tag));
+      if (norm && !seen.has(norm) && seedTags.has(norm)) {
+        seen.add(norm);
+        matches++;
+      }
+    }
+    return matches;
+  };
+
+  let prepared = candidateEntries.map((entry) => {
+    const candFamily = classifyGenreFamily(entry.track.genre);
+    const tagMatches = countTagMatches(entry.track);
+    const candScript = detectTrackScript(entry.track.title, entry.track.artist);
+    const scriptMismatch =
+      dominantSeedScript !== null && candScript !== "mixed" && candScript !== dominantSeedScript;
+
+    let singleSeedRank20Plus = false;
+    if (entry.seedRanks.size === 1) {
+      for (const rank of entry.seedRanks.values()) {
+        if (rank >= 20) singleSeedRank20Plus = true;
+      }
+    }
+    const hasFamilyMatch = candFamily !== null && seedFamilies.has(candFamily);
+    const isOutlier =
+      isV3 && singleSeedRank20Plus && !hasFamilyMatch && tagMatches === 0 && scriptMismatch;
+
+    return {
+      entry,
+      candFamily,
+      tagMatches,
+      scriptMismatch,
+      isOutlier,
+    };
+  });
+
+  if (isV3) {
+    const nonOutliers = prepared.filter((item) => !item.isOutlier);
+    if (nonOutliers.length > 0) {
+      prepared = nonOutliers;
+    }
+  }
+
+  const scored = prepared.map(({ entry, candFamily, tagMatches, scriptMismatch }) => {
     const { track } = entry;
-    const isV3 = scoringVersion === "v3";
-    const candFamily = classifyGenreFamily(track.genre);
     const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
 
     let rrf = 0;
@@ -543,17 +666,8 @@ export function rankAutopilotCandidatesDetailed(
       if (!seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
     }
 
-    if (seedTags.size > 0 && track.tags && track.tags.length > 0) {
-      const seenCandTags = new Set<string>();
-      let matches = 0;
-      for (const tag of track.tags) {
-        const normTag = collapseWords(stripDiacritics(tag));
-        if (normTag && !seenCandTags.has(normTag) && seedTags.has(normTag)) {
-          seenCandTags.add(normTag);
-          matches++;
-        }
-      }
-      genreTagScore += isV3 ? Math.min(0.6, matches * 0.3) : Math.min(0.8, matches * 0.4);
+    if (tagMatches > 0) {
+      genreTagScore += isV3 ? Math.min(0.6, tagMatches * 0.3) : Math.min(0.8, tagMatches * 0.4);
     }
 
     const dur = track.durationMs;
@@ -598,8 +712,14 @@ export function rankAutopilotCandidatesDetailed(
     const artistBoost = isV3
       ? 1.2 * Math.min(2, lookupArtistMap(opts.boostedArtists, entry.artist, entry.rawArtist))
       : 2.2 * Math.min(3, lookupArtistMap(opts.boostedArtists, entry.artist, entry.rawArtist));
-    const scriptPenalty = 0;
-    const popularityPenalty = 0;
+    const scriptPenalty = isV3 && scriptMismatch ? -1.5 : 0;
+    let popularityPenalty = 0;
+    if (isV3 && seedMedianLogPlays !== null && typeof track.plays === "number" && Number.isFinite(track.plays) && track.plays >= 0) {
+      const gap = Math.abs(Math.log10(track.plays + 1) - seedMedianLogPlays);
+      if (gap > 2.0) {
+        popularityPenalty = -Math.min(1.5, (gap - 2.0) * 0.75);
+      }
+    }
     const jitter = isV3 ? 0 : rng() * (mode === "discovery" ? 1.5 : 1.0);
 
     const deterministicTotal =

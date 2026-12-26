@@ -76,6 +76,31 @@ impl GenreFamily {
     }
 }
 
+/// Canonical Unicode script family detected from a track's title (or artist fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackScript {
+    /// Predominantly Cyrillic script.
+    Cyrillic,
+    /// Predominantly Latin script.
+    Latin,
+    /// Predominantly Han, Hiragana, Katakana, or Hangul script.
+    Cjk,
+    /// Mixed scripts (2+ scripts >= 25%), other scripts, or no letters; always strictly neutral.
+    Mixed,
+}
+
+impl TrackScript {
+    /// Canonical lowercase identifier matching the TypeScript `TrackScript` union.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cyrillic => "cyrillic",
+            Self::Latin => "latin",
+            Self::Cjk => "cjk",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 /// Component-level score breakdown captured when an Autopilot candidate is selected.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AutopilotScoreBreakdown {
@@ -289,6 +314,144 @@ fn artist_topic_tail_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(ARTIST_TOPIC_TAIL_PATTERN).ok())
         .as_ref()
+}
+
+fn letter_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{L}").ok()).as_ref()
+}
+
+fn cyrillic_char_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{Cyrillic}").ok()).as_ref()
+}
+
+fn latin_char_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{Latin}").ok()).as_ref()
+}
+
+fn cjk_char_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]").ok())
+        .as_ref()
+}
+
+fn detect_script_from_text(text: &str) -> Option<TrackScript> {
+    let letter = letter_re()?;
+    let cyr_re = cyrillic_char_re()?;
+    let lat_re = latin_char_re()?;
+    let cjk_re = cjk_char_re()?;
+
+    let mut cyrillic = 0usize;
+    let mut latin = 0usize;
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    let mut total = 0usize;
+
+    for m in letter.find_iter(text) {
+        total += 1;
+        let ch = m.as_str();
+        if cyr_re.is_match(ch) {
+            cyrillic += 1;
+        } else if lat_re.is_match(ch) {
+            latin += 1;
+        } else if cjk_re.is_match(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+
+    if total == 0 {
+        return None;
+    }
+
+    let major_count = usize::from(cyrillic * 4 >= total)
+        + usize::from(latin * 4 >= total)
+        + usize::from(cjk * 4 >= total)
+        + usize::from(other * 4 >= total);
+    if major_count >= 2 {
+        return Some(TrackScript::Mixed);
+    }
+    if cyrillic * 4 >= total {
+        return Some(TrackScript::Cyrillic);
+    }
+    if latin * 4 >= total {
+        return Some(TrackScript::Latin);
+    }
+    if cjk * 4 >= total {
+        return Some(TrackScript::Cjk);
+    }
+    Some(TrackScript::Mixed)
+}
+
+/// Detects the primary Unicode script of a track by inspecting title letters first and falling
+/// back to `artist` only when `title` contains no letters. Returns [`TrackScript::Mixed`] when
+/// two or more scripts reach 25% of letters or no recognized script dominates.
+pub fn detect_track_script(title: &str, artist: &str) -> TrackScript {
+    detect_script_from_text(title)
+        .or_else(|| detect_script_from_text(artist))
+        .unwrap_or(TrackScript::Mixed)
+}
+
+fn resolve_dominant_seed_script(seed_tracks: &[Track]) -> Option<TrackScript> {
+    let mut cyrillic = 0usize;
+    let mut latin = 0usize;
+    let mut cjk = 0usize;
+    let mut non_mixed = 0usize;
+
+    for st in seed_tracks {
+        match detect_track_script(&st.title, &st.artist) {
+            TrackScript::Mixed => {}
+            TrackScript::Cyrillic => {
+                cyrillic += 1;
+                non_mixed += 1;
+            }
+            TrackScript::Latin => {
+                latin += 1;
+                non_mixed += 1;
+            }
+            TrackScript::Cjk => {
+                cjk += 1;
+                non_mixed += 1;
+            }
+        }
+    }
+
+    if non_mixed == 0 {
+        return None;
+    }
+    if cyrillic * 10 >= non_mixed * 7 {
+        return Some(TrackScript::Cyrillic);
+    }
+    if latin * 10 >= non_mixed * 7 {
+        return Some(TrackScript::Latin);
+    }
+    if cjk * 10 >= non_mixed * 7 {
+        return Some(TrackScript::Cjk);
+    }
+    None
+}
+
+fn median_seed_log_plays(seed_tracks: &[Track]) -> Option<f64> {
+    let mut logs: Vec<f64> = seed_tracks
+        .iter()
+        .filter_map(|t| t.plays.filter(|&p| p > 0))
+        .map(|p| (p as f64 + 1.0).log10())
+        .collect();
+    if logs.is_empty() {
+        return None;
+    }
+    logs.sort_by(f64::total_cmp);
+    let mid = logs.len() / 2;
+    if logs.len() % 2 == 1 {
+        logs.get(mid).copied()
+    } else {
+        let a = logs.get(mid.saturating_sub(1)).copied()?;
+        let b = logs.get(mid).copied()?;
+        Some((a + b) / 2.0)
+    }
 }
 
 fn playability_rank(playability: Playability) -> u8 {
@@ -992,6 +1155,74 @@ where
         }
     }
 
+    let dominant_seed_script = if is_v3 {
+        resolve_dominant_seed_script(&opts.seed_tracks)
+    } else {
+        None
+    };
+    let seed_median_log_plays = if is_v3 {
+        median_seed_log_plays(&opts.seed_tracks)
+    } else {
+        None
+    };
+
+    let count_tag_matches = |track: &Track| -> usize {
+        if seed_tags.is_empty() {
+            return 0;
+        }
+        let Some(tags) = &track.tags else {
+            return 0;
+        };
+        let mut seen_cand_tags: HashSet<String> = HashSet::new();
+        let mut matches = 0usize;
+        for tag in tags {
+            let norm = collapse_words(&strip_diacritics(tag));
+            if !norm.is_empty() && seed_tags.contains(&norm) && seen_cand_tags.insert(norm) {
+                matches += 1;
+            }
+        }
+        matches
+    };
+
+    struct PreparedEntry {
+        entry: Entry,
+        cand_family: Option<GenreFamily>,
+        tag_matches: usize,
+        script_mismatch: bool,
+        is_outlier: bool,
+    }
+
+    let mut prepared: Vec<PreparedEntry> = candidate_entries
+        .into_iter()
+        .map(|entry| {
+            let cand_family = classify_genre_family(entry.track.genre.as_deref());
+            let tag_matches = count_tag_matches(&entry.track);
+            let cand_script = detect_track_script(&entry.track.title, &entry.track.artist);
+            let script_mismatch = dominant_seed_script.is_some_and(|seed_script| {
+                cand_script != TrackScript::Mixed && cand_script != seed_script
+            });
+            let single_seed_rank_20_plus =
+                entry.seed_ranks.len() == 1 && entry.seed_ranks.values().any(|&rank| rank >= 20);
+            let has_family_match = cand_family.is_some_and(|fam| seed_families.contains(&fam));
+            let is_outlier = is_v3
+                && single_seed_rank_20_plus
+                && !has_family_match
+                && tag_matches == 0
+                && script_mismatch;
+            PreparedEntry {
+                entry,
+                cand_family,
+                tag_matches,
+                script_mismatch,
+                is_outlier,
+            }
+        })
+        .collect();
+
+    if is_v3 && prepared.iter().any(|item| !item.is_outlier) {
+        prepared.retain(|item| !item.is_outlier);
+    }
+
     struct ScoredEntry {
         entry: Entry,
         seed_ids: Vec<u64>,
@@ -1000,11 +1231,17 @@ where
         score: f64,
     }
 
-    let mut scored: Vec<ScoredEntry> = candidate_entries
+    let mut scored: Vec<ScoredEntry> = prepared
         .into_iter()
-        .map(|entry| {
+        .map(|item| {
+            let PreparedEntry {
+                entry,
+                cand_family,
+                tag_matches,
+                script_mismatch,
+                ..
+            } = item;
             let track = &entry.track;
-            let cand_family = classify_genre_family(track.genre.as_deref());
             let cand_genre = track
                 .genre
                 .as_deref()
@@ -1048,25 +1285,12 @@ where
                 }
             }
 
-            if !seed_tags.is_empty() {
-                if let Some(tags) = &track.tags {
-                    let mut seen_cand_tags: HashSet<String> = HashSet::new();
-                    let mut matches = 0usize;
-                    for tag in tags {
-                        let norm = collapse_words(&strip_diacritics(tag));
-                        if !norm.is_empty()
-                            && seed_tags.contains(&norm)
-                            && seen_cand_tags.insert(norm)
-                        {
-                            matches += 1;
-                        }
-                    }
-                    genre_tag_score += if is_v3 {
-                        (matches as f64 * 0.3).min(0.6)
-                    } else {
-                        (matches as f64 * 0.4).min(0.8)
-                    };
-                }
+            if tag_matches > 0 {
+                genre_tag_score += if is_v3 {
+                    (tag_matches as f64 * 0.3).min(0.6)
+                } else {
+                    (tag_matches as f64 * 0.4).min(0.8)
+                };
             }
 
             let dur = track.duration_ms;
@@ -1145,8 +1369,16 @@ where
                 2.2 * lookup_artist_map(&opts.boosted_artists, &entry.artist, &entry.raw_artist)
                     .min(3.0)
             };
-            let script_penalty = 0.0;
-            let popularity_penalty = 0.0;
+            let script_penalty = if is_v3 && script_mismatch { -1.5 } else { 0.0 };
+            let mut popularity_penalty = 0.0;
+            if is_v3 {
+                if let (Some(seed_med), Some(plays)) = (seed_median_log_plays, track.plays) {
+                    let gap = ((plays as f64 + 1.0).log10() - seed_med).abs();
+                    if gap > 2.0 {
+                        popularity_penalty = -((gap - 2.0) * 0.75).min(1.5);
+                    }
+                }
+            }
             let jitter = if is_v3 {
                 0.0
             } else {
@@ -1810,5 +2042,244 @@ mod tests {
             vec![3, 5, 4, 2, 6, 8]
         );
         assert!((legacy[0].breakdown.artist_boost - 6.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detect_track_script_matches_ts_parity() {
+        assert_eq!(
+            detect_track_script("Дико например", "PHARAOH"),
+            TrackScript::Cyrillic
+        );
+        assert_eq!(detect_track_script("1999", "PHARAOH"), TrackScript::Latin);
+        assert_eq!(detect_track_script("???", "Кино"), TrackScript::Cyrillic);
+        assert_eq!(detect_track_script("2026", "123"), TrackScript::Mixed);
+        assert_eq!(
+            detect_track_script("Ночь (Remix)", "Artist"),
+            TrackScript::Mixed
+        );
+        assert_eq!(
+            detect_track_script("Очень длинное русское название x", "PHARAOH"),
+            TrackScript::Cyrillic
+        );
+        assert_eq!(
+            detect_track_script("東京ナイト", "Artist"),
+            TrackScript::Cjk
+        );
+        assert_eq!(detect_track_script("밤편지", "IU"), TrackScript::Cjk);
+        assert_eq!(detect_track_script("Ελλάδα", "Artist"), TrackScript::Mixed);
+    }
+
+    #[test]
+    fn v3_script_popularity_and_outlier_gate_match_ts_parity() {
+        let with_full_meta =
+            |id: u64, artist: &str, title: &str, genre: &str, tags: &[&str], plays: Option<u64>| {
+                let mut t = make_track(id, artist, title);
+                t.genre = Some(genre.to_string());
+                if !tags.is_empty() {
+                    t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+                }
+                t.plays = plays;
+                t
+            };
+
+        let cyr_seed1 = with_full_meta(
+            100,
+            "PHARAOH",
+            "Дико например",
+            "Trap",
+            &["cloud"],
+            Some(1_000_000),
+        );
+        let cyr_seed2 = with_full_meta(
+            101,
+            "Скриптонит",
+            "Положение",
+            "Hip-Hop",
+            &[],
+            Some(1_000_000),
+        );
+        let cyr_seed3 = with_full_meta(102, "Платина", "Бэнтли", "Rap", &[], Some(0));
+        let mixed_seed = with_full_meta(103, "Mixed", "Ночь Remix", "Trap", &[], None);
+        let lat_seed = with_full_meta(104, "Travis", "Sicko Mode", "Trap", &[], Some(1_000_000));
+
+        let fillers: Vec<Track> = (0..20)
+            .map(|i| {
+                with_full_meta(
+                    200 + i,
+                    &format!("СидАртист {i}"),
+                    &format!("Русский трек {i}"),
+                    "Trap",
+                    &[],
+                    Some(500_000),
+                )
+            })
+            .collect();
+
+        let latin_artist_rus_title = with_full_meta(
+            301,
+            "BOULEVARD DEPO",
+            "Белый шум",
+            "Other",
+            &[],
+            Some(500_000),
+        );
+        let mixed_title =
+            with_full_meta(302, "Artist M", "Трек Remix", "Other", &[], Some(500_000));
+        let latin_outlier = with_full_meta(
+            303,
+            "English Band",
+            "Pure English",
+            "Other",
+            &[],
+            Some(500_000),
+        );
+        let latin_genre_match =
+            with_full_meta(304, "US Rapper", "Trap Anthem", "Phonk", &[], Some(500_000));
+        let latin_tag_match = with_full_meta(
+            305,
+            "US Cloud",
+            "Cloud Nine",
+            "Other",
+            &["cloud"],
+            Some(500_000),
+        );
+        let obscure_rus = with_full_meta(306, "Ноунейм", "Редкий трек", "Trap", &[], Some(10));
+        let mid_rus = with_full_meta(307, "Андер", "Средний трек", "Trap", &[], Some(1_000));
+
+        let mut list = fillers;
+        list.push(latin_artist_rus_title);
+        list.push(mixed_title);
+        list.push(latin_outlier);
+        list.push(latin_genre_match);
+        list.push(latin_tag_match);
+        list.push(obscure_rus);
+        list.push(mid_rus);
+
+        // Case A: 3 Cyrillic + 1 mixed -> 100% non-mixed Cyrillic (>= 70%).
+        let res_strict = rank_autopilot_candidates_detailed(
+            &[list.clone()],
+            &RankAutopilotOptions {
+                seed_tracks: vec![
+                    cyr_seed1.clone(),
+                    cyr_seed2.clone(),
+                    cyr_seed3.clone(),
+                    mixed_seed,
+                ],
+                temperature: Some(0.0),
+                limit: 30,
+                ..Default::default()
+            },
+        );
+        let strict_ids: Vec<u64> = res_strict.iter().map(|r| r.track.id).collect();
+        assert!(strict_ids.contains(&301));
+        assert!(strict_ids.contains(&302));
+        assert!(!strict_ids.contains(&303));
+        assert!(strict_ids.contains(&304));
+        assert!(strict_ids.contains(&305));
+
+        assert_eq!(
+            res_strict
+                .iter()
+                .find(|r| r.track.id == 301)
+                .unwrap()
+                .breakdown
+                .script_penalty,
+            0.0
+        );
+        assert_eq!(
+            res_strict
+                .iter()
+                .find(|r| r.track.id == 302)
+                .unwrap()
+                .breakdown
+                .script_penalty,
+            0.0
+        );
+        assert_eq!(
+            res_strict
+                .iter()
+                .find(|r| r.track.id == 304)
+                .unwrap()
+                .breakdown
+                .script_penalty,
+            -1.5
+        );
+        assert_eq!(
+            res_strict
+                .iter()
+                .find(|r| r.track.id == 305)
+                .unwrap()
+                .breakdown
+                .script_penalty,
+            -1.5
+        );
+
+        let obscure_bd = res_strict
+            .iter()
+            .find(|r| r.track.id == 306)
+            .unwrap()
+            .breakdown;
+        assert_eq!(obscure_bd.popularity_penalty, -1.5);
+        let mid_bd = res_strict
+            .iter()
+            .find(|r| r.track.id == 307)
+            .unwrap()
+            .breakdown;
+        let expected_mid_gap = (1_001.0_f64.log10() - 1_000_001.0_f64.log10()).abs();
+        assert!((mid_bd.popularity_penalty - -(expected_mid_gap - 2.0) * 0.75).abs() < 1e-9);
+
+        // Case B: 2 Cyrillic + 1 Latin -> 66.7% < 70%, no script mismatch or outlier cut.
+        let res_under70 = rank_autopilot_candidates_detailed(
+            &[list.clone()],
+            &RankAutopilotOptions {
+                seed_tracks: vec![cyr_seed1.clone(), cyr_seed2.clone(), lat_seed],
+                temperature: Some(0.0),
+                limit: 30,
+                ..Default::default()
+            },
+        );
+        let under70_outlier = res_under70.iter().find(|r| r.track.id == 303).unwrap();
+        assert_eq!(under70_outlier.breakdown.script_penalty, 0.0);
+
+        // Case C: Non-empty fallback when ALL candidates are outliers.
+        let all_outliers: Vec<Track> = (0..22)
+            .map(|i| {
+                with_full_meta(
+                    400 + i,
+                    &format!("English {i}"),
+                    &format!("English Song {i}"),
+                    "Other",
+                    &[],
+                    Some(500_000),
+                )
+            })
+            .collect();
+        let res_fallback = rank_autopilot_candidates_detailed(
+            &[all_outliers],
+            &RankAutopilotOptions {
+                seed_tracks: vec![cyr_seed1.clone(), cyr_seed2.clone(), cyr_seed3.clone()],
+                temperature: Some(0.0),
+                limit: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_fallback.len(), 5);
+        assert_eq!(res_fallback[0].breakdown.script_penalty, -1.5);
+
+        // Case D: V2 preserves zero script/popularity penalties and skips outlier gate.
+        let res_v2 = rank_autopilot_candidates_detailed_with(
+            &[list],
+            &RankAutopilotOptions {
+                seed_tracks: vec![cyr_seed1, cyr_seed2, cyr_seed3],
+                scoring_version: AutopilotScoringVersion::V2,
+                limit: 30,
+                ..Default::default()
+            },
+            primary_artist_key,
+            || 0.0,
+        );
+        let v2_outlier = res_v2.iter().find(|r| r.track.id == 303).unwrap();
+        assert_eq!(v2_outlier.breakdown.script_penalty, 0.0);
+        assert_eq!(v2_outlier.breakdown.popularity_penalty, 0.0);
     }
 }

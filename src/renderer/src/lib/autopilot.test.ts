@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { Playability, Track } from "../../../shared/types.ts";
 import {
   classifyGenreFamily,
+  detectTrackScript,
   rankAutopilotCandidates,
   rankAutopilotCandidatesDetailed,
 } from "./autopilot.ts";
@@ -286,4 +287,127 @@ test("v3 golden parity vectors: deterministic softmax sampling, capped artist bo
     [3, 5, 4, 2, 6, 8],
   );
   assert.ok(Math.abs(legacy[0]!.breakdown.artistBoost - 6.6) < 1e-9);
+});
+
+test("detectTrackScript inspects title first, falls back to artist only without title letters, and marks >=25% two scripts mixed", () => {
+  assert.equal(detectTrackScript("Дико например", "PHARAOH"), "cyrillic");
+  assert.equal(detectTrackScript("1999", "PHARAOH"), "latin");
+  assert.equal(detectTrackScript("???", "Кино"), "cyrillic");
+  assert.equal(detectTrackScript("2026", "123"), "mixed");
+  assert.equal(detectTrackScript("Ночь (Remix)", "Artist"), "mixed");
+  assert.equal(detectTrackScript("Очень длинное русское название x", "PHARAOH"), "cyrillic");
+  assert.equal(detectTrackScript("東京ナイト", "Artist"), "cjk");
+  assert.equal(detectTrackScript("밤편지", "IU"), "cjk");
+  assert.equal(detectTrackScript("Ελλάδα", "Artist"), "mixed");
+});
+
+test("v3 script mismatch, >=70% non-mixed seed rule, popularity gap penalty, and outlier hard gate parity", () => {
+  const cyrSeed1 = makeTrack(100, "PHARAOH", "Дико например", { genre: "Trap", tags: ["cloud"], plays: 1_000_000 });
+  const cyrSeed2 = makeTrack(101, "Скриптонит", "Положение", { genre: "Hip-Hop", plays: 1_000_000 });
+  const cyrSeed3 = makeTrack(102, "Платина", "Бэнтли", { genre: "Rap", plays: 0 });
+  const mixedSeed = makeTrack(103, "Mixed", "Ночь Remix", { genre: "Trap", plays: null });
+  const latSeed = makeTrack(104, "Travis", "Sicko Mode", { genre: "Trap", plays: 1_000_000 });
+
+  const fillers = Array.from({ length: 20 }, (_, i) =>
+    makeTrack(200 + i, `СидАртист ${i}`, `Русский трек ${i}`, { genre: "Trap", plays: 500_000 }),
+  );
+  // Rank 20+: Latin artist + Russian title -> title is cyrillic, must NOT get penalized or cut.
+  const latinArtistRusTitle = makeTrack(301, "BOULEVARD DEPO", "Белый шум", { genre: "Other", plays: 500_000 });
+  // Rank 21+: mixed title -> strictly neutral, must NOT get penalized or cut.
+  const mixedTitle = makeTrack(302, "Artist M", "Трек Remix", { genre: "Other", plays: 500_000 });
+  // Rank 22+: single-seed Latin outlier with no genre/tag match -> MUST be cut when >=70% non-mixed seeds are Cyrillic.
+  const latinOutlier = makeTrack(303, "English Band", "Pure English", { genre: "Other", plays: 500_000 });
+  // Rank 23+: single-seed Latin with genre-family match -> NOT cut by outlier gate, gets -1.5 scriptPenalty.
+  const latinGenreMatch = makeTrack(304, "US Rapper", "Trap Anthem", { genre: "Phonk", plays: 500_000 });
+  // Rank 24+: single-seed Latin with tag match -> NOT cut by outlier gate, gets -1.5 scriptPenalty.
+  const latinTagMatch = makeTrack(305, "US Cloud", "Cloud Nine", { genre: "Other", tags: ["cloud"], plays: 500_000 });
+  // Rank 25+: Cyrillic with massive popularity gap (plays=10 vs median 1_000_000) -> popularityPenalty = -1.5.
+  const obscureRus = makeTrack(306, "Ноунейм", "Редкий трек", { genre: "Trap", plays: 10 });
+  // Rank 26+: Cyrillic with moderate popularity gap (plays=1_000, gap ~ 3.0) -> popularityPenalty ~ -0.75.
+  const midRus = makeTrack(307, "Андер", "Средний трек", { genre: "Trap", plays: 1_000 });
+
+  const list = [
+    ...fillers,
+    latinArtistRusTitle,
+    mixedTitle,
+    latinOutlier,
+    latinGenreMatch,
+    latinTagMatch,
+    obscureRus,
+    midRus,
+  ];
+
+  // Case A: 3 Cyrillic + 1 mixed -> 3/3 = 100% of non-mixed seeds are Cyrillic (>= 70%).
+  const resStrict = rankAutopilotCandidatesDetailed([list], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [cyrSeed1, cyrSeed2, cyrSeed3, mixedSeed],
+    temperature: 0,
+    limit: 30,
+  });
+  const strictIds = resStrict.map((r) => r.track.id);
+  assert.equal(strictIds.includes(301), true);
+  assert.equal(strictIds.includes(302), true);
+  assert.equal(strictIds.includes(303), false);
+  assert.equal(strictIds.includes(304), true);
+  assert.equal(strictIds.includes(305), true);
+
+  assert.equal(resStrict.find((r) => r.track.id === 301)!.breakdown.scriptPenalty, 0);
+  assert.equal(resStrict.find((r) => r.track.id === 302)!.breakdown.scriptPenalty, 0);
+  assert.equal(resStrict.find((r) => r.track.id === 304)!.breakdown.scriptPenalty, -1.5);
+  assert.equal(resStrict.find((r) => r.track.id === 305)!.breakdown.scriptPenalty, -1.5);
+
+  const obscureBreakdown = resStrict.find((r) => r.track.id === 306)!.breakdown;
+  assert.equal(obscureBreakdown.popularityPenalty, -1.5);
+  const midBreakdown = resStrict.find((r) => r.track.id === 307)!.breakdown;
+  const expectedMidGap = Math.abs(Math.log10(1_001) - Math.log10(1_000_001));
+  assert.ok(Math.abs(midBreakdown.popularityPenalty - -(expectedMidGap - 2.0) * 0.75) < 1e-9);
+
+  // Case B: 2 Cyrillic + 1 Latin -> 2/3 = 66.7% < 70% -> NO dominant script, so latinOutlier is NOT cut and scriptPenalty is 0.
+  const resUnder70 = rankAutopilotCandidatesDetailed([list], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [cyrSeed1, cyrSeed2, latSeed],
+    temperature: 0,
+    limit: 30,
+  });
+  const under70Outlier = resUnder70.find((r) => r.track.id === 303);
+  assert.ok(under70Outlier);
+  assert.equal(under70Outlier.breakdown.scriptPenalty, 0);
+
+  // Case C: Non-empty fallback when ALL candidates are outliers -> outlier gate does not empty the pool.
+  const allOutliers = Array.from({ length: 22 }, (_, i) =>
+    makeTrack(400 + i, `English ${i}`, `English Song ${i}`, { genre: "Other", plays: 500_000 }),
+  );
+  const resFallback = rankAutopilotCandidatesDetailed([allOutliers], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [cyrSeed1, cyrSeed2, cyrSeed3],
+    temperature: 0,
+    limit: 5,
+  });
+  assert.equal(resFallback.length, 5);
+  assert.equal(resFallback[0]!.breakdown.scriptPenalty, -1.5);
+
+  // Case D: v2 legacy scoring keeps scriptPenalty = 0, popularityPenalty = 0, and skips outlier gate.
+  const resV2 = rankAutopilotCandidatesDetailed([list], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [cyrSeed1, cyrSeed2, cyrSeed3],
+    scoringVersion: "v2",
+    rng: () => 0,
+    limit: 30,
+  });
+  const v2Outlier = resV2.find((r) => r.track.id === 303);
+  assert.ok(v2Outlier);
+  assert.equal(v2Outlier.breakdown.scriptPenalty, 0);
+  assert.equal(v2Outlier.breakdown.popularityPenalty, 0);
 });
