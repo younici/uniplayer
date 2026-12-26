@@ -975,6 +975,10 @@ pub struct RankAutopilotOptions {
     pub tail_artists: Vec<String>,
     /// Artist keys penalized for early skips in this session.
     pub skipped_artists: HashMap<String, f64>,
+    /// Genre families gently penalized after fast skips or dislikes in the current session.
+    pub penalized_genre_families: HashMap<String, f64>,
+    /// Tags gently penalized after fast skips or dislikes in the current session.
+    pub penalized_tags: HashMap<String, f64>,
     /// Duration of the session anchor track in milliseconds.
     pub anchor_duration_ms: Option<u64>,
     /// When `true`, derivative/altered edits are allowed as candidates.
@@ -1025,6 +1029,8 @@ impl Default for RankAutopilotOptions {
             recent_title_keys: HashSet::new(),
             tail_artists: Vec::new(),
             skipped_artists: HashMap::new(),
+            penalized_genre_families: HashMap::new(),
+            penalized_tags: HashMap::new(),
             anchor_duration_ms: None,
             anchor_altered: false,
             limit: 8,
@@ -1528,6 +1534,18 @@ where
     } else {
         None
     };
+    let mut penalized_tags: HashMap<String, f64> = HashMap::new();
+    if is_v3 {
+        for (raw_tag, &w) in &opts.penalized_tags {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            let norm = collapse_words(&strip_diacritics(raw_tag));
+            if !norm.is_empty() {
+                *penalized_tags.entry(norm).or_insert(0.0) += w;
+            }
+        }
+    }
 
     let count_tag_matches = |track: &Track| -> usize {
         if seed_tags.is_empty() {
@@ -1632,12 +1650,34 @@ where
                     if seed_families.contains(&fam) {
                         genre_tag_score += 0.8;
                     }
+                    if let Some(&w) = opts.penalized_genre_families.get(fam.as_str()) {
+                        if w.is_finite() && w > 0.0 {
+                            genre_tag_score -= (w * 0.6).min(1.5);
+                        }
+                    }
                 }
                 if !cand_genre.is_empty()
                     && !seed_is_spoken
                     && spoken_genre_re().is_some_and(|re| re.is_match(&cand_genre))
                 {
                     genre_tag_score -= 2.0;
+                }
+                if !penalized_tags.is_empty() {
+                    if let Some(tags) = &track.tags {
+                        let mut seen_penalized: HashSet<String> = HashSet::new();
+                        let mut sum_w = 0.0;
+                        for tag in tags {
+                            let norm = collapse_words(&strip_diacritics(tag));
+                            if !norm.is_empty() && seen_penalized.insert(norm.clone()) {
+                                if let Some(&w) = penalized_tags.get(&norm) {
+                                    sum_w += w;
+                                }
+                            }
+                        }
+                        if sum_w > 0.0 {
+                            genre_tag_score -= (sum_w * 0.35).min(1.0);
+                        }
+                    }
                 }
             } else if !cand_genre.is_empty() {
                 if seed_genres.contains(&cand_genre) {
@@ -2881,5 +2921,67 @@ mod tests {
         );
         assert_eq!(nan_rng[0].track.id, 2);
         assert!(nan_rng[1].breakdown.total.is_finite());
+    }
+
+    #[test]
+    fn step24_penalized_genre_families_and_tags_match_ts_parity() {
+        let mut seed = make_track(100, "Seed", "Seed Song");
+        seed.genre = Some("Trap".to_string());
+        seed.tags = Some(vec!["dark".to_string()]);
+
+        let mut trap_track = make_track(1, "Artist A", "Trap Track");
+        trap_track.genre = Some("Phonk".to_string());
+        trap_track.tags = Some(vec!["Dark".to_string(), "808".to_string()]);
+
+        let mut house_track = make_track(2, "Artist B", "House Track");
+        house_track.genre = Some("Deep House".to_string());
+        house_track.tags = Some(vec!["groove".to_string()]);
+
+        let mut penalized_fams = HashMap::new();
+        penalized_fams.insert("hiphop".to_string(), 2.0);
+        let mut penalized_tags = HashMap::new();
+        penalized_tags.insert("Dark".to_string(), 1.5);
+        penalized_tags.insert("808".to_string(), 0.5);
+
+        let penalized = rank_autopilot_candidates_detailed(
+            &[vec![trap_track.clone(), house_track]],
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed.clone()],
+                penalized_genre_families: penalized_fams,
+                penalized_tags,
+                temperature: Some(0.0),
+                limit: 2,
+                ..Default::default()
+            },
+        );
+        let trap_bd = penalized
+            .iter()
+            .find(|r| r.track.id == 1)
+            .unwrap()
+            .breakdown;
+        let house_bd = penalized
+            .iter()
+            .find(|r| r.track.id == 2)
+            .unwrap()
+            .breakdown;
+        assert!((trap_bd.genre_tag - -0.8).abs() < 1e-9);
+        assert_eq!(house_bd.genre_tag, 0.0);
+
+        let mut capped_fams = HashMap::new();
+        capped_fams.insert("hiphop".to_string(), 10.0);
+        let mut capped_tags = HashMap::new();
+        capped_tags.insert("dark".to_string(), 10.0);
+        let capped = rank_autopilot_candidates_detailed(
+            &[vec![trap_track]],
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed],
+                penalized_genre_families: capped_fams,
+                penalized_tags: capped_tags,
+                temperature: Some(0.0),
+                limit: 1,
+                ..Default::default()
+            },
+        );
+        assert!((capped[0].breakdown.genre_tag - -1.4).abs() < 1e-9);
     }
 }

@@ -40,6 +40,8 @@ export interface AutopilotSignals {
   boostedArtists: Map<string, number>;
   rejectedIds: Set<number>;
   seedMultipliers?: Map<number, number>;
+  penalizedGenreFamilies?: Map<string, number>;
+  penalizedTags?: Map<string, number>;
   autopilotEnabled: boolean;
   autopilotMode: AutopilotMode;
 }
@@ -51,6 +53,8 @@ export interface RankCandidatesOptions {
   tailArtists: string[];
   skippedArtists: Map<string, number>;
   boostedArtists?: Map<string, number>;
+  penalizedGenreFamilies?: Map<string, number>;
+  penalizedTags?: Map<string, number>;
   keyOf?: (track: Track) => string;
   seedIds?: number[];
   seedWeights?: number[];
@@ -67,6 +71,7 @@ export interface RankCandidatesOptions {
   preferFullPlayable?: boolean;
   maxPerArtist?: number;
   cooldownWindow?: number;
+  limit?: number;
 }
 
 /** Detailed pick metadata passed to telemetry when Autopilot selects candidates. */
@@ -89,6 +94,7 @@ export interface RankedAutopilotCandidate {
 /** Dependencies injected by `player.ts` (or unit tests) to keep this module pure and runtime-agnostic. */
 export interface TopUpDeps {
   ahead: number;
+  aheadAuto?: number;
   fill: number;
   anchorStaleAfter: number;
   retryDelaysMs?: number[];
@@ -178,6 +184,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
   let retryTimer: number | null = null;
   let retryNonce = 0;
   const retryDelays = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const aheadAuto = deps.aheadAuto ?? deps.ahead;
   const warn = deps.warn ?? ((...args: unknown[]) => console.warn(...args));
   const debug = deps.debug ?? ((...args: unknown[]) => console.debug(...args));
 
@@ -208,6 +215,16 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
     return fresh.length;
   };
 
+  const effectiveAhead = () => {
+    const s = deps.getState();
+    const hasCursor = s.source.kind !== "static" && s.source.kind !== "station" && !!s.source.cursor;
+    const inOrNearAutopilot =
+      s.autoFrom >= 0 ||
+      s.source.kind === "station" ||
+      (s.pending.length === 0 && !hasCursor && nonstopAllowed());
+    return inOrNearAutopilot ? aheadAuto : deps.ahead;
+  };
+
   async function topUp(force = false): Promise<TopUpOutcome> {
     if (deps.isRemote()) {
       const outcome: TopUpOutcome = { kind: "stopped", reason: "remote" };
@@ -223,7 +240,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
         return outcome;
       }
     }
-    if (!force && deps.getState().queue.length - deps.getState().index > deps.ahead) {
+    if (!force && deps.getState().queue.length - deps.getState().index > effectiveAhead()) {
       const outcome: TopUpOutcome = lastAwaited ?? { kind: "filled" };
       lastTopUpOutcome = outcome;
       return outcome;
@@ -234,7 +251,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
       try {
         let idle = 0;
         let appendedAny = false;
-        for (let guard = 0; guard < 20 && deps.getState().queue.length - deps.getState().index <= deps.ahead; guard++) {
+        for (let guard = 0; guard < 20 && deps.getState().queue.length - deps.getState().index <= effectiveAhead(); guard++) {
           const s = deps.getState();
           const prevPendingLen = s.pending.length;
           const prevCursor = s.source.kind !== "static" && s.source.kind !== "station" ? s.source.cursor : null;
@@ -375,6 +392,8 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             tailArtists,
             skippedArtists: sig.skippedArtists,
             boostedArtists: sig.boostedArtists,
+            penalizedGenreFamilies: sig.penalizedGenreFamilies,
+            penalizedTags: sig.penalizedTags,
             keyOf: deps.primaryArtistKey,
             seedIds: seedTracks.map((t) => t.id),
             seedWeights,
@@ -389,6 +408,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             anchorAltered: anchorForRules ? deps.isAlteredVersion(anchorForRules.title) : false,
             preferFullPlayable: true,
             maxPerArtist: 1,
+            limit: 4,
           };
 
           const runRank = (lists: Track[][], opts: RankCandidatesOptions): RankedAutopilotCandidate[] => {
@@ -517,7 +537,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
                 const artistPage = await deps.fetchUserTracks(reserveSeed.user.id, null);
                 if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
                 detailedPicks = filterReserve(artistPage.items)
-                  .slice(0, 8)
+                  .slice(0, 4)
                   .map((track) => ({
                     track,
                     seedIds: [reserveSeed.id],
@@ -534,7 +554,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
                 if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
                 detailedPicks = deps
                   .shuffled(filterReserve(likesPage.items))
-                  .slice(0, 8)
+                  .slice(0, 4)
                   .map((track) => ({
                     track,
                     seedIds: [],
@@ -552,11 +572,13 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           const added = append(picks);
           if (added > 0) {
             appendedAny = true;
-            deps.onAutopilotPicked?.(
-              detailedPicks
-                .filter((item) => deps.playable(item.track))
-                .map((item) => ({ ...item, scoringVersion })),
-            );
+            if (fallbackStage !== "stage3") {
+              deps.onAutopilotPicked?.(
+                detailedPicks
+                  .filter((item) => deps.playable(item.track))
+                  .map((item) => ({ ...item, scoringVersion })),
+              );
+            }
           }
           if (deps.isDev) {
             debug("[autopilot]", {
@@ -584,7 +606,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
         const hasCursor =
           finalState.source.kind !== "static" && finalState.source.kind !== "station" && !!finalState.source.cursor;
         if (
-          finalState.queue.length - finalState.index <= deps.ahead &&
+          finalState.queue.length - finalState.index <= effectiveAhead() &&
           (finalState.pending.length > 0 || hasCursor || (!appendedAny && nonstopAllowed()))
         ) {
           return { kind: "failed", reason: "guardExhausted" };

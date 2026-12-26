@@ -645,3 +645,69 @@ test("topUp sets isFirstBatch true when autoFrom < 0 and false on subsequent aut
   // First iteration saw autoFrom < 0 (true); subsequent iterations after autoFrom=1 saw autoFrom >= 0 (false).
   assert.deepEqual(firstFlags, [true, false, false]);
 });
+
+test("Step 2.4: aheadAuto=5 triggers early refill in autopilot zone, requests batch limit 4, and skips Stage 3 telemetry", async () => {
+  // 1. Normal list playback with 4 tracks ahead does NOT refill when ahead=3 and aheadAuto=5.
+  let pageCalls = 0;
+  const normalList = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchPage: async () => {
+        pageCalls++;
+        return { items: [makeTrack(900)], next: null };
+      },
+    },
+    {
+      queue: [1, 2, 3, 4, 5].map((id) => makeTrack(id)),
+      index: 0, // 4 tracks ahead (> ahead=3)
+      source: { kind: "playlist", playlistId: 1, cursor: "next-cursor" },
+      autoFrom: -1,
+    },
+  );
+  await normalList.controller.topUp(false);
+  assert.equal(pageCalls, 0);
+
+  // 2. Autopilot zone (or approaching autopilot end with aheadAuto=5) refills when <= 5 ahead and requests limit 4.
+  const requestedLimits: Array<number | undefined> = [];
+  const autoQueue = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchRelated: async () => [makeTrack(801), makeTrack(802), makeTrack(803), makeTrack(804), makeTrack(805)],
+      rankAutopilotCandidates: (lists, opts) => {
+        requestedLimits.push(opts.limit);
+        return rankAutopilotCandidates(lists, opts);
+      },
+    },
+    {
+      queue: [1, 2, 3, 4, 5].map((id) => makeTrack(id)),
+      index: 0, // 4 tracks ahead (<= aheadAuto=5)
+      autoFrom: 2,
+    },
+  );
+  const autoOutcome = await autoQueue.controller.topUp(false);
+  assert.deepEqual(autoOutcome, { kind: "filled" });
+  assert.deepEqual(requestedLimits, [4]);
+  assert.equal(autoQueue.state.queue.length, 9);
+
+  // 3. Stage 3 emergency reserve fallback skips onAutopilotPicked telemetry callback.
+  const telemetryBatches: unknown[] = [];
+  const stage3 = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchRelated: async () => [],
+      fetchUserTracks: async () => ({
+        items: [makeTrack(601), makeTrack(602), makeTrack(603), makeTrack(604), makeTrack(605)],
+        next: null,
+      }),
+      onAutopilotPicked: (picks) => telemetryBatches.push(picks),
+    },
+    { queue: [makeTrack(1, "Seed Artist", "Seed Song", 10)], index: 0 },
+  );
+  const s3Out = await stage3.controller.topUp(true);
+  assert.deepEqual(s3Out, { kind: "filled" });
+  assert.equal(stage3.state.queue.length, 6); // 1 seed + 5 reserve tracks to clear aheadAuto=5
+  assert.equal(telemetryBatches.length, 0);
+});

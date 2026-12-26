@@ -6,14 +6,14 @@ import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
 import { useT, numberLocale } from "@/i18n";
-import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
-import { getAutopilotScoringVersion } from "@/lib/autopilot-telemetry";
+import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, primaryArtistKey, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
+import { getAutopilotScoringVersion, recordAutopilotPick } from "@/lib/autopilot-telemetry";
 import { useVisibleTracks } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { useAuth } from "@/state/auth";
 import { useLikes } from "@/state/likes";
 import { useNav } from "@/state/nav";
-import { canPlay, player, useCurrentTrack } from "@/state/player";
+import { canPlay, player, recordAutopilotProvenance, useCurrentTrack } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
 import Login from "./Login";
@@ -58,8 +58,9 @@ export async function startStation(seed: Track) {
     (autopilotRejected ?? []).filter((e) => e.at >= cutoff).map((e) => e.id),
   );
   const candidates = related.filter(canPlay);
-  const picks = candidates.length
-    ? rankAutopilotCandidates([candidates], {
+  const scoringVersion = getAutopilotScoringVersion();
+  const detailedPicks = candidates.length
+    ? rankAutopilotCandidatesDetailed([candidates], {
         recentIds,
         recentTitleKeys,
         tailArtists: [primaryArtistKey(seed)],
@@ -69,7 +70,7 @@ export async function startStation(seed: Track) {
         familiarArtists,
         rejectedIds,
         mode: prefs.autopilotMode,
-        scoringVersion: getAutopilotScoringVersion(),
+        scoringVersion,
         isFirstBatch: true,
         anchorDurationMs: seed.durationMs,
         anchorAltered: isAlteredVersion(seed.title),
@@ -79,7 +80,20 @@ export async function startStation(seed: Track) {
         limit: 12,
       })
     : [];
+  const picks = detailedPicks.map((item) => item.track);
   player.playFrom([seed, ...picks], 0, { kind: "station", seedId: seed.id }, { autoFrom: picks.length ? 1 : -1 });
+  if (detailedPicks.length) {
+    recordAutopilotProvenance(detailedPicks);
+    for (const pick of detailedPicks) {
+      recordAutopilotPick({
+        trackId: pick.track.id,
+        scoringVersion,
+        seedIds: pick.seedIds,
+        genreFamily: pick.genreFamily,
+        breakdown: pick.breakdown,
+      });
+    }
+  }
 }
 
 /** Stations: endless music from a track (the one playing, or one played lately). */

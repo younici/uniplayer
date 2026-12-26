@@ -576,3 +576,44 @@ test("Step 2.3: smooth anchor decay, station pinning, profile+fresh mix, 0.75x a
   assert.equal(Number.isFinite(nanRng[1]!.breakdown.total), true);
   assert.equal(nanRng[1]!.breakdown.engagement, 0);
 });
+
+test("Step 2.4: penalizedGenreFamilies and penalizedTags reduce v3 genreTag score predictably", () => {
+  const seed = makeTrack(100, "Seed", "Seed Song", { genre: "Trap", tags: ["dark"] });
+  const trapTrack = makeTrack(1, "Artist A", "Trap Track", { genre: "Phonk", tags: ["Dark", "808"] });
+  const houseTrack = makeTrack(2, "Artist B", "House Track", { genre: "Deep House", tags: ["groove"] });
+
+  const penalized = rankAutopilotCandidatesDetailed([[trapTrack, houseTrack]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seed],
+    penalizedGenreFamilies: new Map([["hiphop", 2.0]]), // -min(1.5, 2.0 * 0.6) = -1.2
+    penalizedTags: new Map([
+      ["Dark", 1.5],
+      ["808", 0.5],
+    ]), // sumW = 2.0 -> -min(1.0, 2.0 * 0.35) = -0.7
+    temperature: 0,
+    limit: 2,
+  });
+  const trapBd = penalized.find((r) => r.track.id === 1)!.breakdown;
+  const houseBd = penalized.find((r) => r.track.id === 2)!.breakdown;
+  // Trap track had +0.8 (family) + 0.3 (tag match) = +1.1, minus 1.2 (fam penalty) - 0.7 (tag penalty) = -0.8.
+  assert.ok(Math.abs(trapBd.genreTag - -0.8) < 1e-9);
+  assert.equal(houseBd.genreTag, 0);
+
+  // Capping check: huge penalties cap at -1.5 (genre family) and -1.0 (tags).
+  const capped = rankAutopilotCandidatesDetailed([[trapTrack]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seed],
+    penalizedGenreFamilies: new Map([["hiphop", 10.0]]),
+    penalizedTags: new Map([["dark", 10.0]]),
+    temperature: 0,
+    limit: 1,
+  });
+  // +1.1 - 1.5 - 1.0 = -1.4
+  assert.ok(Math.abs(capped[0]!.breakdown.genreTag - -1.4) < 1e-9);
+});

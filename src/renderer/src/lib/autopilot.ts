@@ -225,6 +225,23 @@ const collapseWords = (value: string): string =>
     .trim();
 
 /**
+ * Normalizes and deduplicates raw SoundCloud tags using the same collapsing rules as candidate scoring.
+ */
+export function normalizeAutopilotTags(tags?: string[]): string[] {
+  if (!tags || tags.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tag of tags) {
+    const norm = collapseWords(stripDiacritics(tag));
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+/**
  * Classifies a free-text SoundCloud genre string into a canonical genre family, returning `null`
  * for empty, `"Other"`, `"None"`, `"Unknown"`, spoken, or unrecognized labels so they stay neutral.
  */
@@ -529,6 +546,8 @@ export interface RankAutopilotOptions {
   recentTitleKeys: Set<string>;
   tailArtists: string[];
   skippedArtists: Map<string, number>;
+  penalizedGenreFamilies?: Map<string, number>;
+  penalizedTags?: Map<string, number>;
   keyOf?: (track: Track) => string;
   anchorDurationMs?: number;
   anchorAltered?: boolean;
@@ -838,6 +857,14 @@ export function rankAutopilotCandidatesDetailed(
 
   const dominantSeedScript = isV3 ? resolveDominantSeedScript(seedTracks) : null;
   const seedMedianLogPlays = isV3 ? medianSeedLogPlays(seedTracks) : null;
+  const penalizedTags = new Map<string, number>();
+  if (isV3 && opts.penalizedTags) {
+    for (const [rawTag, w] of opts.penalizedTags) {
+      if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) continue;
+      const norm = collapseWords(stripDiacritics(rawTag));
+      if (norm) penalizedTags.set(norm, (penalizedTags.get(norm) ?? 0) + w);
+    }
+  }
 
   const countTagMatches = (track: Track): number => {
     if (seedTags.size === 0 || !track.tags || track.tags.length === 0) return 0;
@@ -906,6 +933,26 @@ export function rankAutopilotCandidatesDetailed(
     if (isV3) {
       if (candFamily && seedFamilies.has(candFamily)) genreTagScore += 0.8;
       if (candGenre && !seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
+      if (candFamily && opts.penalizedGenreFamilies) {
+        const famPenalty = opts.penalizedGenreFamilies.get(candFamily);
+        if (typeof famPenalty === "number" && Number.isFinite(famPenalty) && famPenalty > 0) {
+          genreTagScore -= Math.min(1.5, famPenalty * 0.6);
+        }
+      }
+      if (penalizedTags.size > 0 && track.tags && track.tags.length > 0) {
+        let sumPenalizedTagWeight = 0;
+        const seenPenalized = new Set<string>();
+        for (const tag of track.tags) {
+          const norm = collapseWords(stripDiacritics(tag));
+          if (!norm || seenPenalized.has(norm)) continue;
+          seenPenalized.add(norm);
+          const tagWeight = penalizedTags.get(norm);
+          if (tagWeight !== undefined) sumPenalizedTagWeight += tagWeight;
+        }
+        if (sumPenalizedTagWeight > 0) {
+          genreTagScore -= Math.min(1.0, sumPenalizedTagWeight * 0.35);
+        }
+      }
     } else if (candGenre) {
       if (seedGenres.has(candGenre)) genreTagScore += 1.2;
       if (!seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;

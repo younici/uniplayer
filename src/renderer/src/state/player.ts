@@ -3,7 +3,7 @@ import type { PlayerSnapshot, RepeatMode } from "@shared/ipc";
 import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
-import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
+import { AUTOPILOT_REJECTED_TTL_MS, classifyGenreFamily, isAlteredVersion, normalizeAutopilotTags, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
 import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
@@ -40,6 +40,7 @@ interface PlayerStore {
 const HISTORY_LIMIT = 300;
 const FILL = 20; // tracks fetched from `pending` at a time
 const AHEAD = 3; // keep at least this many tracks queued after the current one
+const AHEAD_AUTO = 5; // earlier lookahead when in or approaching the autopilot zone
 /** Can this track be played (directly, or through another upload that may be found)? */
 export const canPlay = (t: Track | undefined) => playable(t);
 const playable = (t: Track | undefined): boolean =>
@@ -164,13 +165,22 @@ const PROFILE_SAMPLE_COUNT = 5;
 const COMPLETED_MAX = 5;
 const LIKED_SESSION_MAX = 5;
 const ANCHOR_STALE_AFTER = 10;
+const SEED_MULT_MIN = 0.2;
+const SEED_MULT_MAX = 1.6;
+
+interface TrackProvenance {
+  seedIds: number[];
+  genreFamily: string | null;
+  tags: string[];
+}
 
 /** Keeps `autoFrom` pointing at a valid queue index, or -1 when there are no autopilot tracks left. */
 const clampAutoFrom = (autoFrom: number, len: number) => (autoFrom >= 0 && autoFrom < len ? autoFrom : -1);
 
-/** Session signals driving multi-seed autopilot: anchor, context profile, completions, likes, skips, boosts, and rerolls. */
+/** Session signals driving multi-seed autopilot: anchor, context profile, provenance weights, skips, boosts, and rerolls. */
 let anchorTrack: Track | null = null;
 let tracksPlayedSinceStart = 0;
+let consecutiveAutopilotFastSkips = 0;
 const sessionProfile: Track[] = [];
 const completedTracks: Track[] = [];
 const autopilotCompletedTracks: Track[] = [];
@@ -178,7 +188,49 @@ const likedSessionTracks: Track[] = [];
 const skippedArtists = new Map<string, number>();
 const boostedArtists = new Map<string, number>();
 const sessionRerolledIds = new Set<number>();
+const trackProvenance = new Map<number, TrackProvenance>();
+const seedMultipliers = new Map<number, number>();
+const penalizedGenreFamilies = new Map<string, number>();
+const penalizedTags = new Map<string, number>();
 const localSeedCache = new Map<number, Track | null>();
+
+function applySeedMultiplier(seedIds: readonly number[], factor: number) {
+  for (const seedId of seedIds) {
+    const prev = seedMultipliers.get(seedId) ?? 1;
+    const next = Math.min(SEED_MULT_MAX, Math.max(SEED_MULT_MIN, prev * factor));
+    seedMultipliers.set(seedId, next);
+  }
+}
+
+function penalizeAutopilotFeatures(track: Track, genreWeight: number, tagWeight: number) {
+  const prov = trackProvenance.get(track.id);
+  if (prov && prov.seedIds.length > 0) {
+    applySeedMultiplier(prov.seedIds, 0.6);
+  }
+  const family = prov?.genreFamily ?? classifyGenreFamily(track.genre);
+  if (family && genreWeight > 0) {
+    penalizedGenreFamilies.set(family, (penalizedGenreFamilies.get(family) ?? 0) + genreWeight);
+  }
+  const tags = prov?.tags ?? normalizeAutopilotTags(track.tags);
+  if (tagWeight > 0) {
+    for (const tag of tags) {
+      penalizedTags.set(tag, (penalizedTags.get(tag) ?? 0) + tagWeight);
+    }
+  }
+}
+
+/** Records seed/genre/tag provenance for newly picked autopilot tracks so skips and likes adapt session weights. */
+export function recordAutopilotProvenance(
+  picks: readonly { track: Track; seedIds: readonly number[]; genreFamily: string | null }[],
+): void {
+  for (const pick of picks) {
+    trackProvenance.set(pick.track.id, {
+      seedIds: [...pick.seedIds],
+      genreFamily: pick.genreFamily,
+      tags: normalizeAutopilotTags(pick.track.tags),
+    });
+  }
+}
 
 function addToSessionProfile(track: Track | null) {
   if (!track || isLocalTrack(track.id)) return;
@@ -201,6 +253,7 @@ function addToSessionProfile(track: Track | null) {
 function resetSessionSignals(anchor: Track | null, tracks?: Track[], index?: number, source?: QueueSource) {
   anchorTrack = anchor;
   tracksPlayedSinceStart = 0;
+  consecutiveAutopilotFastSkips = 0;
   sessionProfile.length = 0;
   completedTracks.length = 0;
   autopilotCompletedTracks.length = 0;
@@ -208,6 +261,10 @@ function resetSessionSignals(anchor: Track | null, tracks?: Track[], index?: num
   skippedArtists.clear();
   boostedArtists.clear();
   sessionRerolledIds.clear();
+  trackProvenance.clear();
+  seedMultipliers.clear();
+  penalizedGenreFamilies.clear();
+  penalizedTags.clear();
   if (!anchor) return;
   if (!isLocalTrack(anchor.id)) sessionProfile.push(anchor);
   if (tracks && source && source.kind !== "static" && source.kind !== "station") {
@@ -241,6 +298,13 @@ function recordCompleted(track: Track | null, natural: boolean): boolean {
   if (idx >= 0) targetList.splice(idx, 1);
   targetList.push(track);
   if (targetList.length > COMPLETED_MAX) targetList.shift();
+  if (inAutopilot) {
+    consecutiveAutopilotFastSkips = 0;
+    const prov = trackProvenance.get(track.id);
+    if (prov && prov.seedIds.length > 0) {
+      applySeedMultiplier(prov.seedIds, 1.15);
+    }
+  }
   if (!inAutopilot || source.kind === "station") {
     addToSessionProfile(track);
   }
@@ -494,6 +558,7 @@ async function fetchPage(source: TopUpSource): Promise<Page<Track> | null> {
 
 const topUpController = createTopUpController({
   ahead: AHEAD,
+  aheadAuto: AHEAD_AUTO,
   fill: FILL,
   anchorStaleAfter: ANCHOR_STALE_AFTER,
   isDev: import.meta.env.DEV,
@@ -530,6 +595,9 @@ const topUpController = createTopUpController({
       skippedArtists,
       boostedArtists,
       rejectedIds: activeRejectedIds(),
+      seedMultipliers,
+      penalizedGenreFamilies,
+      penalizedTags,
       autopilotEnabled: settingsState.prefs.autopilot,
       autopilotMode: settingsState.prefs.autopilotMode,
     };
@@ -554,6 +622,7 @@ const topUpController = createTopUpController({
   rankAutopilotCandidatesDetailed,
   getAutopilotScoringVersion,
   onAutopilotPicked: (picks) => {
+    recordAutopilotProvenance(picks);
     for (const pick of picks) {
       recordAutopilotPick({
         trackId: pick.track.id,
@@ -629,6 +698,7 @@ engine.bindEngine({
     }
     const endedTrack = currentTrack();
     const { autoFrom, index } = get();
+    consecutiveAutopilotFastSkips = 0;
     if (recordCompleted(endedTrack, true) && endedTrack && autoFrom >= 0 && index >= autoFrom) {
       recordAutopilotOutcome(endedTrack.id, "completed");
     }
@@ -665,6 +735,7 @@ engine.bindEngine({
     if (at < 0) at = queue.findIndex((t) => t.id === track.id);
     if (at < 0) return;
     const prevTrack = queue[index] ?? null;
+    consecutiveAutopilotFastSkips = 0;
     if (recordCompleted(prevTrack, true) && prevTrack && autoFrom >= 0 && index >= autoFrom) {
       recordAutopilotOutcome(prevTrack.id, "completed");
     }
@@ -692,6 +763,17 @@ engine.bindEngine({
 subscribeActivity(() => {
   if (getActivity() !== "hidden" && trackLoadedInEngine) usePosition.setState({ position: engine.currentTime() });
 });
+
+function clearUpcomingAutopilotTail() {
+  const { queue, index, autoFrom } = get();
+  const cut = autoFrom >= 0 ? Math.max(index + 1, autoFrom) : queue.length;
+  rememberRerolled(queue.slice(cut));
+  rebuild++;
+  topUpController.cancelRetry();
+  if (cut === index + 1) engine.clearPrefetch();
+  const nextAutoFrom = autoFrom >= 0 && autoFrom <= index ? autoFrom : -1;
+  set({ queue: queue.slice(0, cut), autoFrom: nextAutoFrom });
+}
 
 function advance(auto: boolean) {
   return topUpController.advance(auto);
@@ -755,6 +837,7 @@ export const player = {
   jumpTo(index: number) {
     if (remote) return;
     if (playable(get().queue[index])) {
+      consecutiveAutopilotFastSkips = 0;
       recordCompleted(currentTrack(), false);
       start(index);
     }
@@ -777,14 +860,31 @@ export const player = {
     const completed = recordCompleted(cur, false);
     if (cur && autoFrom >= 0 && index >= autoFrom) {
       if (pos < 25) {
-        recordRejectedTrack(cur, 1);
+        consecutiveAutopilotFastSkips++;
+        penalizeAutopilotFeatures(cur, 0.5, 0.5);
+        const artistKeyVal = primaryArtistKey(cur);
+        if (artistKeyVal && !isLocalTrack(cur.id)) {
+          skippedArtists.set(artistKeyVal, (skippedArtists.get(artistKeyVal) ?? 0) + 1);
+        }
         recordAutopilotOutcome(cur.id, "skip<25s");
-      } else if (completed) {
-        recordAutopilotOutcome(cur.id, "completed");
+        rememberRerolled([cur]);
+        if (consecutiveAutopilotFastSkips >= 2) {
+          recordRejectedTrack(cur, 0);
+          consecutiveAutopilotFastSkips = 0;
+          clearUpcomingAutopilotTail();
+          void advance(false);
+          return;
+        }
+      } else {
+        consecutiveAutopilotFastSkips = 0;
+        if (completed) recordAutopilotOutcome(cur.id, "completed");
       }
-    } else if (cur && pos < 15 && !isLocalTrack(cur.id)) {
-      const key = primaryArtistKey(cur);
-      if (key) skippedArtists.set(key, (skippedArtists.get(key) ?? 0) + 0.5);
+    } else {
+      consecutiveAutopilotFastSkips = 0;
+      if (cur && pos < 15 && !isLocalTrack(cur.id)) {
+        const key = primaryArtistKey(cur);
+        if (key) skippedArtists.set(key, (skippedArtists.get(key) ?? 0) + 0.5);
+      }
     }
     void advance(false);
   },
@@ -798,6 +898,7 @@ export const player = {
     }
     for (let i = index - 1; i >= 0; i--) {
       if (playable(queue[i])) {
+        consecutiveAutopilotFastSkips = 0;
         recordCompleted(currentTrack(), false);
         return start(i);
       }
@@ -954,8 +1055,11 @@ export const player = {
     const target = queue[queueIndex];
     if (!target) return;
     recordRejectedTrack(target, 2);
+    penalizeAutopilotFeatures(target, 1.0, 0.5);
     recordAutopilotOutcome(target.id, "disliked");
+    consecutiveAutopilotFastSkips = 0;
     if (queueIndex === index) {
+      clearUpcomingAutopilotTail();
       void advance(false);
       return;
     }
@@ -964,18 +1068,12 @@ export const player = {
     const nextIndexVal = queueIndex < index ? index - 1 : index;
     const nextAutoFrom = clampAutoFrom(autoFrom > queueIndex ? autoFrom - 1 : autoFrom, nextQueue.length);
     set({ queue: nextQueue, index: nextIndexVal, autoFrom: nextAutoFrom });
-    if (nextQueue.length - nextIndexVal <= AHEAD) void topUp();
+    void player.refreshAutopilot();
   },
   /** Discards upcoming autopilot tracks for this session and fetches a fresh batch with the current mode and signals. */
   async refreshAutopilot(): Promise<void> {
-    if (remote || !useSettings.getState().prefs.autopilot || get().index < 0) return;
-    const { queue, index, autoFrom } = get();
-    const cut = autoFrom >= 0 ? Math.max(index + 1, autoFrom) : queue.length;
-    rememberRerolled(queue.slice(cut));
-    rebuild++;
-    topUpController.cancelRetry();
-    if (cut === index + 1) engine.clearPrefetch();
-    set({ queue: queue.slice(0, cut), autoFrom: -1 });
+    if (remote || (!useSettings.getState().prefs.autopilot && get().source.kind !== "station") || get().index < 0) return;
+    clearUpcomingAutopilotTail();
     await topUp(true);
   },
   /** Drag in the queue panel: move upcoming item `from` to `to` (queue indexes). */
@@ -1170,12 +1268,19 @@ useLikes.subscribe((s) => {
     const matchIdx = cur?.id === id ? index : queue.findIndex((t) => t.id === id);
     const match = matchIdx >= 0 ? queue[matchIdx] : undefined;
     if (!match) continue;
-    recordAutopilotOutcome(match.id, "liked");
+    const { autoFrom, source } = get();
+    if (autoFrom >= 0 && matchIdx >= autoFrom) {
+      recordAutopilotOutcome(match.id, "liked");
+      consecutiveAutopilotFastSkips = 0;
+      const prov = trackProvenance.get(match.id);
+      if (prov && prov.seedIds.length > 0) {
+        applySeedMultiplier(prov.seedIds, 1.15);
+      }
+    }
     const existingIdx = likedSessionTracks.findIndex((t) => t.id === match.id);
     if (existingIdx >= 0) likedSessionTracks.splice(existingIdx, 1);
     likedSessionTracks.push(match);
     if (likedSessionTracks.length > LIKED_SESSION_MAX) likedSessionTracks.shift();
-    const { autoFrom, source } = get();
     if (source.kind === "station" || autoFrom < 0 || matchIdx < autoFrom) {
       addToSessionProfile(match);
     }
