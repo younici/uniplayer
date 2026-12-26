@@ -32,6 +32,7 @@
         "scope": [
           "$APPCACHE/**",
           "$APPDATA/covers/**",
+          "$APPDATA/local-covers/**",
           "$APPDATA/backgrounds/**"
         ]
       }

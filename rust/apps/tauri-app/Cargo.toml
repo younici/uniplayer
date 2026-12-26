@@ -55,7 +55,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+aes = "0.8"
 aes-gcm = "0.10"
+ring = "0.17"
 base64 = "0.22"
 zeroize = { version = "1", features = ["derive"] }
 uniplayer-audio = { path = "../../crates/uniplayer-audio", features = ["desktop-audio"] }

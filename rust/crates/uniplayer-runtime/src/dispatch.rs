@@ -1052,7 +1052,7 @@ impl UniPlayerRuntime {
 
             "ws:list" => {
                 let sort = parse_ws_sort(args.first());
-                let page = opt_arg::<u32>(args, 1)?.unwrap_or(1);
+                let page = opt_arg::<u32>(args, 1)?.unwrap_or(0);
                 let q = opt_str_arg(args, 2).unwrap_or_default();
                 let mine = opt_arg::<bool>(args, 3)?.unwrap_or(false);
                 ok_json(

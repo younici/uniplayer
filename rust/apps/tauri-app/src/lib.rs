@@ -3,6 +3,8 @@
 mod android_bridge;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod keyring_cipher;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod migration;
 mod platform;
 mod updater;
 
@@ -537,6 +539,13 @@ pub fn run() {
 
             let data_dir = platform_host.paths().data_dir.clone();
 
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let legacy_v3_dir = migration::legacy_v3_data_dir();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(ref legacy_dir) = legacy_v3_dir {
+                migration::migrate_v3_files(legacy_dir, &data_dir);
+            }
+
             #[cfg(target_os = "android")]
             let vault: Arc<dyn SecretVault> = match &android_bridge {
                 Some(bridge) => Arc::new(android_bridge::AndroidKeystoreVault::new(Arc::clone(
@@ -611,8 +620,19 @@ pub fn run() {
 
             let rt_startup = Arc::clone(&runtime);
             let visible_startup = Arc::clone(&window_visible);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let migration_data_dir = data_dir.clone();
             tauri::async_runtime::spawn(async move {
                 rt_startup.start_event_bridges().await;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if let Some(ref legacy_dir) = legacy_v3_dir {
+                    migration::migrate_v3_secrets(
+                        legacy_dir,
+                        &migration_data_dir,
+                        rt_startup.vault.as_ref(),
+                    )
+                    .await;
+                }
                 if let Err(err) = rt_startup.auth.restore().await {
                     tracing::warn!(error = %err, "failed to restore saved SoundCloud auth token");
                 }

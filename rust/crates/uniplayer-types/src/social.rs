@@ -412,20 +412,28 @@ pub struct RoomState {
 #[serde(rename_all = "camelCase")]
 pub struct ThemeLook {
     /// Design preset (`"studio"` or `"og"`).
+    #[serde(default)]
     pub design: Design,
     /// Background mode.
+    #[serde(default)]
     pub bg: BackgroundKind,
     /// Background blur radius in pixels.
+    #[serde(default)]
     pub bg_blur: f64,
     /// Background dimming percentage (`0..=100`).
+    #[serde(default)]
     pub bg_dim: f64,
     /// Background audio reactivity (`0..=100`).
+    #[serde(default)]
     pub bg_react: f64,
     /// Glass panel opacity (`10..=100`).
+    #[serde(default)]
     pub panel_opacity: f64,
     /// Glass panel blur radius in pixels (`0..=60`).
+    #[serde(default)]
     pub panel_blur: f64,
     /// Fixed accent hex color (`"#rrggbb"`), or empty for cover-derived.
+    #[serde(default)]
     pub accent: String,
     /// Optional interface surface hex color (`"#rrggbb"`), or empty for graphite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,18 +452,25 @@ pub struct WsTheme {
     /// Theme display name.
     pub name: String,
     /// Theme description.
+    #[serde(default)]
     pub description: String,
     /// Author display name.
+    #[serde(default)]
     pub author: String,
     /// Total likes.
+    #[serde(default)]
     pub likes: u64,
     /// Total installs.
+    #[serde(default)]
     pub installs: u64,
     /// Publication timestamp (ms since epoch).
+    #[serde(default)]
     pub created: u64,
-    /// Preview image HTTPS URL.
+    /// Preview image data URL (populated client-side after `/v1/themes` listing).
+    #[serde(default)]
     pub preview_url: String,
     /// Background MIME type (e.g. `"image/png"`, `"video/mp4"`), or empty string.
+    #[serde(default)]
     pub background: String,
     /// Whether this device liked the theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,18 +505,25 @@ pub struct WsReported {
     /// Theme display name.
     pub name: String,
     /// Theme description.
+    #[serde(default)]
     pub description: String,
     /// Author display name.
+    #[serde(default)]
     pub author: String,
     /// Total likes.
+    #[serde(default)]
     pub likes: u64,
     /// Total installs.
+    #[serde(default)]
     pub installs: u64,
     /// Publication timestamp (ms since epoch).
+    #[serde(default)]
     pub created: u64,
-    /// Preview image HTTPS URL.
+    /// Preview image data URL (populated client-side).
+    #[serde(default)]
     pub preview_url: String,
     /// Background MIME type, or empty string.
+    #[serde(default)]
     pub background: String,
     /// Whether this device liked the theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,10 +535,13 @@ pub struct WsReported {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     /// Total report count.
+    #[serde(default)]
     pub reports: u64,
     /// Aggregated report reasons joined by `" | "`.
+    #[serde(default)]
     pub reasons: String,
     /// Author's friend code.
+    #[serde(default)]
     pub author_code: String,
     /// Detailed reporter entries, newest first (absent on older servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,18 +566,25 @@ pub struct WsThemeFull {
     /// Theme display name.
     pub name: String,
     /// Theme description.
+    #[serde(default)]
     pub description: String,
     /// Author display name.
+    #[serde(default)]
     pub author: String,
     /// Total likes.
+    #[serde(default)]
     pub likes: u64,
     /// Total installs.
+    #[serde(default)]
     pub installs: u64,
     /// Publication timestamp (ms since epoch).
+    #[serde(default)]
     pub created: u64,
-    /// Preview image HTTPS URL.
+    /// Preview image data URL (populated client-side).
+    #[serde(default)]
     pub preview_url: String,
     /// Background MIME type, or empty string.
+    #[serde(default)]
     pub background: String,
     /// Whether this device liked the theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,8 +598,10 @@ pub struct WsThemeFull {
     /// Packaged appearance knobs.
     pub look: ThemeLook,
     /// Custom CSS payload.
+    #[serde(default)]
     pub css: String,
     /// `true` when published by this device.
+    #[serde(default)]
     pub mine: bool,
     /// `true` when already installed on this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,8 +613,10 @@ pub struct WsThemeFull {
 #[serde(rename_all = "camelCase")]
 pub struct WsPage {
     /// Themes on this page.
+    #[serde(default)]
     pub themes: Vec<WsTheme>,
     /// `true` when another page is available.
+    #[serde(default)]
     pub more: bool,
     /// Number of themes owned by this user.
     #[serde(default, skip_serializing_if = "Option::is_none")]

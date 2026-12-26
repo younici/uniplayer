@@ -6086,11 +6086,13 @@ dependencies = [
 name = "uniplayer-tauri"
 version = "4.0.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "async-trait",
  "base64 0.22.1",
  "keyring",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
  "tauri",

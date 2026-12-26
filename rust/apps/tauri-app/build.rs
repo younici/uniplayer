@@ -8,7 +8,7 @@ fn read_server_api(repo_root: &Path) -> Option<String> {
     println!("cargo:rerun-if-changed={}", path.display());
     let raw = fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let api = val.get("api")?.as_str()?.trim();
+    let api = val.get("api")?.as_str()?.trim().trim_end_matches('/');
     let rest = api.strip_prefix("https://")?;
     if rest.is_empty()
         || !rest
