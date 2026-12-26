@@ -275,7 +275,7 @@ jobs:
           merge-multiple: true
           path: release-files
 
-      - name: Flatten bundle directories and generate Tauri updater latest.json
+      - name: Flatten bundle directories and generate updater manifests (Tauri + legacy Electron)
         shell: bash
         env:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
@@ -286,6 +286,7 @@ jobs:
           find release-files -type f -exec mv -t flat-release {} +
           ls -lh flat-release
           node -e '
+            const crypto = require("crypto");
             const fs = require("fs");
             const path = require("path");
             const dir = "flat-release";
@@ -293,10 +294,40 @@ jobs:
             const repo = process.env.REPO;
             const files = fs.readdirSync(dir);
             const baseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}`;
+            const nowIso = new Date().toISOString();
+
+            // Normalize short release tags like "v4.0" to 3-part SemVer "4.0.0" required by both
+            // tauri-plugin-updater and electron-updater.
+            const rawVer = tag.replace(/^v/, "");
+            const parts = rawVer.split(".");
+            const semver = parts.length === 2 ? `${parts[0]}.${parts[1]}.0` : parts.length === 1 ? `${parts[0]}.0.0` : rawVer;
 
             const readSig = (asset) => {
               const sigPath = path.join(dir, `${asset}.sig`);
               return fs.existsSync(sigPath) ? fs.readFileSync(sigPath, "utf8").trim() : null;
+            };
+
+            const sha512Base64 = (asset) => {
+              const buf = fs.readFileSync(path.join(dir, asset));
+              return { sha512: crypto.createHash("sha512").update(buf).digest("base64"), size: buf.length };
+            };
+
+            const writeElectronYml = (filename, asset) => {
+              if (!asset) return;
+              const { sha512, size } = sha512Base64(asset);
+              const yml = [
+                `version: ${semver}`,
+                "files:",
+                `  - url: ${asset}`,
+                `    sha512: ${sha512}`,
+                `    size: ${size}`,
+                `path: ${asset}`,
+                `sha512: ${sha512}`,
+                `releaseDate: '\''${nowIso}'\''`,
+                "",
+              ].join("\n");
+              fs.writeFileSync(path.join(dir, filename), yml);
+              console.log(`Generated legacy ${filename} -> ${asset} (${size} bytes)`);
             };
 
             const platforms = {};
@@ -313,11 +344,10 @@ jobs:
             addPlatform("linux-x86_64", /\.AppImage$/i);
 
             if (Object.keys(platforms).length > 0) {
-              const version = tag.replace(/^v/, "");
               const manifest = {
-                version,
+                version: semver,
                 notes: `UniPlayer ${tag}`,
-                pub_date: new Date().toISOString(),
+                pub_date: nowIso,
                 platforms,
               };
               fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n");
@@ -325,6 +355,11 @@ jobs:
             } else {
               console.log("No .sig files found; skipping latest.json generation");
             }
+
+            // Legacy electron-updater bridge feeds so existing v3.x users see and upgrade to v4 cleanly.
+            writeElectronYml("latest.yml", files.find((f) => /setup\.exe$/i.test(f)));
+            writeElectronYml("latest-mac.yml", files.find((f) => /\.dmg$/i.test(f)));
+            writeElectronYml("latest-linux.yml", files.find((f) => /\.AppImage$/i.test(f)));
           '
 
       - name: Publish GitHub Release
