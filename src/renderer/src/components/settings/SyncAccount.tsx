@@ -39,7 +39,14 @@ export default function SyncAccount() {
   const [prefill, setPrefill] = useState("");
   // just signed up: once, a hint to connect SoundCloud (when it isn't), which can be closed
   const [justMade, setJustMade] = useState(false);
-  useEffect(() => on("sync:status", (s) => client.setQueryData(statusKey, s)), [client]);
+  useEffect(
+    () =>
+      on("sync:status", (s) => {
+        client.setQueryData(statusKey, s);
+        void client.invalidateQueries({ queryKey: ["sub-status"] });
+      }),
+    [client],
+  );
   const s = q.data;
   if (!s?.available) return null;
   const back = () => setView("home");

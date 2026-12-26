@@ -3,7 +3,9 @@ import { useState, type FormEvent } from "react";
 import { dateLocale, useT } from "@/i18n";
 import { call, errorCode } from "@/lib/sky";
 import { ask } from "@/state/dialog";
+import { useNav } from "@/state/nav";
 import { useUi } from "@/state/ui";
+import { setViewValue } from "@/state/viewState";
 import Icon from "../ui/Icon";
 import { MarkerButton, PaperButton } from "../ui/Buttons";
 import { Row, Section } from "./Controls";
@@ -24,16 +26,35 @@ export default function Subscription() {
     queryKey: subStatusKey,
     queryFn: () => call("sub:status"),
   });
+  const { data: syncStatus } = useQuery({
+    queryKey: ["sync-status"] as const,
+    queryFn: () => call("sync:status"),
+  });
 
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
 
   const unavailable = !!status && !status.available;
+  const hasAccount = syncStatus?.mode === "account";
+  let tokenHint = t.subHint;
+  if (unavailable) {
+    tokenHint = t.subUnavailableHint;
+  } else if (!hasAccount) {
+    tokenHint = t.subAccountRequiredHint;
+  }
+  const openAccountTab = () => {
+    setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "account");
+    useNav.getState().open("settings", { name: "settings" });
+  };
 
   const handleActivate = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = token.trim();
     if (!trimmed || unavailable) return;
+    if (!hasAccount) {
+      toast(t.subAccountRequired);
+      return;
+    }
     setBusy(true);
     try {
       const updated = await call("sub:activate", trimmed);
@@ -45,10 +66,15 @@ export default function Subscription() {
       toast(t.subConnected);
     } catch (err) {
       const code = errorCode(err);
-      if (code === "unauthorized" || code === "subscription") {
-        toast(t.subBadToken);
-      } else if (code === "device_limit_reached") {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("account_required")) {
+        toast(t.subAccountRequired);
+      } else if (msg.includes("token_bound_to_other_account")) {
+        toast(t.subBoundOtherAccount);
+      } else if (code === "device_limit_reached" || msg.includes("device_limit_reached")) {
         toast(t.subDeviceLimit);
+      } else if (code === "unauthorized" || code === "subscription") {
+        toast(t.subBadToken);
       } else {
         toast(t.serverOffline);
       }
@@ -108,25 +134,29 @@ export default function Subscription() {
           </MarkerButton>
         </Row>
       )}
-      <Row label={t.subTokenLabel} hint={unavailable ? t.subUnavailableHint : t.subHint} wide>
-        <form onSubmit={(e) => void handleActivate(e)} className="flex flex-wrap items-center gap-2">
-          <label className="field sketch sketch-thin paper-fill flex rounded-md">
-            <input
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={busy || unavailable}
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder={t.subTokenPlaceholder}
-              aria-label={t.subTokenLabel}
-              className="w-64 px-3 py-1.5 text-sm text-text disabled:opacity-50"
-            />
-          </label>
-          <PaperButton type="submit" disabled={!token.trim() || busy || unavailable}>
-            {t.subActivate}
-          </PaperButton>
-        </form>
+      <Row label={t.subTokenLabel} hint={tokenHint} wide>
+        {!hasAccount && !unavailable ? (
+          <PaperButton onClick={openAccountTab}>{t.subOpenAccount}</PaperButton>
+        ) : (
+          <form onSubmit={(e) => void handleActivate(e)} className="flex flex-wrap items-center gap-2">
+            <label className="field sketch sketch-thin paper-fill flex rounded-md">
+              <input
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy || unavailable}
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder={t.subTokenPlaceholder}
+                aria-label={t.subTokenLabel}
+                className="w-64 px-3 py-1.5 text-sm text-text disabled:opacity-50"
+              />
+            </label>
+            <PaperButton type="submit" disabled={!token.trim() || busy || unavailable}>
+              {t.subActivate}
+            </PaperButton>
+          </form>
+        )}
       </Row>
     </Section>
   );

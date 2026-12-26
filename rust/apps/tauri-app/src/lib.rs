@@ -102,6 +102,35 @@ fn load_server_base() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns a platform-accurate default device name for subscriptions and multi-device Connect.
+fn default_device_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "Android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS"
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
+        "Linux"
+    }
+}
+
 /// Generates a 256-bit hex-encoded CSRF nonce for browser OAuth deep-link verification.
 fn generate_oauth_nonce() -> String {
     let mut bytes = [0u8; 32];
@@ -610,6 +639,7 @@ pub fn run() {
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
                     server_base: load_server_base(),
                     packaged: !cfg!(debug_assertions),
+                    device_name: default_device_name().to_string(),
                     ..RuntimeConfig::default()
                 },
             });

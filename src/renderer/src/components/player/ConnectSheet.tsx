@@ -13,6 +13,8 @@ function formatPlatform(platform: string): string {
   const p = platform.toLowerCase();
   if (p.includes("win")) return "Windows";
   if (p.includes("darwin") || p.includes("mac")) return "macOS";
+  if (p.includes("android")) return "Android";
+  if (p.includes("ios")) return "iOS";
   if (p.includes("linux")) return "Linux";
   return platform ? platform.charAt(0).toUpperCase() + platform.slice(1) : "";
 }

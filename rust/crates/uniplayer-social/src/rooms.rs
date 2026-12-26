@@ -17,8 +17,8 @@ use uniplayer_types::{Room, RoomOp, RoomState, SocialTrack};
 
 use crate::room_sync::clock_offset_median;
 use crate::social::{
-    RequestOpts, SECRET_SOCIAL, SECRET_SUBSCRIPTION_TOKEN, SocialClient, encode_path_segment,
-    now_unix_ms,
+    RequestOpts, SECRET_ACCOUNT_SESSION, SECRET_SOCIAL, SECRET_SUBSCRIPTION_TOKEN, SocialClient,
+    encode_path_segment, now_unix_ms,
 };
 use crate::sse::SseParser;
 
@@ -559,6 +559,11 @@ async fn run_single_room_connection(
         .await
         .ok()
         .flatten();
+    let acc_session = social
+        .get_secret(SECRET_ACCOUNT_SESSION)
+        .await
+        .ok()
+        .flatten();
     let instance = social.instance_tag();
 
     let mut headers = HeaderMap::new();
@@ -581,6 +586,13 @@ async fn run_single_room_connection(
         if !tok.is_empty() {
             if let Ok(v) = HeaderValue::from_str(tok) {
                 headers.insert(HeaderName::from_static("x-sub-token"), v);
+            }
+        }
+    }
+    if let Some(ref sess) = acc_session {
+        if !sess.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(sess) {
+                headers.insert(HeaderName::from_static("x-account-session"), v);
             }
         }
     }

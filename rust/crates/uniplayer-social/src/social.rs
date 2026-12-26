@@ -562,11 +562,16 @@ impl SocialClient {
                 }
             }
             if !has_extra_sub_token {
+                insert_header_name(&mut headers, "x-sub-device", &instance);
                 if let Some(sub_token) = self.get_secret(SECRET_SUBSCRIPTION_TOKEN).await? {
                     if !sub_token.is_empty() {
                         insert_header_name(&mut headers, "x-sub-token", &sub_token);
-                        insert_header_name(&mut headers, "x-sub-device", &instance);
                     }
+                }
+            }
+            if let Some(acc_session) = self.get_secret(SECRET_ACCOUNT_SESSION).await? {
+                if !acc_session.is_empty() {
+                    insert_header_name(&mut headers, "x-account-session", &acc_session);
                 }
             }
         }
@@ -1687,7 +1692,13 @@ impl SocialClient {
             .ok()
             .flatten()
             .is_some_and(|s| !s.is_empty());
-        if !has_token {
+        let has_account = self
+            .get_secret(SECRET_ACCOUNT_SESSION)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.is_empty());
+        if !has_token && !has_account {
             return inactive_subscription(true);
         }
         #[derive(Deserialize)]
@@ -1767,7 +1778,13 @@ impl SocialClient {
             .ok()
             .flatten()
             .is_some_and(|s| !s.is_empty());
-        if self.base_url.is_some() && has_token {
+        let has_account = self
+            .get_secret(SECRET_ACCOUNT_SESSION)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.is_empty());
+        if self.base_url.is_some() && (has_token || has_account) {
             let _ = self
                 .api_empty(
                     Method::POST,
