@@ -1,0 +1,63 @@
+name: Rust v4 Check
+
+on:
+  push:
+    branches: ["rust-v4"]
+  pull_request:
+    branches: ["rust-v4"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v4-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (default features)
+        run: cargo test --manifest-path rust/Cargo.toml --workspace
+
+      - name: Run workspace tests (desktop-whisper feature)
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --features uniplayer-core/desktop-whisper
+
+      - name: Verify uniplayer-core isolation (no tauri, no default ort)
+        shell: bash
+        run: |
+          set -euo pipefail
+          default_tree="$(cargo tree --manifest-path rust/Cargo.toml -p uniplayer-core --prefix none)"
+          if echo "$default_tree" | grep -Eq '^(tauri|ort)([[:space:]-]|$)'; then
+            echo "ERROR: uniplayer-core (default features) must not depend on tauri or ort!"
+            echo "$default_tree" | grep -E '^(tauri|ort)([[:space:]-]|$)'
+            exit 1
+          fi
+          all_tree="$(cargo tree --manifest-path rust/Cargo.toml -p uniplayer-core --all-features --prefix none)"
+          if echo "$all_tree" | grep -Eq '^tauri([[:space:]-]|$)'; then
+            echo "ERROR: uniplayer-core (--all-features) must never depend on tauri!"
+            echo "$all_tree" | grep -E '^tauri([[:space:]-]|$)'
+            exit 1
+          fi
+          echo "OK: uniplayer-core has no tauri dependency and no default ort dependency."
+
+      - name: Check uniplayer-core Android cross-compilation
+        run: cargo check --manifest-path rust/Cargo.toml -p uniplayer-core --target aarch64-linux-android --no-default-features

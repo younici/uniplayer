@@ -1,0 +1,27 @@
+[package]
+name = "uniplayer-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core UniPlayer domain logic, provider traits, audio backend traits, and platform abstractions."
+
+[features]
+default = []
+# Placeholder feature gate for Wave 7 Whisper ONNX lyrics timing.
+# Desktop-only: must never be enabled for Android or iOS builds.
+desktop-whisper = []
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+uniplayer-store = { path = "../uniplayer-store" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

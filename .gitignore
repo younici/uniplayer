@@ -37,3 +37,4 @@ app-builds/
 .agents
 
 promo-video
+rust/target/
