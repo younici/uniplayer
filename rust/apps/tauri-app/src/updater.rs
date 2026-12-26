@@ -35,7 +35,7 @@ pub struct TauriUpdaterHost<R: Runtime> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     app: AppHandle<R>,
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    _app: std::marker::PhantomData<R>,
+    _app: std::marker::PhantomData<fn() -> R>,
     status_tx: broadcast::Sender<UpdateStatus>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     status: Arc<Mutex<UpdateStatus>>,
