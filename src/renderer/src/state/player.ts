@@ -395,10 +395,15 @@ async function shuffleWholeList() {
   try {
     ids = await sourceIds(source);
   } catch {
+    if (gen === rebuild) void topUp();
     return; // keep the shuffle of the loaded tracks
   }
   const now = get();
-  if (gen !== rebuild || !now.shuffle || !ids.length) return;
+  if (gen !== rebuild || !now.shuffle) return;
+  if (!ids.length) {
+    void topUp();
+    return;
+  }
   const played = new Set(now.queue.slice(0, now.index + 1).map((t) => t.id));
   const keep = now.queue.slice(now.index + 1).filter((t) => manual.has(t));
   engine.clearPrefetch();
@@ -914,6 +919,7 @@ export const player = {
     engine.clearPrefetch();
     const nextQueue = [...queue.slice(0, index + 1), ...upcoming];
     set({ queue: nextQueue, pending: [...pending], source, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
+    void topUp();
   },
   retry() {
     const { index } = get();
