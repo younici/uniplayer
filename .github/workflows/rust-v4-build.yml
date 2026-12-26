@@ -37,14 +37,10 @@ jobs:
         with:
           workspaces: rust/apps/tauri-app -> target
 
-      - name: Install prebuilt cargo-tauri CLI
-        uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-
-      - name: Build React renderer bundle
+      - name: Install prebuilt Tauri v2 CLI and build React renderer
         run: |
-          npm ci
+          npm ci --ignore-scripts
+          npm install -g @tauri-apps/cli@^2
           npx vite build --config vite.tauri.config.ts
 
       - name: Locate Android SDK & NDK
@@ -53,10 +49,15 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$BIN/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "Using SDK=$SDK NDK=$NDK"
 
       - name: Generate Tauri icons and initialize Android project
@@ -64,15 +65,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo tauri icon ../../../build/icon.png
-          cargo tauri android init --ci
+          tauri icon ../../../build/icon.png
+          tauri android init --ci
 
       - name: Build Android arm64 debug APK
         working-directory: rust/apps/tauri-app
         shell: bash
         run: |
           set -euo pipefail
-          cargo tauri android build --apk --debug --target aarch64
+          tauri android build --apk --debug --target aarch64
           find gen/android/app/build/outputs/apk -name "*.apk" -ls
 
       - name: Upload Android APK artifact
@@ -116,14 +117,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config
 
-      - name: Install prebuilt cargo-tauri CLI
-        uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-
-      - name: Build React renderer bundle
+      - name: Install prebuilt Tauri v2 CLI and build React renderer
         run: |
-          npm ci
+          npm ci --ignore-scripts
+          npm install -g @tauri-apps/cli@^2
           npx vite build --config vite.tauri.config.ts
 
       - name: Configure updater signing when repository secrets are present
@@ -155,14 +152,14 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          cargo tauri icon ../../../build/icon.png
+          tauri icon ../../../build/icon.png
           node -e '
             const fs = require("fs");
             const cfg = JSON.parse(fs.readFileSync("tauri.conf.json", "utf8"));
             cfg.bundle.icon = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"];
             fs.writeFileSync("tauri.conf.json", JSON.stringify(cfg, null, 2) + "\n");
           '
-          cargo tauri build
+          tauri build
 
       - name: Upload desktop bundle artifacts
         uses: actions/upload-artifact@v4

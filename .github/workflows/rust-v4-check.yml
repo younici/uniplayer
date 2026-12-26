@@ -68,4 +68,14 @@ jobs:
           echo "OK: uniplayer-core and uniplayer-runtime have zero tauri dependency and zero default ort dependency."
 
       - name: Check Android cross-compilation (no desktop-audio, no desktop-whisper)
-        run: cargo check --manifest-path rust/Cargo.toml -p uniplayer-runtime --target aarch64-linux-android --no-default-features
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android24-clang"
+          export CXX_aarch64_linux_android="$BIN/aarch64-linux-android24-clang++"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android24-clang"
+          cargo check --manifest-path rust/Cargo.toml -p uniplayer-runtime --target aarch64-linux-android --no-default-features
