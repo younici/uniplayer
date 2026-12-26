@@ -23,11 +23,11 @@ export interface Release {
   downloads: number;
 }
 
-/** Which asset is which build: the file names scripts/dist.mjs gives them. */
+/** Which asset is which build: matches both Electron (`scripts/dist.mjs`) and Tauri v2 bundle names. */
 const PATTERNS: [BuildId, RegExp][] = [
   ["win-setup", /setup.*\.exe$/i],
   ["win-portable", /portable.*\.exe$/i],
-  ["mac-arm", /arm64\.dmg$/i],
+  ["mac-arm", /(?:arm64|aarch64)\.dmg$/i],
   ["mac-x64", /x64\.dmg$/i],
   ["linux-appimage", /\.AppImage$/i],
   ["linux-deb", /\.deb$/i],
@@ -35,8 +35,8 @@ const PATTERNS: [BuildId, RegExp][] = [
   ["android-apk", /\.apk$/i],
 ];
 
-/** Files people download, not the update feed (latest.yml, .blockmap) or the macOS .zip the updater fetches. */
-const COUNTED = /\.(exe|dmg|AppImage|deb|ipa|apk)$/i;
+/** Files people download, not update feeds (latest.yml, latest.json, .sig, .blockmap) or updater archives. */
+const COUNTED = /\.(exe|msi|dmg|AppImage|deb|ipa|apk)$/i;
 
 interface GhAsset {
   name: string;

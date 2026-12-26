@@ -88,7 +88,7 @@ const en = {
       windows: { name: "Windows", note: "Windows 10 and 11" },
       mac: { name: "macOS", note: "macOS 13 Ventura or newer" },
       linux: { name: "Linux", note: "x64, any distribution" },
-      mobile: { name: "iPhone and Android", note: "Mobile versions are on the way" },
+      mobile: { name: "iPhone and Android", note: "Mobile versions are on the way", noteAndroidReady: "Android 7.0 or newer; iPhone coming soon" },
     },
     builds: {
       "win-setup": "Installer",
@@ -229,7 +229,7 @@ const ru: Dict = {
       windows: { name: "Windows", note: "Windows 10 и 11" },
       mac: { name: "macOS", note: "macOS 13 Ventura и новее" },
       linux: { name: "Linux", note: "x64, любой дистрибутив" },
-      mobile: { name: "iPhone и Android", note: "Мобильные версии в работе" },
+      mobile: { name: "iPhone и Android", note: "Мобильные версии в работе", noteAndroidReady: "Android 7.0 и новее; версия для iPhone скоро" },
     },
     builds: {
       "win-setup": "Установщик",
@@ -368,7 +368,7 @@ const uk: Dict = {
       windows: { name: "Windows", note: "Windows 10 і 11" },
       mac: { name: "macOS", note: "macOS 13 Ventura і новіші" },
       linux: { name: "Linux", note: "x64, довільний дистрибутив" },
-      mobile: { name: "iPhone та Android", note: "Мобільні версії в роботі" },
+      mobile: { name: "iPhone та Android", note: "Мобільні версії в роботі", noteAndroidReady: "Android 7.0 і новіші; версія для iPhone незабаром" },
     },
     builds: {
       "win-setup": "Встановлювач",

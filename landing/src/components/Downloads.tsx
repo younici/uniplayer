@@ -24,8 +24,9 @@ export default function Downloads() {
   const row =
     "flex items-center justify-between gap-4 rounded-lg border border-line bg-raised px-4 py-3 transition duration-300 ease-out-soft";
 
-  const hasMobileBuild =
-    release.status === "ready" && (!!release.release.builds["ios-ipa"] || !!release.release.builds["android-apk"]);
+  const hasAndroidBuild = release.status === "ready" && !!release.release.builds["android-apk"];
+  const hasIosBuild = release.status === "ready" && !!release.release.builds["ios-ipa"];
+  const hasMobileBuild = hasAndroidBuild || hasIosBuild;
   const isMobileOs = os === "ios" || os === "android";
 
   return (
@@ -104,7 +105,11 @@ export default function Downloads() {
             </div>
             <div className="flex flex-col gap-1">
               <h3 className="title-1">{t.download.platforms.mobile.name}</h3>
-              <p className="body-6 text-muted">{t.download.platforms.mobile.note}</p>
+              <p className="body-6 text-muted">
+                {hasAndroidBuild && !hasIosBuild
+                  ? t.download.platforms.mobile.noteAndroidReady
+                  : t.download.platforms.mobile.note}
+              </p>
             </div>
             <ul className="mt-auto flex flex-col gap-2">
               {MOBILE_BUILDS.map(({ id, labelKey }) => {
