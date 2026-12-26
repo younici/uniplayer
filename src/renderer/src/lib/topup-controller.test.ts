@@ -326,6 +326,47 @@ test("5. rebuilding queue, starting another track, entering a room, or turning o
   assert.equal(d.pausedCount, 0);
 });
 
+test("3. 6+ consecutive empty pending batches keep progressing up to guard 20, and return guardExhausted if hit", async () => {
+  const realTracks = [777, 778, 779, 780].map((id) => makeTrack(id, `Real Artist ${id}`, `Real Song ${id}`));
+  const pending = [...Array.from({ length: 14 }, (_, i) => 500 + i), ...realTracks.map((t) => t.id)];
+  const h = createHarness(
+    {
+      fill: 2,
+      fetchTracks: async (ids) => realTracks.filter((t) => ids.includes(t.id)),
+    },
+    { pending },
+  );
+
+  const outcome = await h.controller.topUp(true);
+  assert.deepEqual(outcome, { kind: "filled" });
+  assert.equal(h.state.queue.some((t) => t.id === 777), true, "should reach non-empty batch past 6 empty batches");
+
+  const hugeEmpty = Array.from({ length: 60 }, (_, i) => 800 + i);
+  const exhausted = createHarness(
+    {
+      fill: 2,
+      fetchTracks: async () => [],
+    },
+    { pending: hugeEmpty },
+  );
+  const exOutcome = await exhausted.controller.topUp(true);
+  assert.deepEqual(exOutcome, { kind: "failed", reason: "guardExhausted" });
+
+  // Stale cursor returning the exact same cursor with 0 items breaks early at idle >= 6 with guardExhausted.
+  let pageCalls = 0;
+  const stuckCursor = createHarness(
+    {
+      fetchPage: async () => {
+        pageCalls++;
+        return { items: [], next: "same-cursor" };
+      },
+    },
+    { source: { kind: "feed", cursor: "same-cursor" } },
+  );
+  assert.deepEqual(await stuckCursor.controller.topUp(true), { kind: "failed", reason: "guardExhausted" });
+  assert.equal(pageCalls, 6);
+});
+
 test("4. intentional stops return stopped outcomes and never schedule retries", async () => {
   const rRemote = createHarness();
   rRemote.setRemote(true);

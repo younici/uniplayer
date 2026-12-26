@@ -183,17 +183,27 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
       const gen = deps.getRebuildGen();
       let stage = "init";
       try {
-        for (let guard = 0; guard < 6 && deps.getState().queue.length - deps.getState().index <= deps.ahead; guard++) {
+        let idle = 0;
+        for (let guard = 0; guard < 20 && deps.getState().queue.length - deps.getState().index <= deps.ahead; guard++) {
           const s = deps.getState();
+          const prevPendingLen = s.pending.length;
+          const prevCursor = s.source.kind !== "static" && s.source.kind !== "station" ? s.source.cursor : null;
           if (s.pending.length) {
             stage = "pending";
             const take = s.pending.slice(0, deps.fill);
             const tracks = await deps.fetchTracks(take);
             if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
             const now = deps.getState();
+            const nextPendingLen = Math.max(0, now.pending.length - take.length);
             deps.setState({ pending: now.pending.slice(take.length) });
             const ordered = now.shuffle ? deps.spaceBatch(tracks, now.queue.slice(-4).map(deps.artistKey), deps.artistKey) : tracks;
-            append(ordered);
+            const added = append(ordered);
+            if (added === 0 && nextPendingLen >= prevPendingLen) {
+              idle++;
+              if (idle >= 6) break;
+            } else {
+              idle = 0;
+            }
             continue;
           }
           if (s.source.kind !== "static" && s.source.kind !== "station" && s.source.cursor) {
@@ -203,7 +213,13 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             if (!page) return { kind: "failed", reason: "error" };
             const have = new Set(deps.getState().queue.map((t) => t.id));
             deps.setState({ source: { ...s.source, cursor: page.next } });
-            append(page.items.filter((t) => !have.has(t.id)));
+            const added = append(page.items.filter((t) => !have.has(t.id)));
+            if (added === 0 && page.next === prevCursor) {
+              idle++;
+              if (idle >= 6) break;
+            } else {
+              idle = 0;
+            }
             continue;
           }
           if (s.repeat === "all") {
@@ -212,7 +228,14 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
               const ids = await deps.fetchSourceIds(s.source);
               if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
               const current = s.queue[s.index]?.id;
-              deps.setState({ pending: deps.shuffled(ids.filter((id) => id !== current)) });
+              const nextPending = deps.shuffled(ids.filter((id) => id !== current));
+              deps.setState({ pending: nextPending });
+              if (!nextPending.length) {
+                idle++;
+                if (idle >= 6) break;
+              } else {
+                idle = 0;
+              }
               continue;
             }
             return { kind: "stopped", reason: "repeatAllInOrder" };
@@ -331,6 +354,16 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           }
           if (!added) return { kind: "failed", reason: "allFiltered" };
           if (deps.getState().autoFrom < 0) deps.setState({ autoFrom: from });
+          idle = 0;
+        }
+        const finalState = deps.getState();
+        const hasCursor =
+          finalState.source.kind !== "static" && finalState.source.kind !== "station" && !!finalState.source.cursor;
+        if (
+          finalState.queue.length - finalState.index <= deps.ahead &&
+          (finalState.pending.length > 0 || hasCursor)
+        ) {
+          return { kind: "failed", reason: "guardExhausted" };
         }
         return { kind: "filled" };
       } catch (err) {
