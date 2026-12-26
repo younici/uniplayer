@@ -272,11 +272,9 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun executeSetNormalization(enabled: Boolean, level: String) {
-        val scale = UniPlayerMediaService.updateNormalization(enabled, level)
-        runWithController { active ->
-            normalizationScale = scale.coerceIn(0.0f, 1.0f)
-            applyVolume(active)
-        }
+        // `updateNormalization` updates LoudnessEnhancer and notifies `normalizationScaleListener`,
+        // which updates `normalizationScale` and calls `applyVolume` on the main Looper.
+        UniPlayerMediaService.updateNormalization(enabled, level)
     }
 
     private fun buildMediaMetadata(meta: TrackMetaArg?): MediaMetadata {

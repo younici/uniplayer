@@ -25,8 +25,8 @@ function getTauriInternals(): TauriInternals | null {
   return candidate && typeof candidate.invoke === "function" ? candidate : null;
 }
 
-function hasElectronSky(): boolean {
-  return typeof window !== "undefined" && typeof window.sky?.invoke === "function";
+function getElectronSky() {
+  return typeof window !== "undefined" && typeof window.sky?.invoke === "function" ? window.sky : null;
 }
 
 function isResultEnvelope<T>(value: unknown): value is Result<T> {
@@ -178,8 +178,9 @@ if (typeof window !== "undefined" && isAndroid() && isTauri()) {
 
 /** Calls main (Electron IPC or Tauri v2 `sky_invoke`); resolves with the data or throws SkyError. */
 export async function call<K extends InvokeChannel>(channel: K, ...args: Parameters<InvokeMap[K]>): Promise<ReturnType<InvokeMap[K]>> {
-  if (hasElectronSky()) {
-    const res = await window.sky.invoke(channel, ...args);
+  const electronSky = getElectronSky();
+  if (electronSky) {
+    const res = await electronSky.invoke(channel, ...args);
     if (res.ok) return res.data;
     throw new SkyError(res.error.code, res.error.message);
   }
@@ -201,8 +202,9 @@ export async function call<K extends InvokeChannel>(channel: K, ...args: Paramet
  * `"update:installNow"`, or `"app:capabilities"`) without loosening `InvokeMap`.
  */
 export async function invokeRaw<T>(channel: string, ...args: unknown[]): Promise<T> {
-  if (hasElectronSky()) {
-    const invoke = window.sky.invoke as unknown as (ch: string, ...rest: unknown[]) => Promise<Result<T>>;
+  const electronSky = getElectronSky();
+  if (electronSky) {
+    const invoke = electronSky.invoke as unknown as (ch: string, ...rest: unknown[]) => Promise<Result<T>>;
     const res = await invoke(channel, ...args);
     if (res.ok) return res.data;
     throw new SkyError(res.error.code, res.error.message);
@@ -222,8 +224,9 @@ export async function invokeRaw<T>(channel: string, ...args: unknown[]): Promise
 
 /** Subscribes to a typed backend event channel on Electron or Tauri v2 (`sky_event`). */
 export function on<K extends keyof EventMap>(channel: K, listener: (payload: EventMap[K]) => void): () => void {
-  if (hasElectronSky()) {
-    return window.sky.on(channel, listener);
+  const electronSky = getElectronSky();
+  if (electronSky) {
+    return electronSky.on(channel, listener);
   }
   if (isTauri()) {
     return listenTauriEvent<SkyEventPayload>("sky_event", (evt) => {

@@ -472,9 +472,12 @@ pub fn run() {
             ));
     }
 
+    let startup_logs_dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let startup_logs_dir_setup = Arc::clone(&startup_logs_dir);
+
     builder = builder
         .invoke_handler(tauri::generate_handler![sky_invoke, android_audio_event])
-        .setup(|app| {
+        .setup(move |app| {
             // Enter Tauri's Tokio runtime so synchronous setup calls (such as DesktopAudioBackend
             // spawning its coordinator task) always have an active Tokio reactor context.
             let rt_handle = tauri::async_runtime::handle();
@@ -496,6 +499,9 @@ pub fn run() {
             )?);
 
             let crash_logs_dir = platform_host.paths().logs_dir.clone();
+            if let Ok(mut guard) = startup_logs_dir_setup.lock() {
+                *guard = Some(crash_logs_dir.clone());
+            }
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 append_crash_log(&crash_logs_dir, &format!("PANIC: {info}"));
@@ -636,6 +642,11 @@ pub fn run() {
                 if let Err(err) = rt_startup.auth.restore().await {
                     tracing::warn!(error = %err, "failed to restore saved SoundCloud auth token");
                 }
+                if let Ok(restored_status) = rt_startup.auth.status().await {
+                    if restored_status.mode == uniplayer_types::AuthMode::Session {
+                        rt_startup.emit_typed(channels::AUTH_CHANGED, &restored_status);
+                    }
+                }
                 rt_startup.refresh_social_credentials().await;
 
                 let _sync_task = rt_startup.sync.start_background_loop(visible_startup);
@@ -688,9 +699,10 @@ pub fn run() {
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         tracing::error!(error = %err, "Tauri application exited with an error");
-        let _ = std::fs::write(
-            std::env::temp_dir().join("uniplayer-startup-error.log"),
-            format!("Tauri startup error: {err}\n"),
-        );
+        if let Ok(guard) = startup_logs_dir.lock() {
+            if let Some(dir) = guard.as_ref() {
+                append_crash_log(dir, &format!("TAURI STARTUP ERROR: {err}"));
+            }
+        }
     }
 }

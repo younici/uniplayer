@@ -47,7 +47,9 @@ export default function Local() {
   const drop = (e: DragEvent) => {
     e.preventDefault();
     setOver(false);
-    const paths = [...e.dataTransfer.files].map((file) => window.sky.pathOf(file)).filter(Boolean);
+    const paths = [...e.dataTransfer.files]
+      .map((file) => window.sky?.pathOf?.(file) ?? "")
+      .filter(Boolean);
     if (paths.length) void added(() => call("local:addPaths", paths));
   };
 

@@ -7,7 +7,9 @@ import { defineConfig } from "vite";
 function shortVersion(): string {
   const { version } = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
   const [major, minor = "0", patch = "0"] = version.split(".");
-  return `v${major}${patch !== "0" ? `.${minor}.${patch}` : minor !== "0" ? `.${minor}` : ""}`;
+  if (patch !== "0") return `v${major}.${minor}.${patch}`;
+  if (minor !== "0") return `v${major}.${minor}`;
+  return `v${major}`;
 }
 
 /**

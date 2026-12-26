@@ -504,15 +504,43 @@ impl DecryptContext {
     fn load_linux_v11_key(&mut self) -> Option<&[u8; 16]> {
         if self.linux_v11_key.is_none() {
             let iterations = NonZeroU32::new(LINUX_OSCRYPT_ITERATIONS)?;
-            let loaded = [
-                ("UniPlayer Safe Storage", "UniPlayer"),
-                ("Chrome Safe Storage", "Chrome"),
-            ]
-            .into_iter()
-            .find_map(|(service, user)| {
-                let entry = keyring::Entry::new(service, user).ok()?;
-                let password = Zeroizing::new(entry.get_password().ok()?);
-                Some(derive_oscrypt_key(password.as_bytes(), iterations))
+            // Chromium/Electron's libsecret KeyStorage stores the Safe Storage password under
+            // the `application` attribute (schema `chrome_libsecret_os_crypt_password_v2`),
+            // which does not carry keyring's `service`/`username` attributes. Query via
+            // `secret-tool` first, then fall back to `keyring::Entry`.
+            let from_secret_tool = ["UniPlayer", "UniPlayer Safe Storage", "chromium", "chrome"]
+                .into_iter()
+                .find_map(|app| {
+                    let output = std::process::Command::new("secret-tool")
+                        .args(["lookup", "application", app])
+                        .stdin(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                        .ok()?;
+                    if !output.status.success() {
+                        return None;
+                    }
+                    let text = std::str::from_utf8(&output.stdout)
+                        .ok()?
+                        .trim_end_matches(['\r', '\n']);
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let password = Zeroizing::new(text.to_string());
+                    Some(derive_oscrypt_key(password.as_bytes(), iterations))
+                });
+
+            let loaded = from_secret_tool.or_else(|| {
+                [
+                    ("UniPlayer Safe Storage", "UniPlayer"),
+                    ("Chrome Safe Storage", "Chrome"),
+                ]
+                .into_iter()
+                .find_map(|(service, user)| {
+                    let entry = keyring::Entry::new(service, user).ok()?;
+                    let password = Zeroizing::new(entry.get_password().ok()?);
+                    Some(derive_oscrypt_key(password.as_bytes(), iterations))
+                })
             });
             self.linux_v11_key = Some(loaded);
         }

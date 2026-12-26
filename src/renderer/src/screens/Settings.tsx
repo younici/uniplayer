@@ -445,7 +445,11 @@ export default function Settings() {
                   onChange={(v) => setPref("normalizeLevel", v as NormalizeLevel)}
                 />
                 <div className="text-xs text-muted">
-                  {prefs.normalizeLevel === "quiet" ? t.normalizeQuietHint : prefs.normalizeLevel === "loud" ? t.normalizeLoudHint : t.normalizeNormalHint}
+                  {{
+                    quiet: t.normalizeQuietHint,
+                    normal: t.normalizeNormalHint,
+                    loud: t.normalizeLoudHint,
+                  }[prefs.normalizeLevel]}
                 </div>
               </div>
             </div>

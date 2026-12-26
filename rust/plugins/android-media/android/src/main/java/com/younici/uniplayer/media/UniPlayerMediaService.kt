@@ -2,6 +2,8 @@ package com.younici.uniplayer.media
 
 import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -27,6 +29,7 @@ class UniPlayerMediaService : MediaSessionService() {
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -182,8 +185,9 @@ class UniPlayerMediaService : MediaSessionService() {
     }
 
     /**
-     * Applies loudness normalization using [LoudnessEnhancer] and returns the linear volume scale
-     * multiplier that [UniPlayerMediaPlugin] applies on top of `savedVolume`.
+     * Applies loudness normalization using [LoudnessEnhancer] on the main Looper (matching
+     * [ExoPlayer]'s thread) and returns the linear volume scale multiplier that
+     * [UniPlayerMediaPlugin] applies on top of `savedVolume`.
      */
     fun applyNormalization(enabled: Boolean, level: String): Float {
         val normalized = normalizeLevelName(level)
@@ -199,11 +203,18 @@ class UniPlayerMediaService : MediaSessionService() {
                 else -> 150
             }
         }
-        runCatching {
-            loudnessEnhancer?.let { enhancer ->
-                enhancer.setTargetGain(gainMb)
-                enhancer.enabled = enabled
+        val applyEnhancer = {
+            runCatching {
+                loudnessEnhancer?.let { enhancer ->
+                    enhancer.setTargetGain(gainMb)
+                    enhancer.enabled = enabled
+                }
             }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyEnhancer()
+        } else {
+            mainHandler.post { applyEnhancer() }
         }
         normalizationScaleListener?.invoke(scale)
         return scale

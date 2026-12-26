@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { isWindows } from "@shared/platform";
 import type { WsReported, WsReporter, WsSort, WsTheme } from "@shared/social";
 import SteamImport from "@/components/settings/SteamImport";
 import Modal from "@/components/ui/Modal";
@@ -343,7 +344,7 @@ function PublishDialog({
           {look.bg === "file" && !isSteamBg && (
             <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
               <p className="text-xs leading-relaxed text-muted">{t.wsSteamOnlyWarning}</p>
-              {window.sky.platform === "win32" && (
+              {isWindows() && (
                 <button type="button" onClick={() => setSteam(true)} className="s-btn mt-2">
                   {t.bgSteam}
                 </button>
@@ -610,7 +611,7 @@ export default function Workshop() {
           <p className="mt-2 text-sm text-muted">{t.workshopHint}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {window.sky.platform === "win32" && (
+          {isWindows() && (
             <button
               type="button"
               onClick={() => setSteam(true)}

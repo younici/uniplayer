@@ -114,7 +114,17 @@ export default function Downloads() {
             <ul className="mt-auto flex flex-col gap-2">
               {MOBILE_BUILDS.map(({ id, labelKey }) => {
                 if (release.status === "loading") return <li key={id} className="h-12 animate-pulse rounded-lg bg-raised" aria-hidden />;
-                const b = release.status === "ready" ? release.release.builds[id] : undefined;
+                if (release.status === "error") {
+                  return (
+                    <li key={id}>
+                      <a href={RELEASES_URL} target="_blank" rel="noreferrer" className={`${row} hover:border-line-strong hover:bg-line active:scale-[0.98]`}>
+                        <span className="min-w-0 title-4">{t.download[labelKey]}</span>
+                        <ArrowUpRight size={18} className="shrink-0" aria-hidden />
+                      </a>
+                    </li>
+                  );
+                }
+                const b = release.release.builds[id];
                 if (b) {
                   return (
                     <li key={id}>

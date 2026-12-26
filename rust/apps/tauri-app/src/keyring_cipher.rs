@@ -85,14 +85,27 @@ impl KeyringCipher {
     fn load_or_create_file(data_dir: &Path) -> Result<Self, StoreError> {
         let _ = fs::create_dir_all(data_dir);
         let key_path = data_dir.join(".vault-key");
-        if let Ok(encoded) = fs::read_to_string(&key_path) {
-            let decoded = Zeroizing::new(B64.decode(encoded.trim()).map_err(|err| {
-                StoreError::Cipher(format!("corrupt local vault key encoding: {err}"))
-            })?);
-            if decoded.len() == KEY_LEN {
-                let mut key = Zeroizing::new([0u8; KEY_LEN]);
-                key.copy_from_slice(&decoded);
-                return Ok(Self { key });
+        match fs::read_to_string(&key_path) {
+            Ok(encoded) => match B64.decode(encoded.trim()) {
+                Ok(raw) if raw.len() == KEY_LEN => {
+                    let decoded = Zeroizing::new(raw);
+                    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+                    key.copy_from_slice(&decoded);
+                    return Ok(Self { key });
+                }
+                Ok(raw) => {
+                    quarantine_corrupt_key(&key_path, &format!("unexpected length {}", raw.len()));
+                }
+                Err(err) => {
+                    quarantine_corrupt_key(&key_path, &format!("invalid base64: {err}"));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to read local vault key file; generating a fresh fallback key"
+                );
             }
         }
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -108,6 +121,21 @@ impl KeyringCipher {
         )?;
         Ok(Self { key })
     }
+}
+
+/// Renames a damaged `.vault-key` aside so it is never silently overwritten without a backup.
+fn quarantine_corrupt_key(key_path: &Path, reason: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let quarantine = key_path.with_file_name(format!(".vault-key.corrupt-{ts}"));
+    let _ = fs::rename(key_path, &quarantine);
+    tracing::warn!(
+        reason,
+        quarantine = %quarantine.display(),
+        "quarantined corrupt local vault key and generating a replacement"
+    );
 }
 
 impl Cipher for KeyringCipher {
@@ -146,5 +174,77 @@ impl Cipher for KeyringCipher {
         );
         String::from_utf8(plain.to_vec())
             .map_err(|err| StoreError::Cipher(format!("decrypted secret is not UTF-8: {err}")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "uniplayer-cipher-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn seal_open_roundtrip_and_tamper_rejection() {
+        let dir = temp_dir("roundtrip");
+        let cipher = KeyringCipher::load_or_create_file(&dir).expect("create file cipher");
+        let sealed = cipher.seal("secret-token-value").expect("seal");
+        assert!(sealed.starts_with(ENVELOPE_PREFIX));
+        assert_eq!(cipher.open(&sealed).expect("open"), "secret-token-value");
+
+        // Reloading from the same data_dir uses the persisted `.vault-key`.
+        let reloaded = KeyringCipher::load_or_create_file(&dir).expect("reload file cipher");
+        assert_eq!(
+            reloaded.open(&sealed).expect("open after reload"),
+            "secret-token-value"
+        );
+
+        // Flipping the last character must fail AES-GCM authentication.
+        let mut tampered = sealed.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(reloaded.open(&tampered).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_and_wrong_length_vault_key_are_quarantined() {
+        let dir = temp_dir("corrupt");
+        let key_path = dir.join(".vault-key");
+
+        // Case 1: invalid base64
+        fs::write(&key_path, "!!!not-base64!!!").expect("write invalid base64");
+        let c1 = KeyringCipher::load_or_create_file(&dir).expect("recover from invalid base64");
+        assert_eq!(c1.open(&c1.seal("ok").unwrap()).unwrap(), "ok");
+
+        // Case 2: valid base64 with wrong byte length
+        fs::write(&key_path, B64.encode([1u8; 8])).expect("write short key");
+        let c2 = KeyringCipher::load_or_create_file(&dir).expect("recover from wrong length");
+        assert_eq!(c2.open(&c2.seal("ok2").unwrap()).unwrap(), "ok2");
+
+        let quarantined = fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".vault-key.corrupt-")
+        });
+        assert!(quarantined, "corrupt key backup should exist");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,15 @@ export function isMac(platform?: string): boolean {
   return false;
 }
 
+/** Returns true when running on Windows (`win32`). */
+export function isWindows(platform?: string): boolean {
+  const name = getPlatformName(platform);
+  if (name) return name === "win32";
+  const ua = getUserAgent();
+  if (ua) return /Windows/i.test(ua);
+  return false;
+}
+
 /** Returns true when running on Android. */
 export function isAndroid(userAgent?: string): boolean {
   return /Android/i.test(getUserAgent(userAgent));

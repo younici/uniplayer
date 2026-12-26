@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { PREFS_DEFAULTS, type BackgroundKind, type Look } from "@shared/ipc";
-import { isAndroid } from "@shared/platform";
+import { isAndroid, isWindows } from "@shared/platform";
 import { PaperButton } from "@/components/ui/Buttons";
 import { useT } from "@/i18n";
 import { call } from "@/lib/sky";
@@ -30,7 +30,7 @@ export default function Appearance() {
   const [steam, setSteam] = useState(false);
   const platform = window.sky?.platform;
   const android = platform === "android" || isAndroid();
-  const isWin = !android && platform === "win32";
+  const isWin = !android && isWindows();
   const memorySaver = !android && prefs.memorySaver;
 
   const pick = async () => {
