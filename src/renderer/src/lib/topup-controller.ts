@@ -1,0 +1,340 @@
+import type { AutopilotMode, Page, QueueSource, RepeatMode, Track } from "@shared/types";
+
+/** Queue source shape supported by the top-up controller (includes stations). */
+export type TopUpSource = QueueSource | { kind: "station"; seedId: number };
+
+/** Structured result of a `topUp()` pass so `advance()` can distinguish stops from retryable failures. */
+export type TopUpOutcome =
+  | { kind: "filled" }
+  | { kind: "stopped"; reason: "remote" | "repeatAllInOrder" | "autopilotOff" | "noSeeds" | "rebuilt" }
+  | {
+      kind: "failed";
+      reason: "error" | "relatedFailed" | "relatedEmpty" | "allFiltered" | "guardExhausted";
+      error?: unknown;
+    };
+
+/** Minimal queue state read by the top-up controller. */
+export interface TopUpState {
+  queue: Track[];
+  index: number;
+  source: TopUpSource;
+  shuffle: boolean;
+  pending: number[];
+  autoFrom: number;
+  repeat: RepeatMode;
+}
+
+/** Snapshot of autopilot session signals provided when ranking related candidates. */
+export interface AutopilotSignals {
+  anchorTrack: Track | null;
+  tracksPlayedSinceStart: number;
+  completedTracks: Track[];
+  likedSessionTracks: Track[];
+  recentPlayedIds: number[];
+  history: Track[];
+  likedIds: Set<number>;
+  skippedArtists: Map<string, number>;
+  boostedArtists: Map<string, number>;
+  rejectedIds: Set<number>;
+  autopilotEnabled: boolean;
+  autopilotMode: AutopilotMode;
+}
+
+/** Structural subset of `rankAutopilotCandidates` options injected from `@/lib/autopilot`. */
+export interface RankCandidatesOptions {
+  recentIds: Set<number>;
+  recentTitleKeys: Set<string>;
+  tailArtists: string[];
+  skippedArtists: Map<string, number>;
+  boostedArtists?: Map<string, number>;
+  keyOf?: (track: Track) => string;
+  seedWeights?: number[];
+  seedTracks?: Track[];
+  likedIds?: Set<number>;
+  familiarArtists?: Set<string>;
+  rejectedIds?: Set<number>;
+  mode?: AutopilotMode;
+  anchorDurationMs?: number;
+  anchorAltered?: boolean;
+  preferFullPlayable?: boolean;
+  maxPerArtist?: number;
+  cooldownWindow?: number;
+}
+
+/** Dependencies injected by `player.ts` (or unit tests) to keep this module pure and runtime-agnostic. */
+export interface TopUpDeps {
+  ahead: number;
+  fill: number;
+  anchorStaleAfter: number;
+  retryDelaysMs?: number[];
+  isDev?: boolean;
+  isRemote: () => boolean;
+  isStoppedAtEnd: () => boolean;
+  hasHolds: () => boolean;
+  getRebuildGen: () => number;
+  getStartsGen: () => number;
+  getState: () => TopUpState;
+  setState: (patch: Partial<TopUpState>) => void;
+  getSignals: () => AutopilotSignals;
+  playable: (t: Track | undefined) => boolean;
+  isLocalTrack: (id: number) => boolean;
+  fetchTracks: (ids: number[]) => Promise<Track[]>;
+  fetchPage: (source: TopUpSource) => Promise<Page<Track> | null>;
+  fetchSourceIds: (source: TopUpSource) => Promise<number[]>;
+  fetchRelated: (trackId: number) => Promise<Track[]>;
+  fetchUserTracks: (userId: number, cursor: string | null) => Promise<Page<Track>>;
+  fetchLikes: (cursor: string | null) => Promise<Page<Track>>;
+  resolveLocalSeed: (track: Track) => Promise<Track | null>;
+  shuffled: <T>(list: T[]) => T[];
+  spaceBatch: <T>(batch: T[], tailKeys: string[], keyOf: (item: T) => string) => T[];
+  artistKey: (track: Track) => string;
+  primaryArtistKey: (track: Track) => string;
+  normalizeTrackKey: (artist: string, title: string) => string;
+  isAlteredVersion: (title: string) => boolean;
+  pickWeightedAutopilotSeeds: (opts: {
+    anchorId: number | null;
+    anchorStale?: boolean;
+    likedSessionIds?: number[];
+    completedIds: number[];
+    fallbackId: number | null;
+  }) => { id: number; weight: number }[];
+  rankAutopilotCandidates: (seedLists: Track[][], opts: RankCandidatesOptions) => Track[];
+  nextIndex: (from: number, wrap: boolean) => number;
+  onStart: (index: number) => void;
+  onRetryLoading: () => void;
+  onStopPaused: () => void;
+  scheduleTimer: (fn: () => void, ms: number) => number;
+  clearTimer: (id: number) => void;
+  warn?: (...args: unknown[]) => void;
+  debug?: (...args: unknown[]) => void;
+}
+
+export interface TopUpController {
+  topUp: (force?: boolean) => Promise<TopUpOutcome>;
+  advance: (auto: boolean) => Promise<void>;
+  cancelRetry: () => void;
+  getLastOutcome: () => TopUpOutcome | null;
+  hasActiveRetry: () => boolean;
+}
+
+/**
+ * Coordinates queue lookahead refilling (`topUp`) and track advancement (`advance`) with
+ * explicit diagnostic outcomes and warning logs instead of silent failures.
+ */
+export function createTopUpController(deps: TopUpDeps): TopUpController {
+  let activeTopUp: Promise<TopUpOutcome> | null = null;
+  let lastTopUpOutcome: TopUpOutcome | null = null;
+  const warn = deps.warn ?? ((...args: unknown[]) => console.warn(...args));
+  const debug = deps.debug ?? ((...args: unknown[]) => console.debug(...args));
+
+  const append = (tracks: Track[]) => {
+    const fresh = tracks.filter(deps.playable);
+    if (fresh.length) deps.setState({ queue: [...deps.getState().queue, ...fresh] });
+    return fresh.length;
+  };
+
+  async function topUp(force = false): Promise<TopUpOutcome> {
+    if (deps.isRemote()) {
+      const outcome: TopUpOutcome = { kind: "stopped", reason: "remote" };
+      lastTopUpOutcome = outcome;
+      return outcome;
+    }
+    let lastAwaited: TopUpOutcome | null = null;
+    while (activeTopUp) {
+      lastAwaited = await activeTopUp;
+      if (deps.isRemote()) {
+        const outcome: TopUpOutcome = { kind: "stopped", reason: "remote" };
+        lastTopUpOutcome = outcome;
+        return outcome;
+      }
+    }
+    if (!force && deps.getState().queue.length - deps.getState().index > deps.ahead) {
+      const outcome: TopUpOutcome = lastAwaited ?? { kind: "filled" };
+      lastTopUpOutcome = outcome;
+      return outcome;
+    }
+    const run = (async (): Promise<TopUpOutcome> => {
+      const gen = deps.getRebuildGen();
+      let stage = "init";
+      try {
+        for (let guard = 0; guard < 6 && deps.getState().queue.length - deps.getState().index <= deps.ahead; guard++) {
+          const s = deps.getState();
+          if (s.pending.length) {
+            stage = "pending";
+            const take = s.pending.slice(0, deps.fill);
+            const tracks = await deps.fetchTracks(take);
+            if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+            const now = deps.getState();
+            deps.setState({ pending: now.pending.slice(take.length) });
+            const ordered = now.shuffle ? deps.spaceBatch(tracks, now.queue.slice(-4).map(deps.artistKey), deps.artistKey) : tracks;
+            append(ordered);
+            continue;
+          }
+          if (s.source.kind !== "static" && s.source.kind !== "station" && s.source.cursor) {
+            stage = "page";
+            const page = await deps.fetchPage(s.source);
+            if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+            if (!page) return { kind: "failed", reason: "error" };
+            const have = new Set(deps.getState().queue.map((t) => t.id));
+            deps.setState({ source: { ...s.source, cursor: page.next } });
+            append(page.items.filter((t) => !have.has(t.id)));
+            continue;
+          }
+          if (s.repeat === "all") {
+            if (s.shuffle && s.source.kind !== "static") {
+              stage = "repeatAll";
+              const ids = await deps.fetchSourceIds(s.source);
+              if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+              const current = s.queue[s.index]?.id;
+              deps.setState({ pending: deps.shuffled(ids.filter((id) => id !== current)) });
+              continue;
+            }
+            return { kind: "stopped", reason: "repeatAllInOrder" };
+          }
+          const sig = deps.getSignals();
+          if (!sig.autopilotEnabled) {
+            return { kind: "stopped", reason: "autopilotOff" };
+          }
+          const cur = s.queue[s.index] ?? null;
+          const hasScSignal =
+            (!!sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id)) ||
+            sig.likedSessionTracks.some((t) => !deps.isLocalTrack(t.id)) ||
+            sig.completedTracks.some((t) => !deps.isLocalTrack(t.id));
+          let fallbackSeedTrack: Track | null = cur && !deps.isLocalTrack(cur.id) ? cur : null;
+          if (!fallbackSeedTrack && cur && deps.isLocalTrack(cur.id) && !hasScSignal) {
+            stage = "resolveLocalSeed";
+            fallbackSeedTrack = await deps.resolveLocalSeed(cur);
+            if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+          }
+          const seeds = deps.pickWeightedAutopilotSeeds({
+            anchorId: sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id) ? sig.anchorTrack.id : null,
+            anchorStale: sig.tracksPlayedSinceStart >= deps.anchorStaleAfter,
+            likedSessionIds: sig.likedSessionTracks.map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
+            completedIds: sig.completedTracks.map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
+            fallbackId: fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id) ? fallbackSeedTrack.id : null,
+          });
+          if (!seeds.length) return { kind: "stopped", reason: "noSeeds" };
+          const trackById = new Map<number, Track>();
+          if (sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id)) trackById.set(sig.anchorTrack.id, sig.anchorTrack);
+          for (const t of sig.likedSessionTracks) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
+          for (const t of sig.completedTracks) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
+          if (fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id)) trackById.set(fallbackSeedTrack.id, fallbackSeedTrack);
+
+          stage = "related";
+          const settled = await Promise.allSettled(seeds.map((seed) => deps.fetchRelated(seed.id)));
+          if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+          const seedLists: Track[][] = [];
+          const seedWeights: number[] = [];
+          const seedTracks: Track[] = [];
+          let fulfilledCount = 0;
+          let failedCount = 0;
+          let emptyCount = 0;
+          let poolBefore = 0;
+          for (let i = 0; i < settled.length; i++) {
+            const res = settled[i]!;
+            if (res.status !== "fulfilled") {
+              failedCount++;
+              continue;
+            }
+            fulfilledCount++;
+            const list = res.value.filter(deps.playable);
+            poolBefore += list.length;
+            const seedTrack = trackById.get(seeds[i]!.id);
+            if (!list.length || !seedTrack) {
+              emptyCount++;
+              continue;
+            }
+            seedLists.push(list);
+            seedWeights.push(seeds[i]!.weight);
+            seedTracks.push(seedTrack);
+          }
+          if (!seedLists.length) {
+            if (deps.isDev) {
+              debug("[autopilot]", {
+                seeds: seeds.map((s) => s.id),
+                fulfilled: fulfilledCount,
+                failed: failedCount,
+                empty: emptyCount,
+                poolBefore,
+                chosen: 0,
+              });
+            }
+            return { kind: "failed", reason: fulfilledCount === 0 && failedCount > 0 ? "relatedFailed" : "relatedEmpty" };
+          }
+          const recentHistory = sig.history.slice(0, 200);
+          const qNow = deps.getState().queue;
+          const tail = qNow.slice(-200);
+          const recentIds = new Set<number>([...tail.map((t) => t.id), ...sig.recentPlayedIds, ...recentHistory.map((t) => t.id)]);
+          const recentTitleKeys = new Set<string>(
+            [...tail, ...recentHistory].map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
+          );
+          const tailArtists = qNow.slice(-4).map(deps.primaryArtistKey);
+          const familiarArtists = new Set(recentHistory.map(deps.primaryArtistKey).filter(Boolean));
+          const anchorForRules = sig.anchorTrack ?? cur;
+          stage = "rank";
+          const picks = deps.rankAutopilotCandidates(seedLists, {
+            recentIds,
+            recentTitleKeys,
+            tailArtists,
+            skippedArtists: sig.skippedArtists,
+            boostedArtists: sig.boostedArtists,
+            keyOf: deps.primaryArtistKey,
+            seedWeights,
+            seedTracks,
+            likedIds: sig.likedIds,
+            familiarArtists,
+            rejectedIds: sig.rejectedIds,
+            mode: sig.autopilotMode,
+            anchorDurationMs: anchorForRules?.durationMs,
+            anchorAltered: anchorForRules ? deps.isAlteredVersion(anchorForRules.title) : false,
+            preferFullPlayable: true,
+            maxPerArtist: 1,
+          });
+          const from = deps.getState().queue.length;
+          const added = append(picks);
+          if (deps.isDev) {
+            debug("[autopilot]", {
+              seeds: seeds.map((s) => s.id),
+              fulfilled: fulfilledCount,
+              failed: failedCount,
+              empty: emptyCount,
+              poolBefore,
+              poolAfter: picks.length,
+              chosen: added,
+            });
+          }
+          if (!added) return { kind: "failed", reason: "allFiltered" };
+          if (deps.getState().autoFrom < 0) deps.setState({ autoFrom: from });
+        }
+        return { kind: "filled" };
+      } catch (err) {
+        warn("[topUp]", stage, err);
+        return { kind: "failed", reason: "error", error: err };
+      }
+    })();
+    activeTopUp = run;
+    try {
+      const outcome = await run;
+      lastTopUpOutcome = outcome;
+      return outcome;
+    } finally {
+      if (activeTopUp === run) activeTopUp = null;
+    }
+  }
+
+  async function advance(auto: boolean): Promise<void> {
+    await topUp(true);
+    const { index, repeat } = deps.getState();
+    const next = deps.nextIndex(index, repeat === "all" || !auto);
+    if (next >= 0) deps.onStart(next);
+    else deps.onStopPaused();
+  }
+
+  return {
+    topUp,
+    advance,
+    cancelRetry: () => undefined,
+    getLastOutcome: () => lastTopUpOutcome,
+    hasActiveRetry: () => false,
+  };
+}

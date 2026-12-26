@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Page, Track } from "../../../shared/types.ts";
+import {
+  isAlteredVersion,
+  normalizeTrackKey,
+  pickWeightedAutopilotSeeds,
+  primaryArtistKey,
+  rankAutopilotCandidates,
+} from "./autopilot.ts";
+import { artistKey, spaceBatch } from "./smart-shuffle.ts";
+import {
+  createTopUpController,
+  type AutopilotSignals,
+  type TopUpDeps,
+  type TopUpState,
+} from "./topup-controller.ts";
+
+function makeTrack(id: number, artist = `Artist ${id}`, title = `Track ${id}`, userId = id): Track {
+  return {
+    id,
+    title,
+    artist,
+    user: { id: userId, username: artist, permalinkUrl: `https://soundcloud.com/u/${userId}` },
+    durationMs: 180_000,
+    artworkUrl: null,
+    waveformUrl: null,
+    permalinkUrl: `https://soundcloud.com/t/${id}`,
+    playability: "ok",
+  };
+}
+
+function emptyPage(): Page<Track> {
+  return { items: [], next: null };
+}
+
+function createHarness(overrides: Partial<TopUpDeps> = {}, initialState?: Partial<TopUpState>, initialSignals?: Partial<AutopilotSignals>) {
+  const seed = makeTrack(1, "Seed Artist", "Seed Song", 10);
+  const state: TopUpState = {
+    queue: [seed],
+    index: 0,
+    source: { kind: "static" },
+    shuffle: false,
+    pending: [],
+    autoFrom: -1,
+    repeat: "off",
+    ...initialState,
+  };
+  const signals: AutopilotSignals = {
+    anchorTrack: seed,
+    tracksPlayedSinceStart: 0,
+    completedTracks: [],
+    likedSessionTracks: [],
+    recentPlayedIds: [seed.id],
+    history: [],
+    likedIds: new Set(),
+    skippedArtists: new Map(),
+    boostedArtists: new Map(),
+    rejectedIds: new Set(),
+    autopilotEnabled: true,
+    autopilotMode: "similar",
+    ...initialSignals,
+  };
+
+  let remote = false;
+  let stopAtEnd = false;
+  let holds = 0;
+  let rebuildGen = 0;
+  let startsGen = 0;
+  const started: number[] = [];
+  let loadingCount = 0;
+  let pausedCount = 0;
+  const warnings: unknown[][] = [];
+  const debugs: unknown[][] = [];
+
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  const scheduledDelays: number[] = [];
+
+  const playable = (t: Track | undefined) => !!t && (t.playability === "ok" || t.playability === "preview");
+
+  const deps: TopUpDeps = {
+    ahead: 3,
+    fill: 2,
+    anchorStaleAfter: 10,
+    retryDelaysMs: [10, 20, 30],
+    isDev: true,
+    isRemote: () => remote,
+    isStoppedAtEnd: () => stopAtEnd,
+    hasHolds: () => holds > 0,
+    getRebuildGen: () => rebuildGen,
+    getStartsGen: () => startsGen,
+    getState: () => state,
+    setState: (patch) => Object.assign(state, patch),
+    getSignals: () => signals,
+    playable,
+    isLocalTrack: (id) => id >= 9_000_000_000_000_000,
+    fetchTracks: async (ids) => ids.map((id) => makeTrack(id)),
+    fetchPage: async () => emptyPage(),
+    fetchSourceIds: async () => [],
+    fetchRelated: async () => [],
+    fetchUserTracks: async () => emptyPage(),
+    fetchLikes: async () => emptyPage(),
+    resolveLocalSeed: async () => null,
+    shuffled: (list) => [...list],
+    spaceBatch,
+    artistKey,
+    primaryArtistKey,
+    normalizeTrackKey,
+    isAlteredVersion,
+    pickWeightedAutopilotSeeds,
+    rankAutopilotCandidates,
+    nextIndex: (from, wrap) => {
+      for (let i = from + 1; i < state.queue.length; i++) if (playable(state.queue[i])) return i;
+      if (wrap) for (let i = 0; i <= from && i < state.queue.length; i++) if (playable(state.queue[i])) return i;
+      return -1;
+    },
+    onStart: (idx) => {
+      startsGen++;
+      started.push(idx);
+    },
+    onRetryLoading: () => {
+      loadingCount++;
+    },
+    onStopPaused: () => {
+      pausedCount++;
+    },
+    scheduleTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      scheduledDelays.push(ms);
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+    warn: (...args) => warnings.push(args),
+    debug: (...args) => debugs.push(args),
+    ...overrides,
+  };
+
+  const controller = createTopUpController(deps);
+
+  const flushNextTimer = async () => {
+    const first = timers.entries().next();
+    if (first.done) return false;
+    const [id, entry] = first.value;
+    timers.delete(id);
+    entry.fn();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    return true;
+  };
+
+  return {
+    controller,
+    state,
+    signals,
+    started,
+    warnings,
+    debugs,
+    timers,
+    scheduledDelays,
+    get loadingCount() {
+      return loadingCount;
+    },
+    get pausedCount() {
+      return pausedCount;
+    },
+    setRemote(v: boolean) {
+      remote = v;
+    },
+    setStopAtEnd(v: boolean) {
+      stopAtEnd = v;
+    },
+    setHolds(v: number) {
+      holds = v;
+    },
+    bumpRebuild() {
+      rebuildGen++;
+      controller.cancelRetry();
+    },
+    bumpStarts() {
+      startsGen++;
+      controller.cancelRetry();
+    },
+    flushNextTimer,
+  };
+}
+
+test("topUp logs errors and returns structured failed outcomes with dev debug diagnostics", async () => {
+  const errBoom = new Error("fetch boom");
+  const hErr = createHarness(
+    {
+      fetchTracks: async () => {
+        throw errBoom;
+      },
+    },
+    { pending: [101, 102] },
+  );
+  const outErr = await hErr.controller.topUp(true);
+  assert.deepEqual(outErr, { kind: "failed", reason: "error", error: errBoom });
+  assert.equal(hErr.warnings.length, 1);
+  assert.equal(hErr.warnings[0]?.[0], "[topUp]");
+  assert.equal(hErr.warnings[0]?.[1], "pending");
+
+  const hRelFail = createHarness({
+    fetchRelated: async () => {
+      throw new Error("related down");
+    },
+  });
+  assert.deepEqual(await hRelFail.controller.topUp(true), { kind: "failed", reason: "relatedFailed" });
+  assert.equal(hRelFail.debugs.length, 1);
+
+  const hRelEmpty = createHarness({ fetchRelated: async () => [] });
+  assert.deepEqual(await hRelEmpty.controller.topUp(true), { kind: "failed", reason: "relatedEmpty" });
+
+  const hFiltered = createHarness(
+    { fetchRelated: async () => [makeTrack(99, "Bad Artist", "Bad Track")] },
+    {},
+    { rejectedIds: new Set([99]) },
+  );
+  assert.deepEqual(await hFiltered.controller.topUp(true), { kind: "failed", reason: "allFiltered" });
+  assert.equal(hFiltered.debugs.length, 1);
+});
+
+test("4. intentional stops return stopped outcomes and never schedule retries", async () => {
+  const rRemote = createHarness();
+  rRemote.setRemote(true);
+  assert.deepEqual(await rRemote.controller.topUp(true), { kind: "stopped", reason: "remote" });
+  await rRemote.controller.advance(true);
+  assert.equal(rRemote.scheduledDelays.length, 0);
+
+  const rAutopilotOff = createHarness({}, {}, { autopilotEnabled: false });
+  assert.deepEqual(await rAutopilotOff.controller.topUp(true), { kind: "stopped", reason: "autopilotOff" });
+  await rAutopilotOff.controller.advance(true);
+  assert.equal(rAutopilotOff.scheduledDelays.length, 0);
+
+  const rRepeatAll = createHarness({}, { repeat: "all" });
+  assert.deepEqual(await rRepeatAll.controller.topUp(true), { kind: "stopped", reason: "repeatAllInOrder" });
+  await rRepeatAll.controller.advance(true);
+  assert.equal(rRepeatAll.scheduledDelays.length, 0);
+
+  const rStopAtEnd = createHarness({ fetchRelated: async () => { throw new Error("boom"); } });
+  rStopAtEnd.setStopAtEnd(true);
+  await rStopAtEnd.controller.advance(true);
+  assert.equal(rStopAtEnd.scheduledDelays.length, 0);
+
+  const rHolds = createHarness({ fetchRelated: async () => { throw new Error("boom"); } });
+  rHolds.setHolds(1);
+  await rHolds.controller.advance(true);
+  assert.equal(rHolds.scheduledDelays.length, 0);
+
+  const rRepeatOne = createHarness(
+    { fetchRelated: async () => { throw new Error("boom"); } },
+    { repeat: "one" },
+  );
+  await rRepeatOne.controller.advance(true);
+  assert.equal(rRepeatOne.scheduledDelays.length, 0);
+});

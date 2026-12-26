@@ -7,6 +7,7 @@ import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, pickWei
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { artistKey, balancedShuffle, spaceBatch } from "@/lib/smart-shuffle";
+import { createTopUpController, type TopUpOutcome, type TopUpSource } from "@/lib/topup-controller";
 import { useLikes } from "./likes";
 import { useSettings } from "./settings";
 import { useUi } from "./ui";
@@ -404,9 +405,7 @@ async function shuffleWholeList() {
 
 // ---- keeping the queue filled -------------------------------------------------------------------------------------
 
-let activeTopUp: Promise<void> | null = null;
-
-async function fetchPage(source: QueueSource): Promise<Page<Track> | null> {
+async function fetchPage(source: TopUpSource): Promise<Page<Track> | null> {
   switch (source.kind) {
     case "likes":
       if (!source.cursor) return null;
@@ -424,142 +423,82 @@ async function fetchPage(source: QueueSource): Promise<Page<Track> | null> {
   }
 }
 
-const append = (tracks: Track[]) => {
-  const fresh = tracks.filter(playable);
-  if (fresh.length) set({ queue: [...get().queue, ...fresh] });
-  return fresh.length;
-};
+const topUpController = createTopUpController({
+  ahead: AHEAD,
+  fill: FILL,
+  anchorStaleAfter: ANCHOR_STALE_AFTER,
+  isDev: import.meta.env.DEV,
+  isRemote: () => !!remote,
+  isStoppedAtEnd: () => stopAtEnd,
+  hasHolds: () => holds > 0,
+  getRebuildGen: () => rebuild,
+  getStartsGen: () => starts,
+  getState: () => {
+    const s = get();
+    return {
+      queue: s.queue,
+      index: s.index,
+      source: s.source,
+      shuffle: s.shuffle,
+      pending: s.pending,
+      autoFrom: s.autoFrom,
+      repeat: s.repeat,
+    };
+  },
+  setState: (patch) => set(patch as Partial<PlayerStore>),
+  getSignals: () => {
+    const settingsState = useSettings.getState();
+    return {
+      anchorTrack,
+      tracksPlayedSinceStart,
+      completedTracks,
+      likedSessionTracks,
+      recentPlayedIds,
+      history: settingsState.history,
+      likedIds: useLikes.getState().ids,
+      skippedArtists,
+      boostedArtists,
+      rejectedIds: activeRejectedIds(),
+      autopilotEnabled: settingsState.prefs.autopilot,
+      autopilotMode: settingsState.prefs.autopilotMode,
+    };
+  },
+  playable,
+  isLocalTrack,
+  fetchTracks: (ids) => call("data:tracks", ids),
+  fetchPage,
+  fetchSourceIds: (source) => sourceIds(source as QueueSource),
+  fetchRelated: (trackId) => call("data:related", trackId),
+  fetchUserTracks: (userId, cursor) => call("data:userTracks", userId, cursor),
+  fetchLikes: (cursor) => call("data:likes", cursor),
+  resolveLocalSeed,
+  shuffled,
+  spaceBatch,
+  artistKey,
+  primaryArtistKey,
+  normalizeTrackKey,
+  isAlteredVersion,
+  pickWeightedAutopilotSeeds,
+  rankAutopilotCandidates,
+  nextIndex,
+  onStart: (index) => start(index),
+  onRetryLoading: () => set({ status: "loading" }),
+  onStopPaused: () => {
+    engine.pause();
+    engine.seek(0);
+    set({ status: "paused" });
+  },
+  scheduleTimer: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer: (id) => window.clearTimeout(id),
+});
 
 /**
  * Keeps a few tracks queued ahead. In order: the next ids from `pending`; else the next page of the list (in list
  * order); else the list is really over: repeat "all" starts it again (a fresh shuffle when shuffled), and with
  * repeat off the autopilot continues with similar tracks. The autopilot never steps in while any of the list is left.
  */
-async function topUp(force = false) {
-  if (remote) return;
-  while (activeTopUp) {
-    await activeTopUp;
-    if (remote) return;
-  }
-  if (!force && get().queue.length - get().index > AHEAD) return;
-  const run = (async () => {
-    const gen = rebuild;
-    try {
-      for (let guard = 0; guard < 6 && get().queue.length - get().index <= AHEAD; guard++) {
-        const s = get();
-        if (s.pending.length) {
-          const take = s.pending.slice(0, FILL);
-          const tracks = await call("data:tracks", take);
-          if (gen !== rebuild) return;
-          const now = get();
-          set({ pending: now.pending.slice(take.length) });
-          const ordered = now.shuffle ? spaceBatch(tracks, now.queue.slice(-4).map(artistKey), artistKey) : tracks;
-          append(ordered);
-          continue;
-        }
-        if (s.source.kind !== "static" && s.source.cursor) {
-          const page = await fetchPage(s.source);
-          if (gen !== rebuild) return;
-          if (!page) break;
-          const have = new Set(get().queue.map((t) => t.id));
-          set({ source: { ...s.source, cursor: page.next } });
-          append(page.items.filter((t) => !have.has(t.id)));
-          continue;
-        }
-        // the list is over
-        if (s.repeat === "all") {
-          if (s.shuffle && s.source.kind !== "static") {
-            const ids = await sourceIds(s.source);
-            if (gen !== rebuild) return;
-            const current = s.queue[s.index]?.id;
-            set({ pending: shuffled(ids.filter((id) => id !== current)) });
-            continue;
-          }
-          break; // in order: advance() wraps around to the first track
-        }
-        if (!useSettings.getState().prefs.autopilot) break;
-        const cur = s.queue[s.index] ?? null;
-        const hasScSignal =
-          (!!anchorTrack && !isLocalTrack(anchorTrack.id)) ||
-          likedSessionTracks.some((t) => !isLocalTrack(t.id)) ||
-          completedTracks.some((t) => !isLocalTrack(t.id));
-        let fallbackSeedTrack: Track | null = cur && !isLocalTrack(cur.id) ? cur : null;
-        if (!fallbackSeedTrack && cur && isLocalTrack(cur.id) && !hasScSignal) {
-          fallbackSeedTrack = await resolveLocalSeed(cur);
-          if (gen !== rebuild) return;
-        }
-        const seeds = pickWeightedAutopilotSeeds({
-          anchorId: anchorTrack && !isLocalTrack(anchorTrack.id) ? anchorTrack.id : null,
-          anchorStale: tracksPlayedSinceStart >= ANCHOR_STALE_AFTER,
-          likedSessionIds: likedSessionTracks.map((t) => t.id).filter((id) => !isLocalTrack(id)),
-          completedIds: completedTracks.map((t) => t.id).filter((id) => !isLocalTrack(id)),
-          fallbackId: fallbackSeedTrack && !isLocalTrack(fallbackSeedTrack.id) ? fallbackSeedTrack.id : null,
-        });
-        if (!seeds.length) break;
-        const trackById = new Map<number, Track>();
-        if (anchorTrack && !isLocalTrack(anchorTrack.id)) trackById.set(anchorTrack.id, anchorTrack);
-        for (const t of likedSessionTracks) if (!isLocalTrack(t.id)) trackById.set(t.id, t);
-        for (const t of completedTracks) if (!isLocalTrack(t.id)) trackById.set(t.id, t);
-        if (fallbackSeedTrack && !isLocalTrack(fallbackSeedTrack.id)) trackById.set(fallbackSeedTrack.id, fallbackSeedTrack);
-        const settled = await Promise.allSettled(seeds.map((seed) => call("data:related", seed.id)));
-        if (gen !== rebuild) return;
-        const seedLists: Track[][] = [];
-        const seedWeights: number[] = [];
-        const seedTracks: Track[] = [];
-        for (let i = 0; i < settled.length; i++) {
-          const res = settled[i]!;
-          if (res.status !== "fulfilled") continue;
-          const list = res.value.filter(playable);
-          const seedTrack = trackById.get(seeds[i]!.id);
-          if (!list.length || !seedTrack) continue;
-          seedLists.push(list);
-          seedWeights.push(seeds[i]!.weight);
-          seedTracks.push(seedTrack);
-        }
-        if (!seedLists.length) break;
-        const settingsState = useSettings.getState();
-        const recentHistory = settingsState.history.slice(0, 200);
-        const qNow = get().queue;
-        const tail = qNow.slice(-200);
-        const recentIds = new Set<number>([...tail.map((t) => t.id), ...recentPlayedIds, ...recentHistory.map((t) => t.id)]);
-        const recentTitleKeys = new Set<string>(
-          [...tail, ...recentHistory].map((t) => normalizeTrackKey(t.artist, t.title)).filter(Boolean),
-        );
-        const tailArtists = qNow.slice(-4).map(primaryArtistKey);
-        const familiarArtists = new Set(recentHistory.map(primaryArtistKey).filter(Boolean));
-        const anchorForRules = anchorTrack ?? cur;
-        const picks = rankAutopilotCandidates(seedLists, {
-          recentIds,
-          recentTitleKeys,
-          tailArtists,
-          skippedArtists,
-          boostedArtists,
-          keyOf: primaryArtistKey,
-          seedWeights,
-          seedTracks,
-          likedIds: useLikes.getState().ids,
-          familiarArtists,
-          rejectedIds: activeRejectedIds(),
-          mode: settingsState.prefs.autopilotMode,
-          anchorDurationMs: anchorForRules?.durationMs,
-          anchorAltered: anchorForRules ? isAlteredVersion(anchorForRules.title) : false,
-          preferFullPlayable: true,
-          maxPerArtist: 1,
-        });
-        const from = get().queue.length;
-        if (!append(picks)) break;
-        if (get().autoFrom < 0) set({ autoFrom: from });
-      }
-    } catch {
-      /* can't grow right now: the queue just ends here */
-    }
-  })();
-  activeTopUp = run;
-  try {
-    await run;
-  } finally {
-    if (activeTopUp === run) activeTopUp = null;
-  }
+function topUp(force = false): Promise<TopUpOutcome> {
+  return topUpController.topUp(force);
 }
 
 /** Next playable index after `from` (wrapping when allowed), or -1. */
@@ -663,16 +602,8 @@ subscribeActivity(() => {
   if (getActivity() !== "hidden" && trackLoadedInEngine) usePosition.setState({ position: engine.currentTime() });
 });
 
-async function advance(auto: boolean) {
-  await topUp(true);
-  const { index, repeat } = get();
-  const next = nextIndex(index, repeat === "all" || !auto);
-  if (next >= 0) start(next);
-  else {
-    engine.pause();
-    engine.seek(0);
-    set({ status: "paused" });
-  }
+function advance(auto: boolean) {
+  return topUpController.advance(auto);
 }
 
 // ---- actions ------------------------------------------------------------------------------------------------------
