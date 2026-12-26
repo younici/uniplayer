@@ -799,7 +799,7 @@ impl UniPlayerRuntime {
             "account:password" => {
                 let old: String = arg(args, 0)?;
                 let password: String = arg(args, 1)?;
-                let sign_out_others = opt_arg::<bool>(args, 2)?.unwrap_or(false);
+                let sign_out_others = opt_arg::<bool>(args, 2)?.unwrap_or(true);
                 self.accounts
                     .change_password(&old, &password, sign_out_others)
                     .await

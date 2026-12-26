@@ -206,28 +206,42 @@ pub struct RequestOptions {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DocState {
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     version: u64,
+    #[serde(default)]
     server: Option<Doc>,
+    #[serde(default)]
     shadow: Option<Doc>,
+    #[serde(default)]
     rev: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedState {
+    #[serde(default)]
     tag: String,
+    #[serde(default)]
     clock: i64,
+    #[serde(default)]
     offset: i64,
+    #[serde(default)]
     vault: Option<String>,
+    #[serde(default)]
     seq: u64,
+    #[serde(default)]
     docs: BTreeMap<String, DocState>,
+    #[serde(default)]
     legacy_at: u64,
+    #[serde(default)]
     account: Option<AccountInfo>,
     #[serde(default)]
     no_auto_key: bool,
     #[serde(default)]
     drop_key_after_sync: bool,
+    #[serde(default)]
     last_at: Option<u64>,
 }
 
@@ -278,12 +292,19 @@ fn random_tag() -> String {
 }
 
 fn load_state(path: &Path) -> PersistedState {
-    let mut st = match std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
-    {
-        Some(parsed) => parsed,
-        None => PersistedState::new_empty(),
+    let mut st = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<PersistedState>(&bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to parse persisted sync state; starting fresh"
+                );
+                PersistedState::new_empty()
+            }
+        },
+        Err(_) => PersistedState::new_empty(),
     };
     st.ensure_tag();
     st
@@ -886,6 +907,7 @@ impl SyncEngine {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
 
+        let method_str = method.as_str().to_owned();
         let mut req = client
             .request(method, url)
             .headers(headers)
@@ -897,18 +919,24 @@ impl SyncEngine {
             req = req.body(encoded);
         }
 
-        let res = req
-            .send()
-            .await
-            .map_err(|_| SyncError::Offline("UniPlayer's server didn't answer".to_string()))?;
+        let res = req.send().await.map_err(|err| {
+            tracing::warn!(method = %method_str, path, error = %err, "sync HTTP request failed");
+            SyncError::Offline("UniPlayer's server didn't answer".to_string())
+        })?;
         let status = res.status().as_u16();
         let res_headers = res.headers().clone();
 
         if opts.binary && (200..300).contains(&status) {
-            let bytes = res
-                .bytes()
-                .await
-                .map_err(|_| SyncError::Offline("UniPlayer's server didn't answer".to_string()))?;
+            let bytes = res.bytes().await.map_err(|err| {
+                tracing::warn!(
+                    method = %method_str,
+                    path,
+                    status,
+                    error = %err,
+                    "sync binary response read failed"
+                );
+                SyncError::Offline("UniPlayer's server didn't answer".to_string())
+            })?;
             return Ok(Answer {
                 status,
                 body: None,
@@ -917,10 +945,16 @@ impl SyncEngine {
             });
         }
 
-        let text = res
-            .text()
-            .await
-            .map_err(|_| SyncError::Offline("UniPlayer's server didn't answer".to_string()))?;
+        let text = res.text().await.map_err(|err| {
+            tracing::warn!(
+                method = %method_str,
+                path,
+                status,
+                error = %err,
+                "sync text response read failed"
+            );
+            SyncError::Offline("UniPlayer's server didn't answer".to_string())
+        })?;
         let body = if text.is_empty() {
             None
         } else {
@@ -1103,6 +1137,15 @@ impl SyncEngine {
             headers: vec![("x-vault-write".to_string(), write_header)],
             write: Some(keys.write_token),
         })
+    }
+
+    /// Refreshes the cached sync mode from the secret vault and publishes the updated status.
+    ///
+    /// Called at startup right after secret migration so the UI immediately sees signed-in or
+    /// migrated accounts instead of waiting for the delayed background sync loop.
+    pub async fn refresh_status(&self) {
+        self.refresh_mode_cache().await;
+        self.emit_status();
     }
 
     async fn refresh_mode_cache(&self) {

@@ -639,6 +639,7 @@ pub fn run() {
                     )
                     .await;
                 }
+                rt_startup.sync.refresh_status().await;
                 if let Err(err) = rt_startup.auth.restore().await {
                     tracing::warn!(error = %err, "failed to restore saved SoundCloud auth token");
                 }

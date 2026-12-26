@@ -41,7 +41,11 @@ fn device_descriptor() -> Value {
     {
         json!({ "name": "macOS", "platform": "mac" })
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        json!({ "name": "Android", "platform": "android" })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
         json!({ "name": "Linux", "platform": "linux" })
     }
@@ -235,7 +239,7 @@ impl AccountClient {
             &keys.dek,
             had_key,
         )
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -321,7 +325,7 @@ impl AccountClient {
             &dek,
             had_backup_key,
         )
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -399,7 +403,7 @@ impl AccountClient {
             &keys.dek,
             had_backup_key,
         )
-        .await;
+        .await?;
         Ok(login)
     }
 
@@ -617,19 +621,20 @@ impl AccountClient {
         device_cookie: &str,
         dek: &[u8; 32],
         drop_key: bool,
-    ) {
+    ) -> Result<(), SyncError> {
         let dek_hex = encode_key_hex(dek);
-        let _ = self.engine.secrets().set(SECRET_VAULT_KEY, &dek_hex).await;
-        let _ = self
-            .engine
+        self.engine
+            .secrets()
+            .set(SECRET_VAULT_KEY, &dek_hex)
+            .await?;
+        self.engine
             .secrets()
             .set(SECRET_ACCOUNT_SESSION, session)
-            .await;
-        let _ = self
-            .engine
+            .await?;
+        self.engine
             .secrets()
             .set(SECRET_DEVICE_COOKIE, device_cookie)
-            .await;
+            .await?;
         self.engine
             .set_account(Some(AccountInfo { login, vault }), false, drop_key)
             .await;
@@ -637,5 +642,6 @@ impl AccountClient {
         tokio::spawn(async move {
             engine.sync_now().await;
         });
+        Ok(())
     }
 }
