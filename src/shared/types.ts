@@ -32,6 +32,14 @@ export type Playability = "ok" | "preview" | "blocked" | "drm";
  */
 export type AutopilotMode = "similar" | "discovery" | "familiar";
 
+/**
+ * Target loudness profile for Spotify-style volume normalization:
+ * - `quiet`: -19 dBFS / LUFS, preserves dynamics;
+ * - `normal`: -14 dBFS / LUFS, balanced default;
+ * - `loud`: -11 dBFS / LUFS, boosts quiet tracks with peak limiting.
+ */
+export type NormalizeLevel = "quiet" | "normal" | "loud";
+
 export interface Track {
   id: number;
   title: string;

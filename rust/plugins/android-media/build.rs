@@ -6,6 +6,7 @@ const COMMANDS: &[&str] = &[
     "seek",
     "setVolume",
     "setMuted",
+    "setNormalization",
     "updateMetadata",
     "dispatchCommand",
     "openCustomTab",

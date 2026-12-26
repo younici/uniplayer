@@ -348,6 +348,32 @@ Denies the setMuted command without any pre-configured scope.
 <tr>
 <td>
 
+`uniplayer-plugin-android-media:allow-setNormalization`
+
+</td>
+<td>
+
+Enables the setNormalization command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`uniplayer-plugin-android-media:deny-setNormalization`
+
+</td>
+<td>
+
+Denies the setNormalization command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `uniplayer-plugin-android-media:allow-setVolume`
 
 </td>

@@ -22,10 +22,10 @@ pub use lyrics::{
 pub use prefs::{
     AppInfo, AuthMode, AuthStatus, AutopilotRejected, BackgroundKind, BgFileType, BgSource,
     BlockedArtist, Design, EQ_BANDS, EqSettings, HotkeyAction, Hotkeys, Language, LocalTheme, Look,
-    NetCheck, PinnedPlaylist, PlayerCommand, PlayerInfo, PlayerSnapshot, PlayerTrackInfo,
-    PopupCorner, Prefs, ProxyMode, ProxyRoute, ProxySettings, QualityPref, RendererState,
-    RepeatMode, SpectrumColor, SpectrumLook, SpectrumPlace, SpectrumStyle, StreamQuality,
-    UpdateStatus, WindowActivity, with_pref_defaults,
+    NetCheck, NormalizeLevel, PinnedPlaylist, PlayerCommand, PlayerInfo, PlayerSnapshot,
+    PlayerTrackInfo, PopupCorner, Prefs, ProxyMode, ProxyRoute, ProxySettings, QualityPref,
+    RendererState, RepeatMode, SpectrumColor, SpectrumLook, SpectrumPlace, SpectrumStyle,
+    StreamQuality, UpdateStatus, WindowActivity, with_pref_defaults,
 };
 pub use social::{
     Friend, FriendRequest, Friends, Message, MessageState, ModRoles, Room, RoomHistoryEntry,

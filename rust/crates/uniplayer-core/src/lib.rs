@@ -193,5 +193,15 @@ mod tests {
         let ev_json = serde_json::to_string(&ev).unwrap();
         assert!(ev_json.contains("\"snippetDetected\""));
         assert!(ev_json.contains("\"trackId\""));
+
+        let norm = AudioCommand::SetNormalization {
+            enabled: true,
+            level: uniplayer_types::NormalizeLevel::Loud,
+        };
+        let norm_json = serde_json::to_string(&norm).unwrap();
+        assert_eq!(
+            norm_json,
+            r#"{"setNormalization":{"enabled":true,"level":"loud"}}"#
+        );
     }
 }

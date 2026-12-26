@@ -50,17 +50,18 @@ export function Toggle({ on, onChange, label, disabled = false, id }: { on: bool
 }
 
 /** Pick one of a few: torn paper chips (the active one glows). */
-export function Choice<T extends string>({ value, options, onChange, label }: { value: T; options: [T, string][]; onChange: (v: T) => void; label: string }) {
+export function Choice<T extends string>({ value, options, onChange, label, disabled = false }: { value: T; options: [T, string][]; onChange: (v: T) => void; label: string; disabled?: boolean }) {
   return (
-    <div role="radiogroup" aria-label={label} className="flex flex-wrap gap-1.5">
+    <div role="radiogroup" aria-label={label} aria-disabled={disabled || undefined} className="flex flex-wrap gap-1.5">
       {options.map(([v, text]) => (
         <button
           key={v}
           type="button"
           role="radio"
           aria-checked={value === v}
+          disabled={disabled}
           onClick={() => onChange(v)}
-          className={`torn px-3 py-1 text-sm transition-colors ${value === v ? "marker-fill font-semibold" : "paper-fill text-muted hover:text-text"}`}
+          className={`torn px-3 py-1 text-sm transition-colors disabled:cursor-not-allowed ${value === v ? "marker-fill font-semibold" : "paper-fill text-muted hover:text-text"}`}
         >
           {text}
         </button>

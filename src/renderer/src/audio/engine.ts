@@ -2,7 +2,7 @@ import type HlsType from "hls.js";
 import type { ErrorData } from "hls.js";
 import { EQ_BANDS } from "@shared/ipc";
 import { isTauri } from "@shared/platform";
-import type { ErrorCode, StreamInfo, Track } from "@shared/types";
+import type { ErrorCode, NormalizeLevel, StreamInfo, Track } from "@shared/types";
 import { call, errorCode, invokeRaw, onRaw } from "@/lib/sky";
 
 /**
@@ -39,12 +39,32 @@ let muted = false;
 let crossfade = 0;
 let sinkId = "";
 
-// ---- the optional Web Audio chain (equalizer) ---------------------------------------------------------------------
+// ---- the optional Web Audio chain (equalizer & volume normalization) ----------------------------------------------
+
+const NORM_TARGETS_DB: Record<NormalizeLevel, number> = {
+  quiet: -19,
+  normal: -14,
+  loud: -11,
+};
+const NORM_GATE_DB = -55;
+const NORM_MIN_DB = -18;
+const NORM_MAX_DB = 9;
+const NORM_ATTACK_SEC = 0.08;
+const NORM_RELEASE_SEC = 0.6;
+const NORM_INTERVAL_MS = 100;
 
 let ctx: AudioContext | null = null;
 let bus: GainNode | null = null;
 let filters: BiquadFilterNode[] = [];
+let normAnalyser: AnalyserNode | null = null;
+let normBuffer: Float32Array<ArrayBuffer> | null = null;
+let normalizeGain: GainNode | null = null;
+let limiter: DynamicsCompressorNode | null = null;
+let masterGain: GainNode | null = null;
+let normTimer = 0;
 let eq = { enabled: false, gains: EQ_BANDS.map(() => 0) as number[] };
+let normEnabled = false;
+let normLevel: NormalizeLevel = "normal";
 
 function graph() {
   if (ctx) return ctx;
@@ -57,16 +77,106 @@ function graph() {
     f.Q.value = 1.1;
     return f;
   });
+  // Measure loudness after EQ and crossfade mix, but before normalization and master volume so user volume never feeds back into the follower.
+  normAnalyser = ctx.createAnalyser();
+  normAnalyser.fftSize = 2048;
+  normBuffer = new Float32Array(normAnalyser.fftSize);
+  normalizeGain = ctx.createGain();
+  normalizeGain.gain.value = 1;
+  limiter = ctx.createDynamicsCompressor();
+  masterGain = ctx.createGain();
+
   bus.connect(filters[0]!);
-  filters.forEach((f, i) => f.connect(filters[i + 1] ?? ctx!.destination));
+  filters.forEach((f, i) => {
+    if (i < filters.length - 1) f.connect(filters[i + 1]!);
+  });
+  const eqOut = filters[filters.length - 1]!;
+  eqOut.connect(normAnalyser);
+  eqOut.connect(normalizeGain);
+  normalizeGain.connect(limiter);
+  limiter.connect(masterGain);
+  masterGain.connect(ctx.destination);
+
   for (const deck of decks) deck.route();
+  applyMasterGain();
   applyEq();
+  applyNormalization();
   if (sinkId) void applySink();
   return ctx;
 }
 
+function applyMasterGain() {
+  if (masterGain) masterGain.gain.value = muted ? 0 : volume * volume;
+}
+
 function applyEq() {
   filters.forEach((f, i) => (f.gain.value = eq.enabled ? (eq.gains[i] ?? 0) : 0));
+}
+
+function applyNormalization() {
+  if (!ctx || !normalizeGain || !limiter) return;
+  const now = ctx.currentTime;
+  if (normEnabled) {
+    limiter.threshold.setValueAtTime(-1.5, now);
+    limiter.knee.setValueAtTime(6, now);
+    limiter.ratio.setValueAtTime(12, now);
+    limiter.attack.setValueAtTime(0.003, now);
+    limiter.release.setValueAtTime(0.15, now);
+  } else {
+    // Ratio 1:1 with a 0 dB threshold turns the compressor into a click-free bypass.
+    limiter.threshold.setValueAtTime(0, now);
+    limiter.knee.setValueAtTime(0, now);
+    limiter.ratio.setValueAtTime(1, now);
+    normalizeGain.gain.cancelScheduledValues(now);
+    normalizeGain.gain.setTargetAtTime(1, now, 0.12);
+  }
+}
+
+function resetNormalizationGain() {
+  if (!ctx || !normalizeGain) return;
+  const now = ctx.currentTime;
+  normalizeGain.gain.cancelScheduledValues(now);
+  normalizeGain.gain.setValueAtTime(1, now);
+}
+
+function stepNormalization() {
+  if (!normEnabled || !ctx || ctx.state !== "running" || !normAnalyser || !normBuffer || !normalizeGain) return;
+  if (decks.every((d) => d.audio.paused)) {
+    stopNormTimer();
+    return;
+  }
+  normAnalyser.getFloatTimeDomainData(normBuffer);
+  let sum = 0;
+  for (let i = 0; i < normBuffer.length; i++) {
+    const s = normBuffer[i]!;
+    sum += s * s;
+  }
+  const rms = Math.sqrt(sum / normBuffer.length);
+  if (rms <= 0) return;
+  const rmsDb = 20 * Math.log10(rms);
+  if (rmsDb < NORM_GATE_DB) return;
+  const targetDb = NORM_TARGETS_DB[normLevel];
+  const gainDb = Math.max(NORM_MIN_DB, Math.min(NORM_MAX_DB, targetDb - rmsDb));
+  const desiredGain = 10 ** (gainDb / 20);
+  const current = normalizeGain.gain.value;
+  // Pull loud passages down quickly and let quiet passages rise gently so dynamics stay natural.
+  const tc = desiredGain < current ? NORM_ATTACK_SEC : NORM_RELEASE_SEC;
+  normalizeGain.gain.setTargetAtTime(desiredGain, ctx.currentTime, tc);
+}
+
+function stopNormTimer() {
+  if (!normTimer) return;
+  window.clearInterval(normTimer);
+  normTimer = 0;
+}
+
+function syncNormTimer() {
+  if (normEnabled && !isTauri() && ctx && decks.some((d) => !d.audio.paused)) {
+    if (!normTimer) normTimer = window.setInterval(stepNormalization, NORM_INTERVAL_MS);
+    if (ctx.state === "suspended") void ctx.resume();
+  } else {
+    stopNormTimer();
+  }
 }
 
 /** with the equalizer on, the audio graph sleeps while nothing plays (it would keep a thread busy) */
@@ -74,7 +184,10 @@ let sleepTimer = 0;
 function sleepSoon() {
   window.clearTimeout(sleepTimer);
   sleepTimer = window.setTimeout(() => {
-    if (ctx && decks.every((d) => d.audio.paused)) void ctx.suspend();
+    if (ctx && decks.every((d) => d.audio.paused)) {
+      stopNormTimer();
+      void ctx.suspend();
+    }
   }, 1500);
 }
 
@@ -103,14 +216,19 @@ class Deck {
     const on = (ev: string, fn: () => void) => this.audio.addEventListener(ev, () => this === active && fn());
     on("playing", () => {
       this.starting = false;
+      syncNormTimer();
       events?.playing();
     });
     on("pause", () => {
       if (!this.audio.ended && !this.starting) events?.paused();
+      if (decks.every((d) => d.audio.paused)) stopNormTimer();
       sleepSoon();
     });
     on("waiting", () => events?.loading());
-    on("ended", () => events?.ended());
+    on("ended", () => {
+      if (decks.every((d) => d.audio.paused)) stopNormTimer();
+      events?.ended();
+    });
     on("durationchange", () => {
       if (Number.isFinite(this.audio.duration)) events?.duration(this.audio.duration);
     });
@@ -135,9 +253,12 @@ class Deck {
   }
 
   applyLevel() {
-    const v = muted ? 0 : volume * volume * this.level;
-    if (this.gain) this.gain.gain.value = v;
-    else this.audio.volume = Math.max(0, Math.min(1, v));
+    // Once routed through Web Audio, masterGain handles user volume/mute after the limiter so deck gain carries only crossfade level.
+    if (this.gain) this.gain.gain.value = this.level;
+    else {
+      const v = muted ? 0 : volume * volume * this.level;
+      this.audio.volume = Math.max(0, Math.min(1, v));
+    }
   }
 
   teardown() {
@@ -271,6 +392,7 @@ type NativeAudioCommand =
   | { setVolume: { volume: number } }
   | { setMuted: { muted: boolean } }
   | { setEq: { enabled: boolean; gains: number[] } }
+  | { setNormalization: { enabled: boolean; level: NormalizeLevel } }
   | { setCrossfade: { seconds: number } }
   | { setOutputDevice: { deviceId: string | null } }
   | { prefetch: { url: string; protocol: StreamInfo["protocol"] } };
@@ -671,6 +793,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
   endFade();
   preparing = false;
   other().stop();
+  resetNormalizationGain();
   const targetStreamId = opts.streamId ?? track.id;
   if (prefetched?.streamId !== targetStreamId && prefetchingId !== targetStreamId) clearPrefetch();
   active.level = 1;
@@ -695,6 +818,7 @@ export function stop() {
     return;
   }
   endFade();
+  stopNormTimer();
   clearPrefetch();
   decks.forEach((d) => d.stop());
 }
@@ -752,6 +876,7 @@ export function setVolume(v: number, m: boolean) {
     void sendNativeCommand({ setMuted: { muted } });
     return;
   }
+  applyMasterGain();
   decks.forEach((d) => d.applyLevel());
 }
 
@@ -772,6 +897,19 @@ export function setEq(next: { enabled: boolean; gains: number[] }) {
   }
   if (eq.enabled) graph();
   applyEq();
+}
+
+/** Spotify-style volume normalization toward quiet (-19), normal (-14), or loud (-11) dBFS with peak protection. */
+export function setNormalization(enabled: boolean, level: NormalizeLevel) {
+  normEnabled = enabled;
+  normLevel = level;
+  if (isTauri()) {
+    void sendNativeCommand({ setNormalization: { enabled, level } });
+    return;
+  }
+  if (normEnabled) graph();
+  applyNormalization();
+  syncNormTimer();
 }
 
 let analyserNode: AnalyserNode | null = null;

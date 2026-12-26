@@ -12,6 +12,7 @@ use std::sync::Arc;
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 pub use uniplayer_types::EQ_BANDS;
+use uniplayer_types::NormalizeLevel;
 
 /// Peaking filter quality factor matching `src/renderer/src/audio/engine.ts`.
 pub const EQ_Q: f64 = 1.1;
@@ -48,6 +49,42 @@ const FFT_SMOOTHING: f32 = 0.3;
 
 /// Gain below which a filter is treated as exact bit-for-bit identity.
 const FLAT_GAIN_EPSILON: f64 = 1e-6;
+
+/// ITU-R BS.1770 stage-1 K-weighting high-shelf corner frequency in Hz.
+const NORM_SHELF_HZ: f64 = 1_681.974_450_955_533;
+
+/// ITU-R BS.1770 stage-1 K-weighting high-shelf boost in dB.
+const NORM_SHELF_GAIN_DB: f64 = 4.0;
+
+/// ITU-R BS.1770 stage-2 K-weighting RLB high-pass corner frequency in Hz.
+const NORM_HP_HZ: f64 = 38.135_470_876_024_44;
+
+/// ITU-R BS.1770 stage-2 K-weighting RLB high-pass quality factor.
+const NORM_HP_Q: f64 = 0.500_327_037_323_877_3;
+
+/// Length of each loudness gating block in seconds (50 ms).
+const NORM_BLOCK_SEC: f64 = 0.050;
+
+/// Number of 50 ms blocks in the 400 ms momentary loudness window.
+const NORM_WINDOW_BLOCKS: usize = 8;
+
+/// Absolute silence gate power threshold corresponding to `-55 dBFS`.
+const NORM_GATE_POWER: f64 = 3.162_277_660_168_379_5e-6;
+
+/// Maximum attenuation applied by the loudness normalizer in decibels.
+const NORM_MIN_GAIN_DB: f64 = -18.0;
+
+/// Maximum boost applied by the loudness normalizer in decibels.
+const NORM_MAX_GAIN_DB: f64 = 9.0;
+
+/// Fast attack time constant (seconds) when attenuating signals louder than target.
+const NORM_ATTACK_SEC: f64 = 0.080;
+
+/// Gentle release time constant (seconds) when boosting signals quieter than target.
+const NORM_RELEASE_SEC: f64 = 0.600;
+
+/// Linear threshold for the soft-knee peak safety limiter (`-1.0 dBFS`).
+const LIMITER_THRESHOLD: f32 = 0.891_250_9;
 
 /// Maps normalized linear volume (`0.0..=1.0`), mute flag, and deck crossfade level (`0.0..=1.0`)
 /// to an output sample multiplier using the same quadratic curve as `engine.ts`.
@@ -127,6 +164,14 @@ impl BiquadFilter {
         filter
     }
 
+    /// Creates a high-pass filter following the RBJ Audio EQ Cookbook.
+    #[must_use]
+    pub fn high_pass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let mut filter = Self::identity();
+        filter.set_high_pass(sample_rate, freq_hz, q);
+        filter
+    }
+
     /// Updates coefficients in-place for a low-shelf filter while preserving state to avoid clicks.
     pub fn set_low_shelf(&mut self, sample_rate: f64, freq_hz: f64, gain_db: f64) {
         if !gain_db.is_finite() || gain_db.abs() < FLAT_GAIN_EPSILON || sample_rate <= 0.0 {
@@ -191,6 +236,32 @@ impl BiquadFilter {
         let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
         let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
         let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    /// Updates coefficients in-place for a high-pass filter while preserving state to avoid clicks.
+    pub fn set_high_pass(&mut self, sample_rate: f64, freq_hz: f64, q: f64) {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 || !freq_hz.is_finite() || freq_hz <= 0.0
+        {
+            self.set_identity_coeffs();
+            return;
+        }
+        let w0 = clamped_omega(sample_rate, freq_hz);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let safe_q = if q.is_finite() {
+            q.max(0.05)
+        } else {
+            FRAC_1_SQRT_2
+        };
+        let alpha = sin_w0 / (2.0 * safe_q);
+
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
         self.set_normalized(b0, b1, b2, a0, a1, a2);
     }
 
@@ -724,6 +795,218 @@ fn compute_band_edges(sample_rate: f64) -> [(usize, usize); FFT_BANDS] {
     edges
 }
 
+/// Spotify-style ITU-R BS.1770 loudness normalizer with silence gating and a soft-knee limiter.
+#[derive(Debug, Clone)]
+pub struct LoudnessNormalizer {
+    enabled: bool,
+    level: NormalizeLevel,
+    sample_rate: u32,
+    k_shelf_l: BiquadFilter,
+    k_shelf_r: BiquadFilter,
+    k_hp_l: BiquadFilter,
+    k_hp_r: BiquadFilter,
+    block_frames: usize,
+    block_accum: f64,
+    block_count: usize,
+    window: [f64; NORM_WINDOW_BLOCKS],
+    window_pos: usize,
+    window_len: usize,
+    current_gain: f64,
+    target_gain: f64,
+    attack_coeff: f64,
+    release_coeff: f64,
+}
+
+impl Default for LoudnessNormalizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoudnessNormalizer {
+    /// Creates a disabled loudness normalizer set to [`NormalizeLevel::Normal`] (`-14 LUFS`).
+    #[must_use]
+    pub fn new() -> Self {
+        let mut normalizer = Self {
+            enabled: false,
+            level: NormalizeLevel::Normal,
+            sample_rate: 0,
+            k_shelf_l: BiquadFilter::identity(),
+            k_shelf_r: BiquadFilter::identity(),
+            k_hp_l: BiquadFilter::identity(),
+            k_hp_r: BiquadFilter::identity(),
+            block_frames: 2400,
+            block_accum: 0.0,
+            block_count: 0,
+            window: [0.0; NORM_WINDOW_BLOCKS],
+            window_pos: 0,
+            window_len: 0,
+            current_gain: 1.0,
+            target_gain: 1.0,
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
+        };
+        normalizer.configure_sample_rate(48_000);
+        normalizer
+    }
+
+    /// Returns the target integrated loudness in LUFS for `level`.
+    #[must_use]
+    pub const fn target_lufs(level: NormalizeLevel) -> f64 {
+        match level {
+            NormalizeLevel::Quiet => -19.0,
+            NormalizeLevel::Normal => -14.0,
+            NormalizeLevel::Loud => -11.0,
+        }
+    }
+
+    /// Updates the enabled flag and target loudness level.
+    ///
+    /// When disabled, immediately clears tracking state and restores unity gain.
+    pub fn set_config(&mut self, enabled: bool, level: NormalizeLevel) {
+        let level_changed = self.level != level;
+        self.level = level;
+        if !enabled {
+            self.enabled = false;
+            self.reset();
+            return;
+        }
+        self.enabled = true;
+        if level_changed && self.window_len > 0 {
+            self.recompute_target_gain();
+        }
+    }
+
+    /// Returns `true` when loudness normalization is currently enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns the currently selected target loudness level.
+    #[must_use]
+    pub const fn level(&self) -> NormalizeLevel {
+        self.level
+    }
+
+    /// Returns the smoothed linear gain currently applied to audio frames.
+    #[must_use]
+    pub const fn current_gain(&self) -> f64 {
+        self.current_gain
+    }
+
+    /// Resets K-weighting filters, the gated loudness window, and returns gain to unity (`1.0`).
+    pub fn reset(&mut self) {
+        self.k_shelf_l.reset();
+        self.k_shelf_r.reset();
+        self.k_hp_l.reset();
+        self.k_hp_r.reset();
+        self.block_accum = 0.0;
+        self.block_count = 0;
+        self.window.fill(0.0);
+        self.window_pos = 0;
+        self.window_len = 0;
+        self.current_gain = 1.0;
+        self.target_gain = 1.0;
+    }
+
+    /// Processes interleaved stereo samples in place with K-weighted loudness normalization and
+    /// a `-1.0 dBFS` soft-knee safety limiter.
+    ///
+    /// When disabled, returns immediately without modifying `samples` (bit-exact pass-through).
+    pub fn process_interleaved_stereo(&mut self, samples: &mut [f32], sample_rate: u32) {
+        if !self.enabled {
+            return;
+        }
+        let rate = sample_rate.max(8_000);
+        if self.sample_rate != rate {
+            self.configure_sample_rate(rate);
+        }
+
+        for pair in samples.chunks_exact_mut(2) {
+            let in_l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+            let in_r = if pair[1].is_finite() { pair[1] } else { 0.0 };
+
+            let k_l = self.k_hp_l.process(self.k_shelf_l.process(in_l));
+            let k_r = self.k_hp_r.process(self.k_shelf_r.process(in_r));
+            self.block_accum += f64::from(k_l) * f64::from(k_l) + f64::from(k_r) * f64::from(k_r);
+            self.block_count += 1;
+
+            if self.block_count >= self.block_frames {
+                let block_mean_sq = self.block_accum / self.block_count as f64;
+                self.block_accum = 0.0;
+                self.block_count = 0;
+
+                if block_mean_sq >= NORM_GATE_POWER {
+                    self.window[self.window_pos] = block_mean_sq;
+                    self.window_pos = (self.window_pos + 1) % NORM_WINDOW_BLOCKS;
+                    if self.window_len < NORM_WINDOW_BLOCKS {
+                        self.window_len += 1;
+                    }
+                    self.recompute_target_gain();
+                }
+            }
+
+            let coeff = if self.target_gain < self.current_gain {
+                self.attack_coeff
+            } else {
+                self.release_coeff
+            };
+            self.current_gain = self.target_gain + (self.current_gain - self.target_gain) * coeff;
+
+            let g = self.current_gain as f32;
+            pair[0] = soft_limit(in_l * g);
+            pair[1] = soft_limit(in_r * g);
+        }
+    }
+
+    fn configure_sample_rate(&mut self, sample_rate: u32) {
+        let rate_f64 = f64::from(sample_rate);
+        self.sample_rate = sample_rate;
+        self.k_shelf_l
+            .set_high_shelf(rate_f64, NORM_SHELF_HZ, NORM_SHELF_GAIN_DB);
+        self.k_shelf_r
+            .set_high_shelf(rate_f64, NORM_SHELF_HZ, NORM_SHELF_GAIN_DB);
+        self.k_hp_l.set_high_pass(rate_f64, NORM_HP_HZ, NORM_HP_Q);
+        self.k_hp_r.set_high_pass(rate_f64, NORM_HP_HZ, NORM_HP_Q);
+        self.block_frames = (rate_f64 * NORM_BLOCK_SEC).round().max(1.0) as usize;
+        self.attack_coeff = (-1.0 / (NORM_ATTACK_SEC * rate_f64)).exp();
+        self.release_coeff = (-1.0 / (NORM_RELEASE_SEC * rate_f64)).exp();
+        self.reset();
+    }
+
+    fn recompute_target_gain(&mut self) {
+        if self.window_len == 0 {
+            self.target_gain = 1.0;
+            return;
+        }
+        let sum: f64 = self.window.iter().take(self.window_len).sum();
+        let mean_sq = sum / self.window_len as f64;
+        if mean_sq < NORM_GATE_POWER {
+            self.target_gain = 1.0;
+            return;
+        }
+        let measured_lufs = -0.691 + 10.0 * mean_sq.log10();
+        let gain_db = (Self::target_lufs(self.level) - measured_lufs)
+            .clamp(NORM_MIN_GAIN_DB, NORM_MAX_GAIN_DB);
+        self.target_gain = 10.0_f64.powf(gain_db / 20.0);
+    }
+}
+
+#[inline]
+fn soft_limit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= LIMITER_THRESHOLD {
+        return sample;
+    }
+    let headroom = 1.0 - LIMITER_THRESHOLD;
+    let compressed = LIMITER_THRESHOLD + headroom * ((abs - LIMITER_THRESHOLD) / headroom).tanh();
+    sample.signum() * compressed.min(1.0)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -861,5 +1144,147 @@ mod tests {
         );
         // Distant high-frequency band should remain well below the peak.
         assert!(bands[FFT_BANDS - 1] < 20);
+    }
+
+    fn make_stereo_sine(sample_rate: u32, seconds: f64, freq_hz: f64, amplitude: f32) -> Vec<f32> {
+        let frames = (f64::from(sample_rate) * seconds).round() as usize;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * PI * freq_hz * i as f64 / f64::from(sample_rate)).sin() as f32;
+            let sample = s * amplitude;
+            buf.push(sample);
+            buf.push(sample);
+        }
+        buf
+    }
+
+    fn stereo_rms(samples: &[f32]) -> f64 {
+        let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn normalizer_attenuates_loud_signal_toward_target() {
+        let sr = 48_000_u32;
+        let mut buf = make_stereo_sine(sr, 2.0, 1000.0, 0.8);
+        let input_rms = stereo_rms(&buf);
+
+        let mut norm = LoudnessNormalizer::new();
+        norm.set_config(true, NormalizeLevel::Normal);
+        norm.process_interleaved_stereo(&mut buf, sr);
+
+        let tail = &buf[buf.len() / 2..];
+        let output_rms = stereo_rms(tail);
+        assert!(
+            output_rms < input_rms * 0.5,
+            "expected loud signal attenuation: in={input_rms:.4}, out={output_rms:.4}"
+        );
+        let out_db = 20.0 * output_rms.log10();
+        assert!(
+            (-20.0..-13.0).contains(&out_db),
+            "expected normalized RMS near -17 dBFS (mono) / -14 LUFS (stereo), got {out_db:.2} dBFS"
+        );
+    }
+
+    #[test]
+    fn normalizer_boosts_quiet_signal_toward_target() {
+        let sr = 48_000_u32;
+        let mut buf = make_stereo_sine(sr, 3.0, 1000.0, 0.08);
+        let input_rms = stereo_rms(&buf);
+
+        let mut norm = LoudnessNormalizer::new();
+        norm.set_config(true, NormalizeLevel::Normal);
+        norm.process_interleaved_stereo(&mut buf, sr);
+
+        let tail = &buf[(buf.len() * 2) / 3..];
+        let output_rms = stereo_rms(tail);
+        assert!(
+            output_rms > input_rms * 1.5,
+            "expected quiet signal boost: in={input_rms:.4}, out={output_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn normalizer_leaves_silence_and_noise_floor_ungained() {
+        let sr = 48_000_u32;
+        let mut silence = vec![0.0_f32; sr as usize * 2];
+        let mut norm = LoudnessNormalizer::new();
+        norm.set_config(true, NormalizeLevel::Loud);
+        norm.process_interleaved_stereo(&mut silence, sr);
+        assert!((norm.current_gain() - 1.0).abs() < 1e-6);
+        assert!(silence.iter().all(|&s| s == 0.0));
+
+        // -65 dBFS tone sits well below the -55 dBFS silence gate.
+        let tiny_amp = 10.0_f32.powf(-65.0 / 20.0);
+        let mut floor = make_stereo_sine(sr, 1.5, 1000.0, tiny_amp);
+        let orig = floor.clone();
+        norm.reset();
+        norm.process_interleaved_stereo(&mut floor, sr);
+        assert!((norm.current_gain() - 1.0).abs() < 1e-6);
+        assert_eq!(floor, orig);
+    }
+
+    #[test]
+    fn normalizer_levels_order_quiet_normal_loud() {
+        let sr = 48_000_u32;
+        let input = make_stereo_sine(sr, 3.0, 1000.0, 0.12);
+        let tail_start = (input.len() * 2) / 3;
+
+        let mut quiet = input.clone();
+        let mut normal = input.clone();
+        let mut loud = input;
+
+        let mut n_q = LoudnessNormalizer::new();
+        n_q.set_config(true, NormalizeLevel::Quiet);
+        n_q.process_interleaved_stereo(&mut quiet, sr);
+
+        let mut n_n = LoudnessNormalizer::new();
+        n_n.set_config(true, NormalizeLevel::Normal);
+        n_n.process_interleaved_stereo(&mut normal, sr);
+
+        let mut n_l = LoudnessNormalizer::new();
+        n_l.set_config(true, NormalizeLevel::Loud);
+        n_l.process_interleaved_stereo(&mut loud, sr);
+
+        let rms_q = stereo_rms(&quiet[tail_start..]);
+        let rms_n = stereo_rms(&normal[tail_start..]);
+        let rms_l = stereo_rms(&loud[tail_start..]);
+        assert!(
+            rms_q < rms_n && rms_n < rms_l,
+            "expected quiet < normal < loud, got quiet={rms_q:.4}, normal={rms_n:.4}, loud={rms_l:.4}"
+        );
+    }
+
+    #[test]
+    fn normalizer_peak_limiter_prevents_clipping_in_loud_mode() {
+        let sr = 48_000_u32;
+        let mut buf = make_stereo_sine(sr, 1.0, 1000.0, 1.0);
+        let mut norm = LoudnessNormalizer::new();
+        norm.set_config(true, NormalizeLevel::Loud);
+        norm.process_interleaved_stereo(&mut buf, sr);
+
+        let peak = buf.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        assert!(
+            peak <= 1.0,
+            "expected peak limiter to clamp <= 1.0, got {peak}"
+        );
+    }
+
+    #[test]
+    fn normalizer_disabled_is_bit_exact_passthrough() {
+        let sr = 48_000_u32;
+        let mut buf = make_stereo_sine(sr, 0.5, 440.0, 0.75);
+        buf[0] = 1.25;
+        buf[1] = -1.25;
+        let orig = buf.clone();
+
+        let mut norm = LoudnessNormalizer::new();
+        norm.set_config(false, NormalizeLevel::Loud);
+        norm.process_interleaved_stereo(&mut buf, sr);
+
+        assert_eq!(buf.len(), orig.len());
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

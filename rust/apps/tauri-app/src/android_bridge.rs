@@ -13,7 +13,7 @@ use uniplayer_audio::ExternalAudioHandle;
 #[cfg(target_os = "android")]
 use uniplayer_core::{AudioCommand, AudioEvent, AudioTrackMeta, CoreError};
 #[cfg(target_os = "android")]
-use uniplayer_types::StreamProtocol;
+use uniplayer_types::{NormalizeLevel, StreamProtocol};
 
 /// Package and class name for the Kotlin Tauri plugin in `rust/plugins/android-media/`.
 #[cfg(target_os = "android")]
@@ -93,6 +93,14 @@ struct VolumeArgs {
 #[serde(rename_all = "camelCase")]
 struct MutedArgs {
     muted: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NormalizationArgs {
+    enabled: bool,
+    level: NormalizeLevel,
 }
 
 #[cfg(target_os = "android")]
@@ -196,6 +204,14 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
             AudioCommand::SetMuted { muted } => self
                 .plugin
                 .run_mobile_plugin::<serde_json::Value>("setMuted", MutedArgs { muted })
+                .map(|_| ())
+                .map_err(map_err),
+            AudioCommand::SetNormalization { enabled, level } => self
+                .plugin
+                .run_mobile_plugin::<serde_json::Value>(
+                    "setNormalization",
+                    NormalizationArgs { enabled, level },
+                )
                 .map(|_| ())
                 .map_err(map_err),
             AudioCommand::UpdateMetadata(meta) => self

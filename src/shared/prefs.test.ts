@@ -19,3 +19,17 @@ test("proxy: other choices stay as they were", () => {
   assert.equal(proxy({ mode: "direct" }).mode, "direct");
   assert.equal(proxy({ mode: "builtin" }).mode, "builtin");
 });
+
+test("normalization: defaults gracefully and rejects invalid stored values", () => {
+  const fresh = withPrefDefaults(undefined);
+  assert.equal(fresh.normalizeVolume, false);
+  assert.equal(fresh.normalizeLevel, "normal");
+
+  const valid = withPrefDefaults({ normalizeVolume: true, normalizeLevel: "loud" });
+  assert.equal(valid.normalizeVolume, true);
+  assert.equal(valid.normalizeLevel, "loud");
+
+  const invalid = withPrefDefaults({ normalizeVolume: "yes" as unknown as boolean, normalizeLevel: "extreme" as unknown as Prefs["normalizeLevel"] });
+  assert.equal(invalid.normalizeVolume, false);
+  assert.equal(invalid.normalizeLevel, "normal");
+});

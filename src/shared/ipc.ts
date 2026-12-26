@@ -1,6 +1,6 @@
 import type { SearchKind } from "./provider";
 import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
-import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
+import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, NormalizeLevel, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
  * The one contract between main and renderer. main registers a handler for every InvokeMap channel, preload exposes
@@ -144,6 +144,10 @@ export interface Prefs {
   streamQuality: StreamQuality;
   /** seconds of overlap between tracks, 0 = off */
   crossfade: number;
+  /** Spotify-style loudness normalization across tracks */
+  normalizeVolume: boolean;
+  /** target loudness level when volume normalization is enabled */
+  normalizeLevel: NormalizeLevel;
   eq: { enabled: boolean; preset: string; gains: number[] };
   /** audio output device id, "" = system default */
   outputDevice: string;
@@ -211,6 +215,8 @@ export const PREFS_DEFAULTS: Prefs = {
   hotkeys: { playPause: "Control+Alt+Space", next: "Control+Alt+Right", previous: "Control+Alt+Left", showWindow: "Control+Alt+S" },
   streamQuality: "high",
   crossfade: 0,
+  normalizeVolume: false,
+  normalizeLevel: "normal",
   eq: { enabled: false, preset: "flat", gains: EQ_BANDS.map(() => 0) },
   outputDevice: "",
   blockedArtists: [],
@@ -238,10 +244,12 @@ export const PREFS_DEFAULTS: Prefs = {
 export function withPrefDefaults(stored: Partial<Prefs> | undefined): Prefs {
   const p = { ...PREFS_DEFAULTS, ...stored };
   const autopilotMode: AutopilotMode = p.autopilotMode === "similar" || p.autopilotMode === "discovery" || p.autopilotMode === "familiar" ? p.autopilotMode : "similar";
+  const normalizeVolume = typeof p.normalizeVolume === "boolean" ? p.normalizeVolume : PREFS_DEFAULTS.normalizeVolume;
+  const normalizeLevel: NormalizeLevel = p.normalizeLevel === "quiet" || p.normalizeLevel === "normal" || p.normalizeLevel === "loud" ? p.normalizeLevel : PREFS_DEFAULTS.normalizeLevel;
   const proxy = { ...PREFS_DEFAULTS.proxy, ...stored?.proxy };
   // "system" was the default before "auto" existed: such settings move to the new default once (v marks it done)
   if (stored?.proxy && !stored.proxy.v) Object.assign(proxy, { v: 2, mode: proxy.mode === "system" ? "auto" : proxy.mode });
-  return { ...p, autopilotMode, hotkeys: { ...PREFS_DEFAULTS.hotkeys, ...stored?.hotkeys }, eq: { ...PREFS_DEFAULTS.eq, ...stored?.eq }, proxy, look: { ...PREFS_DEFAULTS.look, ...stored?.look, design: "studio" }, spectrum: { ...PREFS_DEFAULTS.spectrum, ...stored?.spectrum } };
+  return { ...p, autopilotMode, normalizeVolume, normalizeLevel, hotkeys: { ...PREFS_DEFAULTS.hotkeys, ...stored?.hotkeys }, eq: { ...PREFS_DEFAULTS.eq, ...stored?.eq }, proxy, look: { ...PREFS_DEFAULTS.look, ...stored?.look, design: "studio" }, spectrum: { ...PREFS_DEFAULTS.spectrum, ...stored?.spectrum } };
 }
 
 /** State the renderer keeps in main's store (settings.json in userData). */

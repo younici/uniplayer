@@ -16,7 +16,7 @@ use rand::RngCore;
 use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::broadcast::error::RecvError;
 use uniplayer_core::{AudioBackend, AudioEvent, PlatformHost};
-use uniplayer_net::HttpClientFactory;
+use uniplayer_net::{BuiltinProxyConfig, HttpClientFactory};
 use uniplayer_runtime::events::channels;
 use uniplayer_runtime::{RuntimeConfig, RuntimeDeps, UniPlayerRuntime};
 use uniplayer_sc::{
@@ -63,6 +63,41 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+/// Resolves the compile-time built-in proxy embedded from `proxy.local.json` during CI builds.
+fn load_builtin_proxy() -> Option<BuiltinProxyConfig> {
+    let raw = option_env!("UNIPLAYER_BUILTIN_PROXY_JSON")?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let url = val.get("url")?.as_str()?.trim().to_string();
+    let username = val.get("username")?.as_str()?.to_string();
+    let password = val.get("password")?.as_str()?.to_string();
+    if url.is_empty() || username.is_empty() || password.is_empty() {
+        return None;
+    }
+    Some(BuiltinProxyConfig {
+        url,
+        username,
+        password,
+    })
+}
+
+/// Resolves the UniPlayer API server origin from `SC_API` (dev override) or `server.local.json`.
+fn load_server_base() -> Option<String> {
+    if cfg!(debug_assertions) {
+        if let Ok(raw) = std::env::var("SC_API") {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.starts_with("http://127.0.0.1")
+                || trimmed.starts_with("http://localhost")
+                || trimmed.starts_with("https://")
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    option_env!("UNIPLAYER_SERVER_API")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Generates a 256-bit hex-encoded CSRF nonce for browser OAuth deep-link verification.
@@ -493,7 +528,7 @@ pub fn run() {
                 .into());
             };
 
-            let http = Arc::new(HttpClientFactory::new(None));
+            let http = Arc::new(HttpClientFactory::new(load_builtin_proxy()));
             let client_id = Arc::new(ClientId::new(Arc::clone(&http)));
             let auth = Arc::new(AuthManager::new(Arc::clone(&vault)));
             let sc_http = Arc::new(ScHttp::new(
@@ -522,6 +557,7 @@ pub fn run() {
                 alternatives: Some(Arc::new(alternatives)),
                 config: RuntimeConfig {
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    server_base: load_server_base(),
                     packaged: !cfg!(debug_assertions),
                     ..RuntimeConfig::default()
                 },

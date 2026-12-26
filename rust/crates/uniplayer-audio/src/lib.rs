@@ -18,7 +18,7 @@ pub use bridge::{
 pub use desktop::{AudioOutputDevice, DesktopAudioBackend, list_output_devices};
 pub use dsp::{
     BiquadFilter, CrossfadeCurve, CrossfadeState, EQ_BANDS, EQ_Q, FFT_BANDS, FFT_SIZE, FftAnalyzer,
-    TenBandEq, volume_gain,
+    LoudnessNormalizer, TenBandEq, volume_gain,
 };
 pub use hls::{
     HlsByteRange, HlsInitSegment, HlsMediaPlaylist, HlsParseError, HlsPlaylist, HlsSegment,

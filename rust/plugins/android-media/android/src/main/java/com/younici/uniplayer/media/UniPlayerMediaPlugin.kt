@@ -66,6 +66,12 @@ class MutedArgs {
 }
 
 @InvokeArg
+class NormalizationArgs {
+    var enabled: Boolean = false
+    var level: String = "normal"
+}
+
+@InvokeArg
 class UpdateMetadataArgs {
     var meta: TrackMetaArg? = null
 }
@@ -106,6 +112,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var savedVolume: Float = 1.0f
+    private var normalizationScale: Float = 1.0f
     private var isMuted: Boolean = false
     private var pendingDurationMs: Long = -1L
 
@@ -195,6 +202,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 })
             })
         }
+        UniPlayerMediaService.normalizationScaleListener = { scale ->
+            runWithController { active ->
+                normalizationScale = scale.coerceIn(0.0f, 1.0f)
+                applyVolume(active)
+            }
+        }
+        normalizationScale = UniPlayerMediaService.normalizationVolumeScale(
+            UniPlayerMediaService.normalizationEnabled,
+            UniPlayerMediaService.normalizationLevel,
+        )
         connectController()
     }
 
@@ -250,7 +267,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun applyVolume(target: MediaController) {
-        target.volume = if (isMuted) 0.0f else savedVolume.coerceIn(0.0f, 1.0f)
+        val effective = (savedVolume * normalizationScale).coerceIn(0.0f, 1.0f)
+        target.volume = if (isMuted) 0.0f else effective
+    }
+
+    private fun executeSetNormalization(enabled: Boolean, level: String) {
+        val scale = UniPlayerMediaService.updateNormalization(enabled, level)
+        runWithController { active ->
+            normalizationScale = scale.coerceIn(0.0f, 1.0f)
+            applyVolume(active)
+        }
     }
 
     private fun buildMediaMetadata(meta: TrackMetaArg?): MediaMetadata {
@@ -370,6 +396,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     applyVolume(active)
                 }
             }
+            cmd.has("setNormalization") -> {
+                val normObj = cmd.getJSObject("setNormalization")
+                val enabled = normObj?.optBoolean("enabled", false) ?: false
+                val level = if (normObj == null || normObj.isNull("level")) {
+                    "normal"
+                } else {
+                    normObj.optString("level", "normal")
+                }
+                executeSetNormalization(enabled, level)
+            }
             cmd.has("updateMetadata") -> {
                 val meta = parseTrackMeta(cmd.getJSObject("updateMetadata"))
                 runWithController { active ->
@@ -467,6 +503,13 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             isMuted = muted
             applyVolume(active)
         }
+        invoke.resolve(JSObject().apply { put("ok", true) })
+    }
+
+    @Command
+    fun setNormalization(invoke: Invoke) {
+        val args = invoke.parseArgs(NormalizationArgs::class.java)
+        executeSetNormalization(args.enabled, args.level)
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -658,6 +701,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         pendingCommands.clear()
         UniPlayerMediaService.remoteActionListener = null
         UniPlayerMediaService.errorListener = null
+        UniPlayerMediaService.normalizationScaleListener = null
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null

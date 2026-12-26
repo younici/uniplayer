@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use uniplayer_types::{ErrorCode, StreamProtocol};
+use uniplayer_types::{ErrorCode, NormalizeLevel, StreamProtocol};
 
 use crate::error::CoreError;
 
@@ -75,6 +75,13 @@ pub enum AudioCommand {
     SetCrossfade {
         /// Overlap duration between outgoing and incoming tracks, in seconds.
         seconds: f32,
+    },
+    /// Configures Spotify-style loudness normalization.
+    SetNormalization {
+        /// Whether loudness normalization is active.
+        enabled: bool,
+        /// Target loudness level (`quiet`, `normal`, or `loud`).
+        level: NormalizeLevel,
     },
     /// Selects a specific output device identifier, or `None` to follow the OS default.
     SetOutputDevice {

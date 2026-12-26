@@ -31,7 +31,7 @@ use uniplayer_core::{AudioBackend, AudioCommand, AudioEvent, AudioTrackMeta, Cor
 use uniplayer_types::{ErrorCode, StreamProtocol};
 use url::{Host, Url};
 
-use crate::dsp::{CrossfadeState, FftAnalyzer, TenBandEq};
+use crate::dsp::{CrossfadeState, FftAnalyzer, LoudnessNormalizer, TenBandEq, volume_gain};
 use crate::hls::{HlsPlaylist, best_variant, parse_playlist};
 
 /// Command channel capacity between [`DesktopAudioBackend`] callers and its coordinator task.
@@ -211,6 +211,7 @@ struct DspState {
     ring: VecDeque<f32>,
     eq: TenBandEq,
     crossfade: CrossfadeState,
+    normalizer: LoudnessNormalizer,
     fft: FftAnalyzer,
     output_rate: u32,
     base_position_sec: f64,
@@ -224,6 +225,7 @@ impl DspState {
             ring: VecDeque::with_capacity(RING_CAPACITY_SAMPLES),
             eq: TenBandEq::new(rate_f64),
             crossfade: CrossfadeState::default(),
+            normalizer: LoudnessNormalizer::new(),
             fft: FftAnalyzer::new(rate_f64),
             output_rate: output_rate.max(8_000),
             base_position_sec: 0.0,
@@ -351,6 +353,7 @@ impl Coordinator {
                     meta,
                 };
                 self.current_load = Some(loaded.clone());
+                self.shared.lock_dsp().normalizer.reset();
                 self.start_decode(loaded, start_at_sec.max(0.0), autoplay);
             }
             AudioCommand::Play => {
@@ -390,6 +393,9 @@ impl Coordinator {
             }
             AudioCommand::SetCrossfade { seconds } => {
                 self.shared.lock_dsp().crossfade.set_crossfade_sec(seconds);
+            }
+            AudioCommand::SetNormalization { enabled, level } => {
+                self.shared.lock_dsp().normalizer.set_config(enabled, level);
             }
             AudioCommand::SetOutputDevice { device_id } => {
                 let _ = self.device_tx.send(OutputThreadCmd::SetDevice(device_id));
@@ -1244,9 +1250,17 @@ where
         };
 
         dsp.eq.process_stereo(&mut left, &mut right);
-        let (_out_gain, active_gain) = dsp.crossfade.advance_samples(1, sample_rate);
-        left = (left * active_gain).clamp(-1.0, 1.0);
-        right = (right * active_gain).clamp(-1.0, 1.0);
+        let _ = dsp.crossfade.advance_samples(1, sample_rate);
+        let (_out_level, in_level) = dsp.crossfade.current_levels();
+        left *= in_level;
+        right *= in_level;
+        let mut norm_buf = [left, right];
+        let output_rate = dsp.output_rate;
+        dsp.normalizer
+            .process_interleaved_stereo(&mut norm_buf, output_rate);
+        let master_gain = volume_gain(dsp.crossfade.volume(), dsp.crossfade.is_muted(), 1.0);
+        left = (norm_buf[0] * master_gain).clamp(-1.0, 1.0);
+        right = (norm_buf[1] * master_gain).clamp(-1.0, 1.0);
         dsp.fft.push_stereo(left, right);
 
         for (ch, slot) in frame.iter_mut().enumerate() {

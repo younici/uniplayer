@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { PREFS_DEFAULTS, type AppInfo, type HotkeyAction, type NetCheck } from "@shared/ipc";
 import { isAndroid } from "@shared/platform";
-import type { AutopilotMode } from "@shared/types";
+import type { AutopilotMode, NormalizeLevel } from "@shared/types";
 import Appearance from "@/components/settings/Appearance";
 import Equalizer from "@/components/settings/Equalizer";
 import HotkeyRecorder from "@/components/settings/HotkeyRecorder";
@@ -424,6 +424,31 @@ export default function Settings() {
               <span className="w-12 text-right font-type text-sm text-muted">{prefs.crossfade ? t.seconds(prefs.crossfade) : t.off}</span>
               <Slider value={prefs.crossfade} min={0} max={12} step={1} onChange={(v) => setPref("crossfade", v)} label={t.crossfade} />
             </Row>
+            <div className="rounded-md px-3 py-2.5 hover:bg-[var(--row-hover)]">
+              <div className="flex items-center gap-6">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-text">{t.normalizeVolume}</div>
+                  <div className="mt-0.5 text-sm text-muted">{t.normalizeVolumeHint}</div>
+                </div>
+                <Toggle on={prefs.normalizeVolume} onChange={(v) => setPref("normalizeVolume", v)} label={t.normalizeVolume} />
+              </div>
+              <div className={`mt-3 flex flex-col gap-1.5 transition-opacity ${prefs.normalizeVolume ? "" : "opacity-40"}`} aria-disabled={!prefs.normalizeVolume}>
+                <Choice
+                  label={t.normalizeLevel}
+                  value={prefs.normalizeLevel}
+                  disabled={!prefs.normalizeVolume}
+                  options={[
+                    ["quiet", t.normalizeQuiet],
+                    ["normal", t.normalizeNormal],
+                    ["loud", t.normalizeLoud],
+                  ]}
+                  onChange={(v) => setPref("normalizeLevel", v as NormalizeLevel)}
+                />
+                <div className="text-xs text-muted">
+                  {prefs.normalizeLevel === "quiet" ? t.normalizeQuietHint : prefs.normalizeLevel === "loud" ? t.normalizeLoudHint : t.normalizeNormalHint}
+                </div>
+              </div>
+            </div>
             <Row label={t.streamQuality} hint={t.streamQualityHint}>
               <Choice
                 label={t.streamQuality}

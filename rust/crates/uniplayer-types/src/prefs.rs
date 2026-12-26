@@ -556,6 +556,19 @@ impl Default for SpectrumLook {
     }
 }
 
+/// Target loudness level for Spotify-style volume normalization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NormalizeLevel {
+    /// Quiet target (`-19 LUFS`).
+    Quiet,
+    /// Balanced default target (`-14 LUFS`).
+    #[default]
+    Normal,
+    /// Loud target (`-11 LUFS`).
+    Loud,
+}
+
 /// Interface language preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -647,6 +660,12 @@ pub struct Prefs {
     pub memory_saver: bool,
     /// Sync listening history separately to the encrypted vault.
     pub sync_history: bool,
+    /// Apply loudness normalization across tracks.
+    #[serde(default)]
+    pub normalize_volume: bool,
+    /// Target loudness level used when volume normalization is enabled.
+    #[serde(default)]
+    pub normalize_level: NormalizeLevel,
 }
 
 impl Default for Prefs {
@@ -688,6 +707,8 @@ impl Default for Prefs {
             language: Language::Auto,
             memory_saver: false,
             sync_history: true,
+            normalize_volume: false,
+            normalize_level: NormalizeLevel::Normal,
         }
     }
 }
@@ -833,5 +854,43 @@ impl Default for RendererState {
             prefs: Prefs::default(),
             player: None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_deserializes_legacy_json_without_normalization_fields() {
+        let mut raw = serde_json::to_value(Prefs::default()).unwrap();
+        let obj = raw.as_object_mut().unwrap();
+        obj.remove("normalizeVolume");
+        obj.remove("normalizeLevel");
+
+        let parsed: Prefs = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!parsed.normalize_volume);
+        assert_eq!(parsed.normalize_level, NormalizeLevel::Normal);
+
+        let merged = with_pref_defaults(Some(raw));
+        assert!(!merged.normalize_volume);
+        assert_eq!(merged.normalize_level, NormalizeLevel::Normal);
+    }
+
+    #[test]
+    fn normalize_level_uses_camel_case_serde() {
+        assert_eq!(
+            serde_json::to_string(&NormalizeLevel::Quiet).unwrap(),
+            "\"quiet\""
+        );
+        assert_eq!(
+            serde_json::to_string(&NormalizeLevel::Normal).unwrap(),
+            "\"normal\""
+        );
+        assert_eq!(
+            serde_json::to_string(&NormalizeLevel::Loud).unwrap(),
+            "\"loud\""
+        );
     }
 }

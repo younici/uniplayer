@@ -1,6 +1,7 @@
 package com.younici.uniplayer.media
 
 import android.content.Intent
+import android.media.audiofx.LoudnessEnhancer
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -10,6 +11,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 
@@ -24,9 +26,11 @@ class UniPlayerMediaService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeService = this
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -45,6 +49,17 @@ class UniPlayerMediaService : MediaSessionService() {
                 errorListener?.invoke(code, message)
             }
         })
+
+        exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioSessionIdChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioSessionId: Int,
+            ) {
+                attachLoudnessEnhancer(audioSessionId)
+            }
+        })
+
+        attachLoudnessEnhancer(exoPlayer.audioSessionId)
 
         // Route hardware/lockscreen skip buttons back to Rust's queue controller rather than
         // letting ExoPlayer attempt to advance inside a single-item playlist.
@@ -131,6 +146,10 @@ class UniPlayerMediaService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        if (activeService === this) {
+            activeService = null
+        }
+        releaseLoudnessEnhancer()
         mediaSession?.run {
             player.release()
             release()
@@ -138,6 +157,56 @@ class UniPlayerMediaService : MediaSessionService() {
         mediaSession = null
         player = null
         super.onDestroy()
+    }
+
+    /**
+     * Attaches a [LoudnessEnhancer] to the active ExoPlayer audio session and reapplies
+     * the saved normalization settings.
+     */
+    private fun attachLoudnessEnhancer(audioSessionId: Int) {
+        releaseLoudnessEnhancer()
+        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) {
+            return
+        }
+        runCatching {
+            loudnessEnhancer = LoudnessEnhancer(audioSessionId)
+            applyNormalization(normalizationEnabled, normalizationLevel)
+        }
+    }
+
+    private fun releaseLoudnessEnhancer() {
+        runCatching {
+            loudnessEnhancer?.release()
+        }
+        loudnessEnhancer = null
+    }
+
+    /**
+     * Applies loudness normalization using [LoudnessEnhancer] and returns the linear volume scale
+     * multiplier that [UniPlayerMediaPlugin] applies on top of `savedVolume`.
+     */
+    fun applyNormalization(enabled: Boolean, level: String): Float {
+        val normalized = normalizeLevelName(level)
+        normalizationEnabled = enabled
+        normalizationLevel = normalized
+        val scale = normalizationVolumeScale(enabled, normalized)
+        val gainMb = if (!enabled) {
+            0
+        } else {
+            when (normalized) {
+                "loud" -> 450
+                "quiet" -> 0
+                else -> 150
+            }
+        }
+        runCatching {
+            loudnessEnhancer?.let { enhancer ->
+                enhancer.setTargetGain(gainMb)
+                enhancer.enabled = enabled
+            }
+        }
+        normalizationScaleListener?.invoke(scale)
+        return scale
     }
 
     /**
@@ -169,9 +238,56 @@ class UniPlayerMediaService : MediaSessionService() {
 
     companion object {
         @Volatile
+        private var activeService: UniPlayerMediaService? = null
+
+        @Volatile
+        var normalizationEnabled: Boolean = false
+
+        @Volatile
+        var normalizationLevel: String = "normal"
+
+        @Volatile
         var remoteActionListener: ((String) -> Unit)? = null
 
         @Volatile
         var errorListener: ((code: String, message: String) -> Unit)? = null
+
+        @Volatile
+        var normalizationScaleListener: ((Float) -> Unit)? = null
+
+        private fun normalizeLevelName(level: String): String {
+            return when (level.lowercase()) {
+                "quiet" -> "quiet"
+                "loud" -> "loud"
+                else -> "normal"
+            }
+        }
+
+        fun normalizationVolumeScale(enabled: Boolean, level: String): Float {
+            if (!enabled) return 1.0f
+            return when (normalizeLevelName(level)) {
+                "quiet" -> 0.70f
+                "loud" -> 1.0f
+                else -> 0.90f
+            }
+        }
+
+        /**
+         * Stores the requested normalization config, updates the running service's
+         * [LoudnessEnhancer] if bound, and returns the matching linear volume scale.
+         */
+        fun updateNormalization(enabled: Boolean, level: String): Float {
+            val normalized = normalizeLevelName(level)
+            normalizationEnabled = enabled
+            normalizationLevel = normalized
+            val service = activeService
+            return if (service != null) {
+                service.applyNormalization(enabled, normalized)
+            } else {
+                val scale = normalizationVolumeScale(enabled, normalized)
+                normalizationScaleListener?.invoke(scale)
+                scale
+            }
+        }
     }
 }
