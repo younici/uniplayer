@@ -113,6 +113,7 @@ export interface TopUpDeps {
   fetchPage: (source: TopUpSource) => Promise<Page<Track> | null>;
   fetchSourceIds: (source: TopUpSource) => Promise<number[]>;
   fetchRelated: (trackId: number) => Promise<Track[]>;
+  fetchTrackStation?: (trackId: number) => Promise<Track[]>;
   fetchUserTracks: (userId: number, cursor: string | null) => Promise<Page<Track>>;
   fetchLikes: (cursor: string | null) => Promise<Page<Track>>;
   resolveLocalSeed: (track: Track) => Promise<Track | null>;
@@ -150,7 +151,7 @@ export interface TopUpDeps {
 }
 
 export interface TopUpController {
-  topUp: (force?: boolean) => Promise<TopUpOutcome>;
+  topUp: (force?: boolean, opts?: { refresh?: boolean }) => Promise<TopUpOutcome>;
   advance: (auto: boolean) => Promise<void>;
   cancelRetry: () => void;
   getLastOutcome: () => TopUpOutcome | null;
@@ -225,7 +226,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
     return inOrNearAutopilot ? aheadAuto : deps.ahead;
   };
 
-  async function topUp(force = false): Promise<TopUpOutcome> {
+  async function topUp(force = false, opts?: { refresh?: boolean }): Promise<TopUpOutcome> {
     if (deps.isRemote()) {
       const outcome: TopUpOutcome = { kind: "stopped", reason: "remote" };
       lastTopUpOutcome = outcome;
@@ -248,6 +249,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
     const run = (async (): Promise<TopUpOutcome> => {
       const gen = deps.getRebuildGen();
       let stage = "init";
+      let refreshStationPending = Boolean(opts?.refresh);
       try {
         let idle = 0;
         let appendedAny = false;
@@ -337,6 +339,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             autopilotCompletedIds: (sig.autopilotCompletedTracks ?? []).map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
             fallbackId: fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id) ? fallbackSeedTrack.id : null,
             seedMultipliers: sig.seedMultipliers,
+            maxSeeds: 5,
           });
           if (!seeds.length) return { kind: "stopped", reason: "noSeeds" };
           const trackById = new Map<number, Track>();
@@ -347,8 +350,39 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           for (const t of sig.autopilotCompletedTracks ?? []) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
           if (fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id)) trackById.set(fallbackSeedTrack.id, fallbackSeedTrack);
 
+          const stationSeeds: { id: number; weight: number }[] = [];
+          if (deps.fetchTrackStation) {
+            const validSeeds = seeds.filter((seed) => trackById.has(seed.id));
+            let primary: { id: number; weight: number } | undefined;
+            if (s.source.kind === "station") {
+              primary = validSeeds[0];
+            } else {
+              for (const seed of validSeeds) {
+                if (!primary || seed.weight > primary.weight) primary = seed;
+              }
+            }
+            if (primary) {
+              stationSeeds.push(primary);
+              if (refreshStationPending) {
+                let secondary: { id: number; weight: number } | undefined;
+                for (const seed of validSeeds) {
+                  if (seed.id === primary.id) continue;
+                  if (!secondary || seed.weight > secondary.weight) secondary = seed;
+                }
+                if (secondary) stationSeeds.push(secondary);
+              }
+            }
+          }
+          refreshStationPending = false;
+
           stage = "related";
-          const settled = await Promise.allSettled(seeds.map((seed) => deps.fetchRelated(seed.id)));
+          const fetchStation = deps.fetchTrackStation;
+          const [settled, stationSettled] = await Promise.all([
+            Promise.allSettled(seeds.map((seed) => deps.fetchRelated(seed.id))),
+            fetchStation && stationSeeds.length > 0
+              ? Promise.allSettled(stationSeeds.map((seed) => fetchStation(seed.id)))
+              : Promise.resolve([] as PromiseSettledResult<Track[]>[]),
+          ]);
           if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
           const seedLists: Track[][] = [];
           const seedWeights: number[] = [];
@@ -373,6 +407,19 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             }
             seedLists.push(list);
             seedWeights.push(seeds[i]!.weight);
+            seedTracks.push(seedTrack);
+          }
+          for (let i = 0; i < stationSettled.length; i++) {
+            const res = stationSettled[i];
+            const stationSeed = stationSeeds[i];
+            if (!res || !stationSeed || res.status !== "fulfilled") continue;
+            const list = res.value.filter(deps.playable);
+            poolBefore += list.length;
+            const seedTrack = trackById.get(stationSeed.id);
+            if (!list.length || !seedTrack) continue;
+            const stationWeight = Math.min(2.0, Math.max(0.2, stationSeed.weight * 1.15));
+            seedLists.push(list);
+            seedWeights.push(stationWeight);
             seedTracks.push(seedTrack);
           }
           const recentHistory = sig.history.slice(0, 200);

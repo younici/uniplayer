@@ -367,6 +367,46 @@ impl WebSessionProvider {
         Ok(ids)
     }
 
+    fn track_station_path(track_id: u64) -> String {
+        let urn = format!("soundcloud:system-playlists:track-stations:{track_id}");
+        format!("/system-playlists/{}", encode_path_segment(&urn))
+    }
+
+    fn handle_track_station_response(
+        res: Result<RawPlaylist, CoreError>,
+    ) -> Result<Option<RawPlaylist>, CoreError> {
+        match res {
+            Ok(raw) => Ok(Some(raw)),
+            Err(CoreError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn hydrate_playlist_tracks(
+        &self,
+        raw_tracks: &[RawTrack],
+        limit: usize,
+    ) -> Result<Vec<Track>, CoreError> {
+        let mut ids = Vec::with_capacity(limit.min(raw_tracks.len()));
+        for raw in raw_tracks {
+            let Some(id) = raw.id else {
+                continue;
+            };
+            if ids.contains(&id) {
+                continue;
+            }
+            ids.push(id);
+            let _ = self.ingest_track(raw).await?;
+            if ids.len() >= limit {
+                break;
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.tracks_by_id(&ids).await
+    }
+
     async fn load_playlist(&self, id: &str) -> Result<Playlist, CoreError> {
         let system = id.starts_with("soundcloud:system-playlists:");
         if !system && (id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit())) {
@@ -1108,6 +1148,22 @@ impl MusicProvider for WebSessionProvider {
         self.ingest_tracks(&raws).await
     }
 
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        if track_id == 0 {
+            return Ok(Vec::new());
+        }
+        let path = Self::track_station_path(track_id);
+        let res = self
+            .http
+            .json::<RawPlaylist>(&path, &[], RequestOptions::get_cached(LIST_TTL))
+            .await;
+        let Some(raw) = Self::handle_track_station_response(res)? else {
+            return Ok(Vec::new());
+        };
+        let raw_tracks = raw.tracks.unwrap_or_default();
+        self.hydrate_playlist_tracks(&raw_tracks, 40).await
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -1539,5 +1595,105 @@ mod tests {
             encode_path_segment("soundcloud:system-playlists:track-stations:123"),
             "soundcloud%3Asystem-playlists%3Atrack-stations%3A123"
         );
+        assert_eq!(
+            WebSessionProvider::track_station_path(987_654_321),
+            "/system-playlists/soundcloud%3Asystem-playlists%3Atrack-stations%3A987654321"
+        );
+    }
+
+    #[test]
+    fn track_station_response_treats_not_found_as_empty_and_keeps_other_errors() {
+        let ok = WebSessionProvider::handle_track_station_response(Err(CoreError::NotFound(
+            "not found".to_string(),
+        )))
+        .unwrap();
+        assert!(ok.is_none());
+
+        let err = WebSessionProvider::handle_track_station_response(Err(CoreError::Offline(
+            "offline".to_string(),
+        )));
+        assert!(matches!(err, Err(CoreError::Offline(_))));
+    }
+
+    #[tokio::test]
+    async fn hydrate_playlist_tracks_parses_full_and_stub_entries_and_caps_at_limit() {
+        use crate::client_id::ClientId;
+        use crate::http::ScHttp;
+        use uniplayer_net::HttpClientFactory;
+
+        let net = Arc::new(HttpClientFactory::new(None));
+        let client_id = Arc::new(ClientId::new(Arc::clone(&net)));
+        let http = Arc::new(ScHttp::new(net, client_id, Arc::new(|| None), None));
+        let provider = WebSessionProvider::new(http, Arc::new(|| false), None);
+
+        // Zero track ID is an immediate empty list.
+        assert!(provider.get_track_station(0).await.unwrap().is_empty());
+
+        // Pre-populate stub track 202 in `known` as a previous fetch would, and parse mixed
+        // full + stub system-playlist JSON without hitting the network.
+        let stub_target_json = serde_json::json!({
+            "id": 202,
+            "title": "Hydrated Stub",
+            "duration": 180000,
+            "policy": "ALLOW",
+            "user": { "id": 20, "username": "Artist 202", "permalink": "a202" },
+            "media": {
+                "transcodings": [{
+                    "url": "https://api-v2.soundcloud.com/media/1",
+                    "preset": "mp3_0_1",
+                    "snipped": false,
+                    "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                }]
+            }
+        });
+        let stub_raw: RawTrack = serde_json::from_value(stub_target_json).unwrap();
+        assert!(provider.ingest_track(&stub_raw).await.unwrap().is_some());
+
+        let playlist_json = serde_json::json!({
+            "kind": "system-playlist",
+            "urn": "soundcloud:system-playlists:track-stations:101",
+            "tracks": [
+                {
+                    "id": 201,
+                    "title": "Full Entry",
+                    "duration": 200000,
+                    "policy": "ALLOW",
+                    "user": { "id": 10, "username": "Artist 201", "permalink": "a201" },
+                    "media": {
+                        "transcodings": [{
+                            "url": "https://api-v2.soundcloud.com/media/2",
+                            "preset": "mp3_0_1",
+                            "snipped": false,
+                            "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                        }]
+                    }
+                },
+                { "id": 202 },
+                { "id": 201 }
+            ]
+        });
+        let parsed: RawPlaylist = serde_json::from_value(playlist_json).unwrap();
+        let raw_tracks = parsed.tracks.unwrap_or_default();
+        let hydrated = provider
+            .hydrate_playlist_tracks(&raw_tracks, 40)
+            .await
+            .unwrap();
+        assert_eq!(
+            hydrated.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![201, 202]
+        );
+
+        let capped = provider
+            .hydrate_playlist_tracks(&raw_tracks, 1)
+            .await
+            .unwrap();
+        assert_eq!(capped.iter().map(|t| t.id).collect::<Vec<_>>(), vec![201]);
+
+        let empty: RawPlaylist = serde_json::from_value(serde_json::json!({})).unwrap();
+        let none = provider
+            .hydrate_playlist_tracks(&empty.tracks.unwrap_or_default(), 40)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
     }
 }

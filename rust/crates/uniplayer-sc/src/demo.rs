@@ -583,6 +583,17 @@ impl MusicProvider for DemoProvider {
             .collect())
     }
 
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        Ok(self
+            .likes
+            .iter()
+            .filter(|t| t.id != track_id)
+            .skip(210)
+            .take(20)
+            .cloned()
+            .collect())
+    }
+
     async fn search(
         &self,
         query: &str,

@@ -825,6 +825,14 @@ impl<P: MusicProvider> MusicProvider for WithLocalTracks<P> {
         }
     }
 
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        if is_local_track(track_id) {
+            Ok(Vec::new())
+        } else {
+            self.inner.get_track_station(track_id).await
+        }
+    }
+
     async fn search(
         &self,
         query: &str,

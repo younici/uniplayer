@@ -711,3 +711,100 @@ test("Step 2.4: aheadAuto=5 triggers early refill in autopilot zone, requests ba
   assert.equal(stage3.state.queue.length, 6); // 1 seed + 5 reserve tracks to clear aheadAuto=5
   assert.equal(telemetryBatches.length, 0);
 });
+
+test("Step 2.6: topUp requests up to 5 seeds, blends track-station into RRF, and fails soft when track-station errors", async () => {
+  const anchor = makeTrack(1, "Anchor Artist", "Anchor Song", 10);
+  const prof1 = makeTrack(2, "Profile Artist 1", "Profile 1", 20);
+  const prof2 = makeTrack(3, "Profile Artist 2", "Profile 2", 30);
+  const liked = makeTrack(4, "Liked Artist", "Liked Song", 40);
+  const completed = makeTrack(5, "Completed Artist", "Completed Song", 50);
+
+  const relCalls: number[] = [];
+  const stationCalls: number[] = [];
+  const coOccur = makeTrack(901, "Co Artist", "Co-occurring Track", 901);
+  const relOnlyTop = makeTrack(902, "Rel Top Artist", "Rel Top Track", 902);
+  const stationOnly = makeTrack(903, "Station Only Artist", "Station Track", 903);
+
+  // 1. Blends fetchTrackStation for the top seed (liked=1.35) into RRF, boosting co-occurring tracks,
+  //    and passes up to 5 unique seeds into fetchRelated.
+  const blended = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchRelated: async (id) => {
+        relCalls.push(id);
+        if (id === liked.id) return [relOnlyTop, coOccur];
+        return [];
+      },
+      fetchTrackStation: async (id) => {
+        stationCalls.push(id);
+        if (id === liked.id) return [coOccur, stationOnly];
+        return [];
+      },
+    },
+    { queue: [anchor], index: 0 },
+    {
+      anchorTrack: anchor,
+      tracksPlayedSinceStart: 4,
+      sessionProfile: [anchor, prof2, prof1],
+      likedSessionTracks: [liked],
+      completedTracks: [completed],
+      recentPlayedIds: [anchor.id, prof1.id, prof2.id, liked.id, completed.id],
+    },
+  );
+
+  const blendOut = await blended.controller.topUp(true);
+  assert.deepEqual(blendOut, { kind: "filled" });
+  assert.equal(relCalls.length >= 5, true);
+  assert.deepEqual(new Set(relCalls.slice(0, 5)), new Set([1, 2, 3, 4, 5]));
+  // Normal topUp fetches track-station once for the highest-weight seed (liked=4).
+  assert.equal(stationCalls[0], liked.id);
+  // Co-occurring track (901) beats relOnlyTop (902) because track-station + related co-occurrence boosts it.
+  assert.equal(blended.state.queue[1]?.id, coOccur.id);
+  assert.equal(blended.state.queue.some((t) => t.id === stationOnly.id), true);
+
+  // 2. Refresh mode also fetches track-station for the 2nd highest-weight seed.
+  const refreshStationCalls: number[] = [];
+  const refreshed = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchRelated: async () => [makeTrack(950)],
+      fetchTrackStation: async (id) => {
+        refreshStationCalls.push(id);
+        return [makeTrack(960 + id)];
+      },
+    },
+    { queue: [anchor], index: 0 },
+    {
+      anchorTrack: anchor,
+      tracksPlayedSinceStart: 4,
+      sessionProfile: [anchor, prof2, prof1],
+      likedSessionTracks: [liked],
+      completedTracks: [completed],
+      recentPlayedIds: [anchor.id, prof1.id, prof2.id, liked.id, completed.id],
+    },
+  );
+  await refreshed.controller.topUp(true, { refresh: true });
+  assert.deepEqual(refreshStationCalls.slice(0, 2), [liked.id, completed.id]);
+
+  // 3. fetchTrackStation failure is non-fatal and autopilot still fills from fetchRelated.
+  const stationFail = createHarness({
+    fetchRelated: async () => [makeTrack(970, "Rel Artist", "Rel Track")],
+    fetchTrackStation: async () => {
+      throw new Error("404 station missing");
+    },
+  });
+  const failOut = await stationFail.controller.topUp(true);
+  assert.deepEqual(failOut, { kind: "filled" });
+  assert.equal(stationFail.state.queue.some((t) => t.id === 970), true);
+
+  // 4. Empty fetchRelated can still fill when fetchTrackStation returns playable candidates.
+  const stationSaves = createHarness({
+    fetchRelated: async () => [],
+    fetchTrackStation: async () => [makeTrack(980, "Station Hero", "Station Song")],
+  });
+  const saveOut = await stationSaves.controller.topUp(true);
+  assert.deepEqual(saveOut, { kind: "filled" });
+  assert.equal(stationSaves.state.queue.some((t) => t.id === 980), true);
+});

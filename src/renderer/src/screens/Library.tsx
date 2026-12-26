@@ -13,7 +13,7 @@ import { call } from "@/lib/sky";
 import { useAuth } from "@/state/auth";
 import { useLikes } from "@/state/likes";
 import { useNav } from "@/state/nav";
-import { canPlay, player, recordAutopilotProvenance, useCurrentTrack } from "@/state/player";
+import { canPlay, inRoom, player, recordAutopilotProvenance, useCurrentTrack } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
 import Login from "./Login";
@@ -44,7 +44,10 @@ export function Albums() {
 
 /** Start a station: the seed track, then ranked tracks like it; the autopilot keeps it going after that. */
 export async function startStation(seed: Track) {
-  const related = await call("data:related", seed.id);
+  const [related, stationTracks] = await Promise.all([
+    call("data:related", seed.id),
+    call("data:trackStation", seed.id).catch(() => [] as Track[]),
+  ]);
   void call("history:recordStation", seed).catch(() => undefined);
   const { history, prefs, autopilotRejected } = useSettings.getState();
   const recentHistory = history.slice(0, 150);
@@ -57,15 +60,31 @@ export async function startStation(seed: Track) {
   const rejectedIds = new Set<number>(
     (autopilotRejected ?? []).filter((e) => e.at >= cutoff).map((e) => e.id),
   );
-  const candidates = related.filter(canPlay);
+  const relatedCandidates = related.filter(canPlay);
+  const stationCandidates = stationTracks.filter(canPlay);
+  const seedLists: Track[][] = [];
+  const seedWeights: number[] = [];
+  const seedTracks: Track[] = [];
+  if (relatedCandidates.length) {
+    seedLists.push(relatedCandidates);
+    seedWeights.push(1.1);
+    seedTracks.push(seed);
+  }
+  if (stationCandidates.length) {
+    seedLists.push(stationCandidates);
+    seedWeights.push(1.15 * 1.1);
+    seedTracks.push(seed);
+  }
   const scoringVersion = getAutopilotScoringVersion();
-  const detailedPicks = candidates.length
-    ? rankAutopilotCandidatesDetailed([candidates], {
+  const detailedPicks = seedLists.length
+    ? rankAutopilotCandidatesDetailed(seedLists, {
         recentIds,
         recentTitleKeys,
         tailArtists: [primaryArtistKey(seed)],
         skippedArtists: new Map(),
-        seedTracks: [seed],
+        seedIds: seedTracks.map((t) => t.id),
+        seedWeights,
+        seedTracks,
         likedIds: useLikes.getState().ids,
         familiarArtists,
         rejectedIds,
@@ -82,7 +101,7 @@ export async function startStation(seed: Track) {
     : [];
   const picks = detailedPicks.map((item) => item.track);
   player.playFrom([seed, ...picks], 0, { kind: "station", seedId: seed.id }, { autoFrom: picks.length ? 1 : -1 });
-  if (detailedPicks.length) {
+  if (detailedPicks.length && !inRoom()) {
     recordAutopilotProvenance(detailedPicks);
     for (const pick of detailedPicks) {
       recordAutopilotPick({

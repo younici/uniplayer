@@ -502,6 +502,10 @@ impl<P: MusicProvider> MusicProvider for WithLocalLikes<P> {
         self.inner.get_related(track_id).await
     }
 
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        self.inner.get_track_station(track_id).await
+    }
+
     async fn search(
         &self,
         query: &str,

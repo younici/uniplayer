@@ -398,6 +398,18 @@ impl UniPlayerRuntime {
                         .map_err(core_err)?,
                 )
             }
+            "data:trackStation" => {
+                let track_id: u64 = arg(args, 0)?;
+                if track_id == 0 {
+                    return Err(bad_arg("trackId must be positive"));
+                }
+                ok_json(
+                    self.provider
+                        .get_track_station(track_id)
+                        .await
+                        .map_err(core_err)?,
+                )
+            }
             "data:trackDetails" => {
                 let track_id: u64 = arg(args, 0)?;
                 ok_json(

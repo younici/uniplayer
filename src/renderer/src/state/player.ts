@@ -608,6 +608,7 @@ const topUpController = createTopUpController({
   fetchPage,
   fetchSourceIds: (source) => sourceIds(source as QueueSource),
   fetchRelated: (trackId) => call("data:related", trackId),
+  fetchTrackStation: (trackId) => call("data:trackStation", trackId),
   fetchUserTracks: (userId, cursor) => call("data:userTracks", userId, cursor),
   fetchLikes: (cursor) => call("data:likes", cursor),
   resolveLocalSeed,
@@ -650,8 +651,8 @@ const topUpController = createTopUpController({
  * order); else the list is really over: repeat "all" starts it again (a fresh shuffle when shuffled), and with
  * repeat off the autopilot continues with similar tracks. The autopilot never steps in while any of the list is left.
  */
-function topUp(force = false): Promise<TopUpOutcome> {
-  return topUpController.topUp(force);
+function topUp(force = false, opts?: { refresh?: boolean }): Promise<TopUpOutcome> {
+  return topUpController.topUp(force, opts);
 }
 
 /** Next playable index after `from` (wrapping when allowed), or -1. */
@@ -1074,7 +1075,7 @@ export const player = {
   async refreshAutopilot(): Promise<void> {
     if (remote || (!useSettings.getState().prefs.autopilot && get().source.kind !== "station") || get().index < 0) return;
     clearUpcomingAutopilotTail();
-    await topUp(true);
+    await topUp(true, { refresh: true });
   },
   /** Drag in the queue panel: move upcoming item `from` to `to` (queue indexes). */
   move(from: number, to: number) {

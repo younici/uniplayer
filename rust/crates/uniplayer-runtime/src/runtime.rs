@@ -135,6 +135,10 @@ impl MusicProvider for DynProvider {
         self.0.get_related(track_id).await
     }
 
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        self.0.get_track_station(track_id).await
+    }
+
     async fn search(
         &self,
         query: &str,

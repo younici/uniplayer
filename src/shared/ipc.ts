@@ -334,6 +334,7 @@ export interface InvokeMap {
   "data:tracks": (ids: number[]) => Track[];
   "data:sourceIds": (source: QueueSource) => number[];
   "data:related": (trackId: number) => Track[];
+  "data:trackStation": (trackId: number) => Track[];
   "data:trackDetails": (trackId: number) => TrackDetails;
   /** `deep`: read more search pages (the user asked for another upload and the first search found too few) */
   "data:alternatives": (trackId: number, deep?: boolean) => Track[];
@@ -682,6 +683,7 @@ export const INVOKE_CHANNELS = [
   "data:tracks",
   "data:sourceIds",
   "data:related",
+  "data:trackStation",
   "data:trackDetails",
   "data:alternatives",
   "lyrics:get",

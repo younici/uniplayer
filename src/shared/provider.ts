@@ -39,6 +39,8 @@ export interface MusicProvider {
   getAlternatives(trackId: number, deep?: boolean): Promise<Track[]>;
   /** tracks similar to this one (the queue autopilot) */
   getRelated(trackId: number): Promise<Track[]>;
+  /** tracks from SoundCloud's track-station system playlist for this track */
+  getTrackStation(trackId: number): Promise<Track[]>;
   search(query: string, kind: SearchKind, cursor?: string | null): Promise<Page<Track> | Page<Playlist> | Page<User>>;
   searchSuggestions(query: string): Promise<string[]>;
   getStreamUrl(trackId: number): Promise<StreamInfo>;

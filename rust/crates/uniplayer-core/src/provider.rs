@@ -106,6 +106,13 @@ pub trait MusicProvider: Send + Sync {
     /// Returns tracks similar to `track_id` for queue autopilot.
     async fn get_related(&self, track_id: u64) -> Result<Vec<Track>, CoreError>;
 
+    /// Returns tracks from SoundCloud's track-station system playlist for `track_id`,
+    /// or an empty list when no station is available.
+    async fn get_track_station(&self, track_id: u64) -> Result<Vec<Track>, CoreError> {
+        let _ = track_id;
+        Ok(Vec::new())
+    }
+
     /// Searches SoundCloud for items of the requested [`SearchKind`].
     async fn search(
         &self,
