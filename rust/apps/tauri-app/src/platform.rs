@@ -114,6 +114,10 @@ impl<R: Runtime> TauriPlatformHost<R> {
             .app_log_dir()
             .map_err(|err| CoreError::Other(format!("failed to resolve app log dir: {err}")))?;
 
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = std::fs::create_dir_all(&logs_dir);
+
         Ok(Self {
             app,
             platform,

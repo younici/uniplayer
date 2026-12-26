@@ -243,6 +243,24 @@ jobs:
           '
           tauri build
 
+      - name: Smoke test desktop binary startup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "rust/apps/tauri-app/target/release/uniplayer.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($proc.HasExited) {
+            Write-Error "uniplayer.exe exited prematurely with code $($proc.ExitCode)"
+            $crash = Join-Path $env:LOCALAPPDATA "com.younici.uniplayer/logs/crash.log"
+            if (Test-Path $crash) { Get-Content $crash }
+            $tmpCrash = Join-Path $env:TEMP "uniplayer-startup-error.log"
+            if (Test-Path $tmpCrash) { Get-Content $tmpCrash }
+            exit 1
+          }
+          Write-Host "SMOKE OK: uniplayer.exe stayed running for 8s"
+          Stop-Process -Id $proc.Id -Force
+
       - name: Upload desktop bundle artifacts
         uses: actions/upload-artifact@v4
         with:

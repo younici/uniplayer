@@ -6,6 +6,9 @@
 
 #![cfg(not(any(target_os = "android", target_os = "ios")))]
 
+use std::fs;
+use std::path::Path;
+
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
@@ -62,6 +65,48 @@ impl KeyringCipher {
                 "failed to read OS keyring master key: {err}"
             ))),
         }
+    }
+    /// Loads or creates the master key in the OS keyring, falling back to an owner-only local key
+    /// file (`<data_dir>/.vault-key`) when the OS credential store is unavailable (for example on
+    /// headless Linux or restricted Windows profiles) so the app never fails to launch.
+    pub fn load_or_create_with_fallback(data_dir: &Path) -> Result<Self, StoreError> {
+        match Self::load_or_create() {
+            Ok(cipher) => Ok(cipher),
+            Err(keyring_err) => {
+                tracing::warn!(
+                    error = %keyring_err,
+                    "OS keyring unavailable; falling back to local AES-256-GCM vault key file"
+                );
+                Self::load_or_create_file(data_dir)
+            }
+        }
+    }
+
+    fn load_or_create_file(data_dir: &Path) -> Result<Self, StoreError> {
+        let _ = fs::create_dir_all(data_dir);
+        let key_path = data_dir.join(".vault-key");
+        if let Ok(encoded) = fs::read_to_string(&key_path) {
+            let decoded = Zeroizing::new(B64.decode(encoded.trim()).map_err(|err| {
+                StoreError::Cipher(format!("corrupt local vault key encoding: {err}"))
+            })?);
+            if decoded.len() == KEY_LEN {
+                let mut key = Zeroizing::new([0u8; KEY_LEN]);
+                key.copy_from_slice(&decoded);
+                return Ok(Self { key });
+            }
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        rand::rng().fill_bytes(&mut *key);
+        let encoded = Zeroizing::new(B64.encode(*key));
+        uniplayer_store::write_file_atomic(
+            &key_path,
+            encoded.as_bytes(),
+            &uniplayer_store::AtomicWriteOptions {
+                mode: Some(0o600),
+                backup: false,
+            },
+        )?;
+        Ok(Self { key })
     }
 }
 

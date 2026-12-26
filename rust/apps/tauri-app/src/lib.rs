@@ -435,6 +435,20 @@ fn spawn_updater_forwarder<R: Runtime + 'static>(
     });
 }
 
+/// Appends a fatal startup or panic diagnostic line to `<logs_dir>/crash.log` when possible.
+fn append_crash_log(logs_dir: &std::path::Path, message: &str) {
+    let _ = std::fs::create_dir_all(logs_dir);
+    let path = logs_dir.join("crash.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 /// Starts the Tauri v2 desktop or mobile application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -459,6 +473,11 @@ pub fn run() {
     builder = builder
         .invoke_handler(tauri::generate_handler![sky_invoke, android_audio_event])
         .setup(|app| {
+            // Enter Tauri's Tokio runtime so synchronous setup calls (such as DesktopAudioBackend
+            // spawning its coordinator task) always have an active Tokio reactor context.
+            let rt_handle = tauri::async_runtime::handle();
+            let _tokio_guard = rt_handle.inner().enter();
+
             let app_handle = app.handle().clone();
 
             #[cfg(target_os = "android")]
@@ -474,10 +493,27 @@ pub fn run() {
                 android_bridge.clone(),
             )?);
 
+            let crash_logs_dir = platform_host.paths().logs_dir.clone();
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                append_crash_log(&crash_logs_dir, &format!("PANIC: {info}"));
+                prev_hook(info);
+            }));
+
             let updater_host = Arc::new(TauriUpdaterHost::new(app_handle.clone()));
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let audio_backend: Arc<dyn AudioBackend> = Arc::new(DesktopAudioBackend::new()?);
+            let audio_backend: Arc<dyn AudioBackend> = match DesktopAudioBackend::new() {
+                Ok(backend) => Arc::new(backend),
+                Err(err) => {
+                    append_crash_log(
+                        &platform_host.paths().logs_dir,
+                        &format!("AUDIO INIT FALLBACK: {err}"),
+                    );
+                    tracing::error!(error = %err, "desktop audio init failed; falling back to noop backend");
+                    Arc::new(uniplayer_core::NoopAudioBackend::new())
+                }
+            };
 
             #[cfg(target_os = "android")]
             let (audio_backend, android_audio_handle): (
@@ -516,7 +552,7 @@ pub fn run() {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let vault: Arc<dyn SecretVault> = {
-                let cipher = keyring_cipher::KeyringCipher::load_or_create()?;
+                let cipher = keyring_cipher::KeyringCipher::load_or_create_with_fallback(&data_dir)?;
                 Arc::new(FileVault::new(data_dir.join("secrets.json"), cipher))
             };
 
@@ -632,5 +668,9 @@ pub fn run() {
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         tracing::error!(error = %err, "Tauri application exited with an error");
+        let _ = std::fs::write(
+            std::env::temp_dir().join("uniplayer-startup-error.log"),
+            format!("Tauri startup error: {err}\n"),
+        );
     }
 }

@@ -156,7 +156,12 @@ impl DesktopAudioBackend {
             current_load: None,
             prefetched: None,
         };
-        tokio::spawn(coordinator.run());
+        let rt = tokio::runtime::Handle::try_current().map_err(|err| {
+            CoreError::Unavailable(format!(
+                "desktop audio backend requires an active Tokio runtime: {err}"
+            ))
+        })?;
+        rt.spawn(coordinator.run());
 
         Ok(Self {
             cmd_tx,
