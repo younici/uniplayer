@@ -1,0 +1,182 @@
+name: Rust v4 Build (Android APK & Desktop)
+
+on:
+  push:
+    branches: ["rust-v4"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-v4-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/apps/tauri-app -> target
+
+      - name: Install prebuilt cargo-tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build React renderer bundle
+        run: |
+          npm ci
+          npx vite build --config vite.tauri.config.ts
+
+      - name: Locate Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "Using SDK=$SDK NDK=$NDK"
+
+      - name: Generate Tauri icons and initialize Android project
+        working-directory: rust/apps/tauri-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tauri icon ../../../build/icon.png
+          cargo tauri android init --ci
+
+      - name: Build Android arm64 debug APK
+        working-directory: rust/apps/tauri-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tauri android build --apk --debug --target aarch64
+          find gen/android/app/build/outputs/apk -name "*.apk" -ls
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniplayer-v4-android-arm64-apk
+          path: rust/apps/tauri-app/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux
+          - os: macos-15
+            name: macos
+          - os: windows-latest
+            name: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/apps/tauri-app -> target
+
+      - name: Install Linux Tauri & audio dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config
+
+      - name: Install prebuilt cargo-tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build React renderer bundle
+        run: |
+          npm ci
+          npx vite build --config vite.tauri.config.ts
+
+      - name: Configure updater signing when repository secrets are present
+        shell: bash
+        env:
+          UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$UPDATER_PUBKEY" ] && [ -n "$SIGNING_KEY" ]; then
+            node -e '
+              const fs = require("fs");
+              const p = "rust/apps/tauri-app/tauri.conf.json";
+              const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+              cfg.bundle.createUpdaterArtifacts = true;
+              cfg.plugins.updater.pubkey = process.env.UPDATER_PUBKEY;
+              fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+            '
+            echo "updater signing: enabled"
+          else
+            echo "updater signing: skipped (set TAURI_UPDATER_PUBKEY + TAURI_SIGNING_PRIVATE_KEY secrets to enable signed auto-updates)"
+          fi
+
+      - name: Build Tauri v2 desktop bundle
+        working-directory: rust/apps/tauri-app
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cargo tauri icon ../../../build/icon.png
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("tauri.conf.json", "utf8"));
+            cfg.bundle.icon = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"];
+            fs.writeFileSync("tauri.conf.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+          cargo tauri build
+
+      - name: Upload desktop bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniplayer-v4-${{ matrix.name }}
+          path: |
+            rust/apps/tauri-app/target/release/bundle/dmg/*.dmg
+            rust/apps/tauri-app/target/release/bundle/macos/*.tar.gz
+            rust/apps/tauri-app/target/release/bundle/macos/*.sig
+            rust/apps/tauri-app/target/release/bundle/nsis/*.exe
+            rust/apps/tauri-app/target/release/bundle/nsis/*.sig
+            rust/apps/tauri-app/target/release/bundle/msi/*.msi
+            rust/apps/tauri-app/target/release/bundle/appimage/*.AppImage
+            rust/apps/tauri-app/target/release/bundle/deb/*.deb
+            rust/apps/tauri-app/target/release/bundle/deb/*.sig
+          if-no-files-found: warn
+          retention-days: 14

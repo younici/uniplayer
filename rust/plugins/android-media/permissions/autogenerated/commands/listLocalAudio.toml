@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-listLocalAudio"
+description = "Enables the listLocalAudio command without any pre-configured scope."
+commands.allow = ["listLocalAudio"]
+
+[[permission]]
+identifier = "deny-listLocalAudio"
+description = "Denies the listLocalAudio command without any pre-configured scope."
+commands.deny = ["listLocalAudio"]

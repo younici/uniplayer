@@ -38,3 +38,7 @@ app-builds/
 
 promo-video
 rust/target/
+rust/apps/tauri-app/target/
+rust/apps/tauri-app/gen/
+rust/apps/tauri-app/icons/
+

@@ -16,6 +16,10 @@ members = [
     "crates/uniplayer-import",
     "crates/uniplayer-runtime",
 ]
+exclude = [
+    "apps/tauri-app",
+    "plugins/android-media",
+]
 
 [workspace.package]
 version = "4.0.0-alpha.0"

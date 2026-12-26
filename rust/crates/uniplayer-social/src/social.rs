@@ -1107,14 +1107,16 @@ impl SocialClient {
             WsSort::New => "new",
             WsSort::Top => "top",
         };
-        let mut qs = url::form_urlencoded::Serializer::new(String::new());
-        qs.append_pair("sort", sort_str);
-        qs.append_pair("page", &page.to_string());
-        qs.append_pair("q", query);
-        if mine {
-            qs.append_pair("mine", "1");
-        }
-        let path = format!("/v1/themes?{}", qs.finish());
+        let path = {
+            let mut qs = url::form_urlencoded::Serializer::new(String::new());
+            qs.append_pair("sort", sort_str);
+            qs.append_pair("page", &page.to_string());
+            qs.append_pair("q", query);
+            if mine {
+                qs.append_pair("mine", "1");
+            }
+            format!("/v1/themes?{}", qs.finish())
+        };
         let mut resp: WsPage = self
             .api_json(Method::GET, &path, RequestOpts::default())
             .await?;

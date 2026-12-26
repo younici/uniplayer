@@ -46,11 +46,16 @@ uniplayer-sc = { path = "../../crates/uniplayer-sc" }
 uniplayer-store = { path = "../../crates/uniplayer-store" }
 uniplayer-types = { path = "../../crates/uniplayer-types" }
 uniplayer-runtime = { path = "../../crates/uniplayer-runtime" }
+uniplayer-plugin-android-media = { path = "../../plugins/android-media" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
 uniplayer-audio = { path = "../../crates/uniplayer-audio", features = ["desktop-audio"] }
 uniplayer-runtime = { path = "../../crates/uniplayer-runtime", features = ["desktop-audio"] }
 

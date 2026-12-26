@@ -1,6 +1,8 @@
 //! Thin Tauri v2 desktop and Android shell over `uniplayer-core` and `uniplayer-runtime`.
 
 mod android_bridge;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod keyring_cipher;
 mod platform;
 mod updater;
 
@@ -22,8 +24,8 @@ use uniplayer_sc::{AlternativesCache, AuthManager, ClientId, ScHttp, WebSessionP
 use uniplayer_sc::{
     matches_active_nonce, parse_friend_from_args, parse_nonce_from_args, parse_token_from_args,
 };
-#[cfg(not(target_os = "android"))]
-use uniplayer_store::{FileVault, PlaintextCipher};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use uniplayer_store::FileVault;
 use uniplayer_store::SecretVault;
 use uniplayer_types::{AppErrorInfo, ErrorCode, IpcResult};
 
@@ -167,10 +169,7 @@ async fn sky_invoke(
 
 /// Receives playback and remote-control events emitted by the Android Media3 / ExoPlayer plugin.
 #[tauri::command]
-fn android_audio_event(
-    event: AudioEvent,
-    state: tauri::State<'_, AppState>,
-) -> IpcResult<()> {
+fn android_audio_event(event: AudioEvent, state: tauri::State<'_, AppState>) -> IpcResult<()> {
     #[cfg(target_os = "android")]
     {
         if let Some(handle) = &state.android_audio {
@@ -288,11 +287,14 @@ fn setup_global_shortcuts<R: Runtime + 'static>(
     for (accelerator, command) in shortcuts {
         let cmd_name = command.to_owned();
         let rt = Arc::clone(&runtime);
-        if let Err(err) = app.global_shortcut().on_shortcut(accelerator, move |_, _, ev| {
-            if ev.state() == ShortcutState::Pressed {
-                rt.emit_typed(channels::PLAYER_COMMAND, &cmd_name);
-            }
-        }) {
+        if let Err(err) = app
+            .global_shortcut()
+            .on_shortcut(accelerator, move |_, _, ev| {
+                if ev.state() == ShortcutState::Pressed {
+                    rt.emit_typed(channels::PLAYER_COMMAND, &cmd_name);
+                }
+            })
+        {
             tracing::warn!(shortcut = accelerator, error = %err, "failed to register global shortcut");
         }
     }
@@ -395,25 +397,6 @@ fn spawn_updater_forwarder<R: Runtime + 'static>(
     });
 }
 
-/// Registers the Kotlin `UniPlayerMediaPlugin` on Android builds.
-#[cfg(target_os = "android")]
-fn register_android_media_plugin<R: Runtime + 'static>(
-    builder: tauri::Builder<R>,
-) -> tauri::Builder<R> {
-    let plugin = tauri::plugin::Builder::<R>::new("uniplayer-media")
-        .setup(|app, api| {
-            let handle = api.register_android_plugin(
-                android_bridge::ANDROID_PLUGIN_PACKAGE,
-                android_bridge::ANDROID_PLUGIN_CLASS,
-            )?;
-            let bridge = Arc::new(android_bridge::AndroidMediaBridge::new(handle));
-            app.manage(bridge);
-            Ok(())
-        })
-        .build();
-    builder.plugin(plugin)
-}
-
 /// Starts the Tauri v2 desktop or mobile application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -421,7 +404,8 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        .plugin(uniplayer_plugin_android_media::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -434,20 +418,17 @@ pub fn run() {
             ));
     }
 
-    #[cfg(target_os = "android")]
-    {
-        builder = register_android_media_plugin(builder);
-    }
-
     builder = builder
         .invoke_handler(tauri::generate_handler![sky_invoke, android_audio_event])
         .setup(|app| {
             let app_handle = app.handle().clone();
 
             #[cfg(target_os = "android")]
-            let android_bridge = app
-                .try_state::<Arc<android_bridge::AndroidMediaBridge<tauri::Wry>>>()
-                .map(|s| Arc::clone(s.inner()));
+            let android_bridge: Option<
+                Arc<android_bridge::AndroidMediaBridge<tauri::Wry>>,
+            > = app
+                .try_state::<uniplayer_plugin_android_media::AndroidMediaPluginHandle<tauri::Wry>>()
+                .map(|s| Arc::new(android_bridge::AndroidMediaBridge::new(s.inner().0.clone())));
 
             let platform_host = Arc::new(TauriPlatformHost::new(
                 app_handle.clone(),
@@ -492,11 +473,19 @@ pub fn run() {
                 }
             };
 
-            #[cfg(not(target_os = "android"))]
-            let vault: Arc<dyn SecretVault> = Arc::new(FileVault::new(
-                data_dir.join("secrets.json"),
-                PlaintextCipher,
-            ));
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let vault: Arc<dyn SecretVault> = {
+                let cipher = keyring_cipher::KeyringCipher::load_or_create()?;
+                Arc::new(FileVault::new(data_dir.join("secrets.json"), cipher))
+            };
+
+            #[cfg(target_os = "ios")]
+            let vault: Arc<dyn SecretVault> = {
+                return Err(std::io::Error::other(
+                    "iOS Keychain SecretVault is not implemented yet",
+                )
+                .into());
+            };
 
             let http = Arc::new(HttpClientFactory::new(None));
             let client_id = Arc::new(ClientId::new(Arc::clone(&http)));
@@ -549,15 +538,7 @@ pub fn run() {
                 if let Err(err) = rt_startup.auth.restore().await {
                     tracing::warn!(error = %err, "failed to restore saved SoundCloud auth token");
                 }
-                // `UniPlayerRuntime::refresh_social_credentials` is `pub(crate)`, so seed
-                // `LyricsService` directly from the vault until it is exposed publicly.
-                let social_secret = rt_startup.vault.get("socialSecret").await.ok().flatten();
-                let mod_token = rt_startup.vault.get("moderatorToken").await.ok().flatten();
-                let instance_tag = rt_startup.social.instance_tag();
-                rt_startup
-                    .lyrics
-                    .set_social_credentials(social_secret, Some(instance_tag));
-                rt_startup.lyrics.set_moderator_token(mod_token);
+                rt_startup.refresh_social_credentials().await;
 
                 let _sync_task = rt_startup.sync.start_background_loop(visible_startup);
                 rt_startup.connect.start().await;

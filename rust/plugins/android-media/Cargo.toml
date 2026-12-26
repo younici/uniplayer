@@ -1,0 +1,17 @@
+[package]
+name = "uniplayer-plugin-android-media"
+version = "4.0.0-alpha.0"
+edition = "2024"
+license = "GPL-3.0-only"
+links = "uniplayer-plugin-android-media"
+description = "Tauri v2 Android Media3/ExoPlayer, Keystore, Custom Tabs, and MediaStore plugin for UniPlayer v4"
+
+[workspace]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

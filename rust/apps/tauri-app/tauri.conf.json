@@ -45,7 +45,7 @@
     "icon": [
       "../../../build/icon.png"
     ],
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": false
   },
   "plugins": {
     "updater": {

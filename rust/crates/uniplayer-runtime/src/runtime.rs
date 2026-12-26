@@ -627,7 +627,8 @@ impl UniPlayerRuntime {
     }
 
     /// Refreshes the cached social secret and forwards fresh credentials into [`LyricsService`].
-    pub(crate) async fn refresh_social_credentials(&self) {
+    /// Refreshes the cached social secret and updates `LyricsService` credentials from the vault.
+    pub async fn refresh_social_credentials(&self) {
         let secret = self.vault.get(SECRET_SOCIAL).await.ok().flatten();
         *write_unpoison(&self.cached_social_secret) = secret.clone();
         let mod_token = self

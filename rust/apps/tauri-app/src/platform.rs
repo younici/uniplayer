@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_shell::ShellExt;
-use url::Url;
 use uniplayer_core::{
     CoreError, PlatformCapabilities, PlatformHost, PlatformKind, PlatformPaths, WebViewEngine,
 };
+use url::Url;
 
 #[cfg(target_os = "android")]
 use crate::android_bridge::AndroidMediaBridge;

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-dispatchCommand"
+description = "Enables the dispatchCommand command without any pre-configured scope."
+commands.allow = ["dispatchCommand"]
+
+[[permission]]
+identifier = "deny-dispatchCommand"
+description = "Denies the dispatchCommand command without any pre-configured scope."
+commands.deny = ["dispatchCommand"]
