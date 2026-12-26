@@ -102,6 +102,25 @@ test("spaceBatch avoids colliding with tailKeys and minimizes adjacent duplicate
   }
 });
 
+test("spaceBatch relocates trailing duplicate to match Rust rotate_right parity", () => {
+  const batch = [
+    makeTrack(1, "a"),
+    makeTrack(2, "a"),
+    makeTrack(3, "b"),
+    makeTrack(4, "c"),
+  ];
+  const spaced = spaceBatch(batch, ["a"], artistKey);
+  assert.deepEqual(
+    spaced.map((t) => [artistKey(t), t.id]),
+    [
+      ["b", 3],
+      ["a", 2],
+      ["c", 4],
+      ["a", 1],
+    ],
+  );
+});
+
 test("normalizeTrackKey and isAlteredVersion detect and strip noisy edit tags", () => {
   assert.equal(isAlteredVersion("Midnight (Slowed + Reverb)"), true);
   assert.equal(isAlteredVersion("Midnight - Sped Up"), true);

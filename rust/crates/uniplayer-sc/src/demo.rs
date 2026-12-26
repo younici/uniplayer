@@ -530,9 +530,10 @@ impl MusicProvider for DemoProvider {
                 .iter()
                 .map(|t| t.id)
                 .collect(),
-            QueueSource::Search { .. } | QueueSource::Feed { .. } | QueueSource::Static => {
-                Vec::new()
-            }
+            QueueSource::Search { .. }
+            | QueueSource::Feed { .. }
+            | QueueSource::Station { .. }
+            | QueueSource::Static => Vec::new(),
         };
         Ok(ids)
     }

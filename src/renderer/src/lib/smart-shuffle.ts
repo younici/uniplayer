@@ -96,6 +96,23 @@ function separateAdjacentKeys<T>(items: T[], keyOf: (item: T) => string, lockedF
           break;
         }
       }
+      if (!swapped) {
+        // Fallback: relocate `items[i]` into an earlier gap `pos` without creating a new adjacency
+        // (handles e.g. `[b, c, a, a]` -> `[b, a, c, a]`), matching Rust's `rotate_right(1)`.
+        for (let pos = 0; pos < i; pos++) {
+          const left = pos === 0 ? lockedFirstKey : keys[pos - 1];
+          const right = keys[pos];
+          if (left !== ki && right !== ki) {
+            const [movedItem] = items.splice(i, 1);
+            items.splice(pos, 0, movedItem!);
+            const [movedKey] = keys.splice(i, 1);
+            keys.splice(pos, 0, movedKey!);
+            unswappableBackward.clear();
+            swapped = true;
+            break;
+          }
+        }
+      }
       if (!swapped) unswappableBackward.add(ki);
     }
   }

@@ -339,6 +339,12 @@ pub enum QueueSource {
         /// Pagination cursor for the next page.
         cursor: Option<String>,
     },
+    /// Infinite radio station seeded from a track.
+    Station {
+        /// Seed track identifier.
+        #[serde(rename = "seedId")]
+        seed_id: u64,
+    },
     /// A fixed list with no further pages to fetch.
     Static,
 }

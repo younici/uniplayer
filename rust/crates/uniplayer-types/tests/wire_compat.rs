@@ -220,6 +220,17 @@ fn queue_source_and_user_id_or_me_wire_format() {
         serde_json::to_value(QueueSource::Static).unwrap(),
         json!({ "kind": "static" })
     );
+
+    let station = QueueSource::Station { seed_id: 12345 };
+    assert_eq!(
+        serde_json::to_value(&station).unwrap(),
+        json!({ "kind": "station", "seedId": 12345 })
+    );
+    assert_eq!(
+        serde_json::from_value::<QueueSource>(json!({ "kind": "station", "seedId": 12345 }))
+            .unwrap(),
+        station
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 import type { AutopilotMode, Page, QueueSource, RepeatMode, Track } from "@shared/types";
 
-/** Queue source shape supported by the top-up controller (includes stations). */
-export type TopUpSource = QueueSource | { kind: "station"; seedId: number };
+/** Queue source shape supported by the top-up controller. */
+export type TopUpSource = QueueSource;
 
 /** Structured result of a `topUp()` pass so `advance()` can distinguish stops from retryable failures. */
 export type TopUpOutcome =
@@ -226,7 +226,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             continue;
           }
           if (s.repeat === "all") {
-            if (s.shuffle && s.source.kind !== "static") {
+            if (s.shuffle && s.source.kind !== "static" && s.source.kind !== "station") {
               stage = "repeatAll";
               const ids = await deps.fetchSourceIds(s.source);
               if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
@@ -244,7 +244,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             return { kind: "stopped", reason: "repeatAllInOrder" };
           }
           const sig = deps.getSignals();
-          if (!sig.autopilotEnabled) {
+          if (!sig.autopilotEnabled && s.source.kind !== "station") {
             return { kind: "stopped", reason: "autopilotOff" };
           }
           const cur = s.queue[s.index] ?? null;

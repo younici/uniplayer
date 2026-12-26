@@ -129,6 +129,7 @@ export type QueueSource =
   | { kind: "playlist"; playlistId: string; cursor: string | null }
   | { kind: "search"; query: string; cursor: string | null }
   | { kind: "feed"; cursor: string | null }
+  | { kind: "station"; seedId: number }
   | { kind: "static" };
 
 export interface SavedProfile {

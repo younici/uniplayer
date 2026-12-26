@@ -273,7 +273,7 @@ impl QueueState {
             | QueueSource::Feed { cursor } => {
                 *cursor = next_cursor;
             }
-            QueueSource::Static => {}
+            QueueSource::Static | QueueSource::Station { .. } => {}
         }
     }
 

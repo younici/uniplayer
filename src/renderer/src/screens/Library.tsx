@@ -76,7 +76,7 @@ export async function startStation(seed: Track) {
         limit: 12,
       })
     : [];
-  player.playFrom([seed, ...picks], 0, { kind: "static" }, { autoFrom: picks.length ? 1 : -1 });
+  player.playFrom([seed, ...picks], 0, { kind: "station", seedId: seed.id }, { autoFrom: picks.length ? 1 : -1 });
 }
 
 /** Stations: endless music from a track (the one playing, or one played lately). */

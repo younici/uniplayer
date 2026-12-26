@@ -926,7 +926,9 @@ impl MusicProvider for WebSessionProvider {
                     _ => Ok(Vec::new()),
                 }
             }
-            QueueSource::Feed { .. } | QueueSource::Static => Ok(Vec::new()),
+            QueueSource::Feed { .. } | QueueSource::Station { .. } | QueueSource::Static => {
+                Ok(Vec::new())
+            }
         }
     }
 

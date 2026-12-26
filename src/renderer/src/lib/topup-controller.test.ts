@@ -522,3 +522,26 @@ test("4. intentional stops return stopped outcomes and never schedule retries", 
   await rRepeatOne.controller.advance(true);
   assert.equal(rRepeatOne.scheduledDelays.length, 0);
 });
+
+test("station queue source keeps autopilot and retries active even when autopilot preference is off", async () => {
+  const rec = makeTrack(301, "Station Artist", "Station Next");
+  let calls = 0;
+  const station = createHarness(
+    {
+      fetchRelated: async () => {
+        calls++;
+        if (calls === 1) throw new Error("station blip");
+        return [rec];
+      },
+    },
+    { source: { kind: "station", seedId: 1 } },
+    { autopilotEnabled: false },
+  );
+
+  await station.controller.advance(true);
+  assert.equal(station.pausedCount, 0);
+  assert.deepEqual(station.scheduledDelays, [10]);
+  await station.flushNextTimer();
+  assert.deepEqual(station.started, [1]);
+  assert.equal(station.state.queue[1]?.id, 301);
+});

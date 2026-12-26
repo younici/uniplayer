@@ -362,13 +362,14 @@ function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {
 
 // ---- whole lists --------------------------------------------------------------------------------------------------
 
-const sourceKey = (s: QueueSource) => JSON.stringify({ ...s, cursor: null });
+const sourceKey = (s: QueueSource) =>
+  JSON.stringify(s.kind === "static" || s.kind === "station" ? s : { ...s, cursor: null });
 const idCache = new Map<string, { at: number; ids: number[] }>();
 const ID_TTL = 10 * 60_000;
 
 /** Every track id of the list a queue came from (all likes, the whole playlist), cached for a few minutes. */
 async function sourceIds(source: QueueSource): Promise<number[]> {
-  if (source.kind === "static") return [];
+  if (source.kind === "static" || source.kind === "station") return [];
   const key = sourceKey(source);
   const hit = idCache.get(key);
   if (hit && Date.now() - hit.at < ID_TTL) return hit.ids;
@@ -389,6 +390,7 @@ let rebuild = 0;
  * played stays, tracks added by hand stay next, everything else is replaced by the shuffled remainder.
  */
 async function shuffleWholeList() {
+  if (get().source.kind === "station") return;
   const gen = ++rebuild;
   const { source } = get();
   let ids: number[];
@@ -626,7 +628,8 @@ export const player = {
     topUpController.cancelRetry();
     engine.clearPrefetch();
     resetSessionSignals(target);
-    if (get().shuffle) {
+    const requestedAutoFrom = opts?.autoFrom ?? -1;
+    if (get().shuffle && requestedAutoFrom < 0) {
       const rest = balancedShuffle(
         tracks.filter((t, i) => i !== index && playable(t)),
         { keyOf: artistKey, idOf: (t) => t.id, recentIds: new Set(recentPlayedIds) },
@@ -635,7 +638,6 @@ export const player = {
       start(0);
       void shuffleWholeList();
     } else {
-      const requestedAutoFrom = opts?.autoFrom ?? -1;
       set({ queue: [...tracks], original: null, pending: [], source, autoFrom: clampAutoFrom(requestedAutoFrom, tracks.length) });
       start(index);
     }
@@ -768,9 +770,9 @@ export const player = {
     }
     const ids = cachedSourceIds(s.source);
     const at = current && ids ? ids.indexOf(current.id) : -1;
-    if (ids && at >= 0) {
+    if (ids && at >= 0 && s.source.kind !== "static" && s.source.kind !== "station") {
       // the list order after the current track, filled as it plays (the cursor isn't needed any more)
-      set({ shuffle: false, original: null, queue: [...played, ...keep], pending: ids.slice(at + 1), source: { ...s.source, cursor: null } as QueueSource, autoFrom: -1 });
+      set({ shuffle: false, original: null, queue: [...played, ...keep], pending: ids.slice(at + 1), source: { ...s.source, cursor: null }, autoFrom: -1 });
     } else {
       const list = s.original ?? [];
       const pos = current ? list.findIndex((t) => t.id === current.id) : -1;
@@ -1098,7 +1100,7 @@ useSettings.subscribe((s) => {
   if (autopilot !== wasAutopilot) {
     if (autopilot) {
       if (!remote && get().index >= 0) void topUp();
-    } else if (!remote) {
+    } else if (!remote && get().source.kind !== "station") {
       rebuild++;
       topUpController.cancelRetry();
       const { queue, index, autoFrom } = get();

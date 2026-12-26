@@ -232,7 +232,7 @@ async function putOn(tracks: Track[], index: number, source: QueueSource, shuffl
   const known = new Map(tracks.map((x) => [x.id, x]));
   const title = listTitle(source);
   const allIds = (): Promise<number[]> =>
-    source.kind === "static" ? Promise.resolve(tracks.map((x) => x.id)) : call("data:sourceIds", source).catch(() => tracks.map((x) => x.id));
+    source.kind === "static" || source.kind === "station" ? Promise.resolve(tracks.map((x) => x.id)) : call("data:sourceIds", source).catch(() => tracks.map((x) => x.id));
   if (shuffle) {
     const order = shuffled(await allIds()).slice(0, LIST_MAX + 1);
     const head = await tracksOf(order.slice(0, 30), known);
@@ -247,7 +247,7 @@ async function putOn(tracks: Track[], index: number, source: QueueSource, shuffl
   const loaded = tracks.slice(index + 1).filter(canPlay).slice(0, LIST_MAX);
   await act({ op: "playList", tracks: [first, ...loaded].map(toSocial), title: await title });
   // the part of the list the page hasn't loaded yet
-  if (source.kind === "static" || loaded.length >= LIST_MAX) return;
+  if (source.kind === "static" || source.kind === "station" || loaded.length >= LIST_MAX) return;
   const ids = await allIds();
   const at = ids.indexOf(loaded.at(-1)?.id ?? first.id);
   if (at < 0) return;
@@ -359,7 +359,7 @@ export const room = {
    */
   async suggestList(tracks: Track[], source: QueueSource) {
     const known = new Map(tracks.map((x) => [x.id, x]));
-    const ids = source.kind === "static" ? tracks.map((x) => x.id) : await call("data:sourceIds", source).catch(() => tracks.map((x) => x.id));
+    const ids = source.kind === "static" || source.kind === "station" ? tracks.map((x) => x.id) : await call("data:sourceIds", source).catch(() => tracks.map((x) => x.id));
     const all = (await tracksOf(ids.filter((id) => !isLocalTrack(id)).slice(0, LIST_MAX), known)).map(toSocial);
     if (!all.length) return void toast(t.roomNoLocal);
     const r = await act({ op: "suggestList", tracks: all, title: (await listTitle(source)) || t.roomListPlaylist });

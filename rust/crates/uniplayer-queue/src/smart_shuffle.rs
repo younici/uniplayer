@@ -344,6 +344,14 @@ mod tests {
     }
 
     #[test]
+    fn space_batch_relocates_trailing_duplicate_matching_ts_parity() {
+        let batch = vec![("a", 1), ("a", 2), ("b", 3), ("c", 4)];
+        let prev = vec!["a".to_string()];
+        let out = space_batch(batch, &prev, |it| it.0.to_string());
+        assert_eq!(out, vec![("b", 3), ("a", 2), ("c", 4), ("a", 1)]);
+    }
+
+    #[test]
     fn artist_key_falls_back_to_user_id() {
         assert_eq!(artist_key_parts("  DJ Test ", 5), "dj test");
         assert_eq!(artist_key_parts("", 5), "u:5");
