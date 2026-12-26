@@ -292,6 +292,7 @@ let onStopAtEnd: (() => void) | null = null;
 export function stopAfterTrack(on: boolean, done?: () => void) {
   stopAtEnd = on;
   onStopAtEnd = on ? (done ?? null) : null;
+  if (on) topUpController.cancelRetry();
 }
 
 /**
@@ -302,6 +303,7 @@ export function stopAfterTrack(on: boolean, done?: () => void) {
 let holds = 0;
 export function holdTrack(): () => void {
   holds++;
+  topUpController.cancelRetry();
   let released = false;
   return () => {
     if (!released) holds = Math.max(0, holds - 1);
@@ -318,6 +320,7 @@ const currentPlaybackPosition = () => (trackLoadedInEngine ? engine.currentTime(
 function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {}) {
   const track = get().queue[index];
   if (!track) return;
+  topUpController.cancelRetry();
   const gen = ++starts;
   trackLoadedInEngine = false;
   const autoplay = opts.autoplay ?? true;
@@ -615,6 +618,7 @@ export const player = {
     if (!target) return;
     if (remote) return remote.playFrom(tracks, index, source);
     rebuild++;
+    topUpController.cancelRetry();
     engine.clearPrefetch();
     resetSessionSignals(target);
     if (get().shuffle) {
@@ -636,6 +640,7 @@ export const player = {
     // in a room: the whole list in a random order
     if (remote) return remote.playFrom(tracks, 0, source, true);
     const gen = ++rebuild;
+    topUpController.cancelRetry();
     set({ shuffle: true });
     let first = balancedShuffle(tracks.filter(playable), {
       keyOf: artistKey,
@@ -745,6 +750,7 @@ export const player = {
     const upcoming = s.queue.slice(s.index + 1);
     const keep = upcoming.filter((t) => manual.has(t));
     rebuild++;
+    topUpController.cancelRetry();
     engine.clearPrefetch();
     if (!s.shuffle) {
       const rest = balancedShuffle(
@@ -790,6 +796,7 @@ export const player = {
       return;
     }
     rebuild++;
+    topUpController.cancelRetry();
     engine.clearPrefetch();
     resetSessionSignals(queue[index] ?? null);
     set({ queue: [...queue], original: null, pending: [], source: { kind: "static" }, autoFrom: -1 });
@@ -870,6 +877,7 @@ export const player = {
     const cut = autoFrom >= 0 ? Math.max(index + 1, autoFrom) : queue.length;
     rememberRerolled(queue.slice(cut));
     rebuild++;
+    topUpController.cancelRetry();
     if (cut === index + 1) engine.clearPrefetch();
     set({ queue: queue.slice(0, cut), autoFrom: -1 });
     await topUp(true);
@@ -892,6 +900,7 @@ export const player = {
   clearUpcoming() {
     if (remote) return;
     rebuild++;
+    topUpController.cancelRetry();
     engine.clearPrefetch();
     const { queue, index } = get();
     set({ queue: queue.slice(0, index + 1), pending: [], source: { kind: "static" }, autoFrom: -1 });
@@ -901,6 +910,7 @@ export const player = {
     const { queue, index } = get();
     if (index < 0) return;
     rebuild++;
+    topUpController.cancelRetry();
     engine.clearPrefetch();
     const nextQueue = [...queue.slice(0, index + 1), ...upcoming];
     set({ queue: nextQueue, pending: [...pending], source, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
@@ -956,6 +966,7 @@ export const roomPlayer = {
       beforeRoom = { queue: s.queue, index: s.index, source: s.source, original: s.original, pending: s.pending, autoFrom: s.autoFrom, shuffle: s.shuffle, repeat: s.repeat, position: engine.currentTime() };
     }
     remote = r;
+    topUpController.cancelRetry();
   },
   /** Out of the room: back to what played before (paused where it was). */
   leave() {
@@ -965,6 +976,7 @@ export const roomPlayer = {
     const b = beforeRoom;
     beforeRoom = null;
     rebuild++;
+    topUpController.cancelRetry();
     engine.pause();
     if (!b || b.index < 0) {
       resetSessionSignals(null);
@@ -979,6 +991,7 @@ export const roomPlayer = {
   /** The room's track, from `at` seconds, playing or waiting. */
   load(track: Track, at: number, playing: boolean) {
     rebuild++;
+    topUpController.cancelRetry();
     resetSessionSignals(null);
     set({ queue: [track], index: -1, original: null, pending: [], source: { kind: "static" }, autoFrom: -1 });
     start(0, { autoplay: playing, startAt: at });
@@ -1081,6 +1094,7 @@ useSettings.subscribe((s) => {
       if (!remote && get().index >= 0) void topUp();
     } else if (!remote) {
       rebuild++;
+      topUpController.cancelRetry();
       const { queue, index, autoFrom } = get();
       if (autoFrom >= 0) {
         const cut = Math.max(index + 1, autoFrom);

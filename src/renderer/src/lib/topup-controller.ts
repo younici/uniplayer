@@ -117,15 +117,41 @@ export interface TopUpController {
   hasActiveRetry: () => boolean;
 }
 
+const DEFAULT_RETRY_DELAYS_MS = [1500, 4000, 8000];
+
 /**
  * Coordinates queue lookahead refilling (`topUp`) and track advancement (`advance`) with
- * explicit diagnostic outcomes and warning logs instead of silent failures.
+ * explicit diagnostic outcomes, warning logs, and cancellable backoff retries.
  */
 export function createTopUpController(deps: TopUpDeps): TopUpController {
   let activeTopUp: Promise<TopUpOutcome> | null = null;
   let lastTopUpOutcome: TopUpOutcome | null = null;
+  let retryTimer: number | null = null;
+  let retryNonce = 0;
+  const retryDelays = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const warn = deps.warn ?? ((...args: unknown[]) => console.warn(...args));
   const debug = deps.debug ?? ((...args: unknown[]) => console.debug(...args));
+
+  const cancelRetry = () => {
+    retryNonce++;
+    if (retryTimer !== null) {
+      deps.clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const nonstopAllowed = () => {
+    const s = deps.getState();
+    const sig = deps.getSignals();
+    return (
+      (sig.autopilotEnabled || s.source.kind === "station") &&
+      s.repeat !== "all" &&
+      s.repeat !== "one" &&
+      !deps.isRemote() &&
+      !deps.hasHolds() &&
+      !deps.isStoppedAtEnd()
+    );
+  };
 
   const append = (tracks: Track[]) => {
     const fresh = tracks.filter(deps.playable);
@@ -322,19 +348,77 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
     }
   }
 
+  const scheduleRetryAttempt = (auto: boolean, attempt: number) => {
+    if (attempt >= retryDelays.length || !nonstopAllowed()) {
+      deps.onStopPaused();
+      return;
+    }
+    const delay = retryDelays[attempt]!;
+    const myNonce = ++retryNonce;
+    const expectedRebuild = deps.getRebuildGen();
+    const expectedStarts = deps.getStartsGen();
+    deps.onRetryLoading();
+    retryTimer = deps.scheduleTimer(() => {
+      retryTimer = null;
+      if (
+        myNonce !== retryNonce ||
+        deps.getRebuildGen() !== expectedRebuild ||
+        deps.getStartsGen() !== expectedStarts ||
+        !nonstopAllowed()
+      ) {
+        return;
+      }
+      void (async () => {
+        const outcome = await topUp(true);
+        if (
+          myNonce !== retryNonce ||
+          deps.getRebuildGen() !== expectedRebuild ||
+          deps.getStartsGen() !== expectedStarts ||
+          !nonstopAllowed()
+        ) {
+          return;
+        }
+        const { index, repeat } = deps.getState();
+        const next = deps.nextIndex(index, repeat === "all" || !auto);
+        if (next >= 0) {
+          deps.onStart(next);
+          return;
+        }
+        if (outcome.kind === "failed" && attempt + 1 < retryDelays.length) {
+          scheduleRetryAttempt(auto, attempt + 1);
+          return;
+        }
+        deps.onStopPaused();
+      })();
+    }, delay);
+  };
+
   async function advance(auto: boolean): Promise<void> {
-    await topUp(true);
+    cancelRetry();
+    const expectedRebuild = deps.getRebuildGen();
+    const expectedStarts = deps.getStartsGen();
+    const outcome = await topUp(true);
+    if (deps.getRebuildGen() !== expectedRebuild || deps.getStartsGen() !== expectedStarts || deps.isRemote()) {
+      return;
+    }
     const { index, repeat } = deps.getState();
     const next = deps.nextIndex(index, repeat === "all" || !auto);
-    if (next >= 0) deps.onStart(next);
-    else deps.onStopPaused();
+    if (next >= 0) {
+      deps.onStart(next);
+      return;
+    }
+    if (outcome.kind === "failed" && nonstopAllowed()) {
+      scheduleRetryAttempt(auto, 0);
+      return;
+    }
+    deps.onStopPaused();
   }
 
   return {
     topUp,
     advance,
-    cancelRetry: () => undefined,
+    cancelRetry,
     getLastOutcome: () => lastTopUpOutcome,
-    hasActiveRetry: () => false,
+    hasActiveRetry: () => retryTimer !== null,
   };
 }

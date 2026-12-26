@@ -224,6 +224,108 @@ test("topUp logs errors and returns structured failed outcomes with dev debug di
   assert.equal(hFiltered.debugs.length, 1);
 });
 
+test("1. transient error on data:tracks or data:related retries with backoff and continues playback", async () => {
+  let trackCalls = 0;
+  const h1 = createHarness(
+    {
+      fetchTracks: async (ids) => {
+        trackCalls++;
+        if (trackCalls === 1) throw new Error("network blip");
+        return ids.map((id) => makeTrack(id));
+      },
+    },
+    { pending: [101, 102] },
+  );
+
+  await h1.controller.advance(true);
+  assert.equal(h1.pausedCount, 0, "should not pause on first transient data:tracks failure");
+  assert.equal(h1.loadingCount, 1, "should enter loading while retry waits");
+  assert.equal(h1.warnings.length, 1, "should log error via warn instead of empty catch");
+  assert.deepEqual(h1.scheduledDelays, [10]);
+  assert.equal(h1.controller.getLastOutcome()?.kind, "failed");
+
+  await h1.flushNextTimer();
+  assert.deepEqual(h1.started, [1], "retry should refill queue and start track 1");
+  assert.equal(h1.pausedCount, 0);
+
+  let relatedCalls = 0;
+  const rec = makeTrack(201, "Fresh Artist", "Fresh Song");
+  const h2 = createHarness({
+    fetchRelated: async () => {
+      relatedCalls++;
+      if (relatedCalls === 1) throw new Error("related timeout");
+      return [rec];
+    },
+  });
+
+  await h2.controller.advance(true);
+  assert.equal(h2.pausedCount, 0, "should retry transient data:related failure");
+  assert.equal(h2.controller.getLastOutcome()?.kind, "failed");
+  assert.deepEqual(h2.scheduledDelays, [10]);
+
+  await h2.flushNextTimer();
+  assert.deepEqual(h2.started, [1]);
+  assert.equal(h2.state.queue[1]?.id, 201);
+
+  // Exhausting all 3 retries pauses after the 3rd delay [10, 20, 30].
+  const h3 = createHarness({
+    fetchRelated: async () => {
+      throw new Error("still down");
+    },
+  });
+  await h3.controller.advance(true);
+  await h3.flushNextTimer();
+  await h3.flushNextTimer();
+  await h3.flushNextTimer();
+  assert.deepEqual(h3.scheduledDelays, [10, 20, 30]);
+  assert.equal(h3.pausedCount, 1);
+});
+
+test("5. rebuilding queue, starting another track, entering a room, or turning off autopilot cancels pending retries", async () => {
+  const makeFailing = () =>
+    createHarness({
+      fetchRelated: async () => {
+        throw new Error("transient");
+      },
+    });
+
+  // Queue rebuild cancels retry.
+  const a = makeFailing();
+  await a.controller.advance(true);
+  assert.equal(a.controller.hasActiveRetry(), true);
+  a.bumpRebuild();
+  assert.equal(a.controller.hasActiveRetry(), false);
+  await a.flushNextTimer();
+  assert.equal(a.started.length, 0);
+  assert.equal(a.pausedCount, 0);
+
+  // Starting another track cancels retry.
+  const b = makeFailing();
+  await b.controller.advance(true);
+  assert.equal(b.controller.hasActiveRetry(), true);
+  b.bumpStarts();
+  assert.equal(b.controller.hasActiveRetry(), false);
+  await b.flushNextTimer();
+  assert.equal(b.started.length, 0);
+  assert.equal(b.pausedCount, 0);
+
+  // Entering room cancels retry (even if timer fires directly).
+  const c = makeFailing();
+  await c.controller.advance(true);
+  c.setRemote(true);
+  await c.flushNextTimer();
+  assert.equal(c.started.length, 0);
+  assert.equal(c.pausedCount, 0);
+
+  // Turning autopilot off cancels retry on non-station queue.
+  const d = makeFailing();
+  await d.controller.advance(true);
+  d.signals.autopilotEnabled = false;
+  await d.flushNextTimer();
+  assert.equal(d.started.length, 0);
+  assert.equal(d.pausedCount, 0);
+});
+
 test("4. intentional stops return stopped outcomes and never schedule retries", async () => {
   const rRemote = createHarness();
   rRemote.setRemote(true);
