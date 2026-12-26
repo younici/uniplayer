@@ -2,9 +2,9 @@ name: Rust v4 Check
 
 on:
   push:
-    branches: ["rust-v4"]
+    branches: ["main", "rust-v4"]
   pull_request:
-    branches: ["rust-v4"]
+    branches: ["main", "rust-v4"]
 
 permissions:
   contents: read

@@ -2,7 +2,9 @@ name: Rust v4 Build (Android APK & Desktop)
 
 on:
   push:
-    branches: ["rust-v4"]
+    branches: ["main", "rust-v4"]
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -262,7 +264,7 @@ jobs:
 
   release:
     needs: [build-android-apk, build-desktop]
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -273,17 +275,20 @@ jobs:
           merge-multiple: true
           path: release-files
 
-      - name: Generate Tauri updater latest.json from signed bundles
+      - name: Flatten bundle directories and generate Tauri updater latest.json
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          mkdir -p flat-release
+          find release-files -type f -exec mv -t flat-release {} +
+          ls -lh flat-release
           node -e '
             const fs = require("fs");
             const path = require("path");
-            const dir = "release-files";
+            const dir = "flat-release";
             const tag = process.env.TAG;
             const repo = process.env.REPO;
             const files = fs.readdirSync(dir);
@@ -326,14 +331,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          ls -lh release-files
+          ls -lh flat-release
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --repo "$REPO" --clobber
+            gh release upload "$TAG" flat-release/* --repo "$REPO" --clobber
           else
-            gh release create "$TAG" release-files/* --repo "$REPO" --title "$TAG" --target "$COMMIT" --generate-notes
+            gh release create "$TAG" flat-release/* --repo "$REPO" --title "$TAG" --target "$COMMIT" --generate-notes
           fi
