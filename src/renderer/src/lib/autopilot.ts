@@ -333,26 +333,151 @@ export interface WeightedSeed {
 export interface WeightedAutopilotSeedOptions {
   anchorId: number | null;
   anchorStale?: boolean;
+  tracksPlayedSinceStart?: number;
+  isStation?: boolean;
+  profileIds?: number[];
   likedSessionIds?: number[];
   completedIds: number[];
+  autopilotCompletedIds?: number[];
   fallbackId: number | null;
+  seedMultipliers?: Map<number, number>;
   maxSeeds?: number;
 }
 
+const clampSeedMultiplier = (mult: number | undefined): number =>
+  typeof mult === "number" && Number.isFinite(mult) ? Math.min(1.6, Math.max(0.2, mult)) : 1;
+
 /**
- * Selects prioritized, weighted seed tracks for Autopilot v2: most recent session like (1.35), up to two recent
- * unique completed tracks (1.2, 1.0), the anchor (1.1 or 0.65 when stale and skipped if 2+ seeds exist), and a
- * fallback only when fewer than 2 seeds were collected.
+ * Selects prioritized, weighted seed tracks for Autopilot: preserves legacy behavior when only
+ * legacy fields are supplied, and otherwise mixes 1–2 stable context profile seeds (smoothly
+ * decaying the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1)
+ * with 1 fresh signal (session like, source completion, or 0.75× autopilot completion).
  */
 export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): WeightedSeed[] {
   const maxSeeds = opts.maxSeeds ?? 3;
   if (maxSeeds <= 0) return [];
 
+  const enhancedMode =
+    Boolean(opts.isStation) ||
+    opts.tracksPlayedSinceStart !== undefined ||
+    opts.profileIds !== undefined ||
+    opts.autopilotCompletedIds !== undefined;
+
+  const multOf = (id: number) => clampSeedMultiplier(opts.seedMultipliers?.get(id));
+
+  if (!enhancedMode) {
+    const weights = new Map<number, number>();
+    const order: number[] = [];
+
+    const addSeed = (id: number | null | undefined, weight: number) => {
+      if (!isValidTrackId(id)) return;
+      const prev = weights.get(id);
+      if (prev === undefined) {
+        weights.set(id, weight);
+        order.push(id);
+      } else if (weight > prev) {
+        weights.set(id, weight);
+      }
+    };
+
+    const liked = opts.likedSessionIds ?? [];
+    for (let i = liked.length - 1; i >= 0; i--) {
+      const id = liked[i];
+      if (isValidTrackId(id)) {
+        addSeed(id, 1.35);
+        break;
+      }
+    }
+
+    const seenCompleted = new Set<number>();
+    for (let i = opts.completedIds.length - 1; i >= 0 && seenCompleted.size < 2; i--) {
+      const id = opts.completedIds[i];
+      if (!isValidTrackId(id) || seenCompleted.has(id)) continue;
+      const slotWeight = seenCompleted.size === 0 ? 1.2 : 1.0;
+      seenCompleted.add(id);
+      addSeed(id, slotWeight);
+    }
+
+    if (isValidTrackId(opts.anchorId) && !(opts.anchorStale && order.length >= 2)) {
+      addSeed(opts.anchorId, opts.anchorStale ? 0.65 : 1.1);
+    }
+
+    if (order.length < 2) {
+      addSeed(opts.fallbackId, 0.9);
+    }
+
+    return order.slice(0, maxSeeds).map((id) => ({ id, weight: weights.get(id)! * multOf(id) }));
+  }
+
+  const anchorId = isValidTrackId(opts.anchorId) ? opts.anchorId : null;
+  let anchorWeight = 1.1;
+  if (!opts.isStation) {
+    if (opts.tracksPlayedSinceStart !== undefined) {
+      const played = Math.max(0, opts.tracksPlayedSinceStart);
+      anchorWeight = Math.max(0.5, 1.1 - 0.04 * Math.max(0, played - 2));
+    } else if (opts.anchorStale) {
+      anchorWeight = 0.65;
+    }
+  }
+
+  const profilePool: { id: number; weight: number }[] = [];
+  const profileSeen = new Set<number>();
+  if (anchorId !== null) {
+    profileSeen.add(anchorId);
+    profilePool.push({ id: anchorId, weight: anchorWeight });
+  }
+  const profileIds = opts.profileIds ?? [];
+  for (let i = profileIds.length - 1; i >= 0; i--) {
+    const id = profileIds[i];
+    if (!isValidTrackId(id) || profileSeen.has(id)) continue;
+    profileSeen.add(id);
+    profilePool.push({ id, weight: 1.0 });
+  }
+
+  const freshPool: { id: number; weight: number }[] = [];
+  const freshWeights = new Map<number, number>();
+  const pushFresh = (id: number | null | undefined, weight: number) => {
+    if (!isValidTrackId(id)) return;
+    const prev = freshWeights.get(id);
+    if (prev === undefined) {
+      freshWeights.set(id, weight);
+      freshPool.push({ id, weight });
+    } else if (weight > prev) {
+      freshWeights.set(id, weight);
+      const item = freshPool.find((x) => x.id === id);
+      if (item) item.weight = weight;
+    }
+  };
+
+  const liked = opts.likedSessionIds ?? [];
+  for (let i = liked.length - 1; i >= 0; i--) {
+    const id = liked[i];
+    if (isValidTrackId(id)) {
+      pushFresh(id, 1.35);
+      break;
+    }
+  }
+
+  const seenCompleted = new Set<number>();
+  for (let i = opts.completedIds.length - 1; i >= 0 && seenCompleted.size < 2; i--) {
+    const id = opts.completedIds[i];
+    if (!isValidTrackId(id) || seenCompleted.has(id)) continue;
+    seenCompleted.add(id);
+    pushFresh(id, seenCompleted.size === 1 ? 1.2 : 1.0);
+  }
+
+  const apCompleted = opts.autopilotCompletedIds ?? [];
+  const seenApCompleted = new Set<number>();
+  for (let i = apCompleted.length - 1; i >= 0 && seenApCompleted.size < 2; i--) {
+    const id = apCompleted[i];
+    if (!isValidTrackId(id) || seenApCompleted.has(id)) continue;
+    seenApCompleted.add(id);
+    pushFresh(id, (seenApCompleted.size === 1 ? 1.2 : 1.0) * 0.75);
+  }
+
   const weights = new Map<number, number>();
   const order: number[] = [];
-
-  const addSeed = (id: number | null | undefined, weight: number) => {
-    if (!isValidTrackId(id)) return;
+  const addSelected = (id: number, weight: number) => {
     const prev = weights.get(id);
     if (prev === undefined) {
       weights.set(id, weight);
@@ -362,33 +487,41 @@ export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): 
     }
   };
 
-  const liked = opts.likedSessionIds ?? [];
-  for (let i = liked.length - 1; i >= 0; i--) {
-    const id = liked[i];
-    if (isValidTrackId(id)) {
-      addSeed(id, 1.35);
-      break;
+  const distinctFresh = freshPool.find((f) => f.id !== anchorId);
+  const reserveFresh = maxSeeds >= 2 && distinctFresh !== undefined ? 1 : 0;
+  const profileTarget = Math.min(2, maxSeeds - reserveFresh);
+
+  for (const p of profilePool) {
+    if (order.length >= profileTarget) break;
+    const freshBoost = freshWeights.get(p.id);
+    addSelected(p.id, freshBoost !== undefined && freshBoost > p.weight ? freshBoost : p.weight);
+  }
+
+  if (order.length < maxSeeds) {
+    for (const f of freshPool) {
+      if (weights.has(f.id)) {
+        addSelected(f.id, f.weight);
+      } else {
+        addSelected(f.id, f.weight);
+        break;
+      }
     }
   }
 
-  const seenCompleted = new Set<number>();
-  for (let i = opts.completedIds.length - 1; i >= 0 && seenCompleted.size < 2; i--) {
-    const id = opts.completedIds[i];
-    if (!isValidTrackId(id) || seenCompleted.has(id)) continue;
-    const slotWeight = seenCompleted.size === 0 ? 1.2 : 1.0;
-    seenCompleted.add(id);
-    addSeed(id, slotWeight);
+  for (const p of profilePool) {
+    if (order.length >= maxSeeds) break;
+    const freshBoost = freshWeights.get(p.id);
+    addSelected(p.id, freshBoost !== undefined && freshBoost > p.weight ? freshBoost : p.weight);
+  }
+  for (const f of freshPool) {
+    if (order.length >= maxSeeds) break;
+    addSelected(f.id, f.weight);
+  }
+  if (order.length < 2 && isValidTrackId(opts.fallbackId)) {
+    addSelected(opts.fallbackId, 0.9);
   }
 
-  if (isValidTrackId(opts.anchorId) && !(opts.anchorStale && order.length >= 2)) {
-    addSeed(opts.anchorId, opts.anchorStale ? 0.65 : 1.1);
-  }
-
-  if (order.length < 2) {
-    addSeed(opts.fallbackId, 0.9);
-  }
-
-  return order.slice(0, maxSeeds).map((id) => ({ id, weight: weights.get(id)! }));
+  return order.slice(0, maxSeeds).map((id) => ({ id, weight: weights.get(id)! * multOf(id) }));
 }
 
 export interface RankAutopilotOptions {
@@ -574,7 +707,8 @@ function sampleSoftmaxIndex(
   }
   if (!(sumWeights > 0) || !Number.isFinite(sumWeights)) return first;
 
-  const u = Math.min(Math.max(rng(), 0), 0.9999999999999999);
+  const rawRng = rng();
+  const u = Number.isFinite(rawRng) ? Math.min(Math.max(rawRng, 0), 0.9999999999999999) : 0;
   const target = u * sumWeights;
   let acc = 0;
   for (let i = 0; i < top.length; i++) {
@@ -792,14 +926,19 @@ export function rankAutopilotCandidatesDetailed(
     }
 
     let engagementScore = 0;
-    if (typeof track.plays === "number") {
+    if (typeof track.plays === "number" && Number.isFinite(track.plays) && track.plays >= 0) {
       if (track.plays < 50) {
         engagementScore -= isV3 ? 0.6 : 0.8;
       } else {
         engagementScore += isV3
           ? Math.min(0.3, Math.log10(track.plays + 1) * 0.05)
           : Math.min(0.4, Math.log10(track.plays + 1) * 0.07);
-        if (typeof track.likes === "number" && track.plays > 0) {
+        if (
+          typeof track.likes === "number" &&
+          Number.isFinite(track.likes) &&
+          track.likes >= 0 &&
+          track.plays > 0
+        ) {
           engagementScore += isV3
             ? Math.min(0.2, Math.max(0, (track.likes / track.plays) * 4))
             : Math.min(0.25, Math.max(0, (track.likes / track.plays) * 5));

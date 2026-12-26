@@ -672,14 +672,24 @@ pub struct WeightedSeed {
 pub struct WeightedAutopilotSeedOptions<'a> {
     /// Track ID that started the current listening session.
     pub anchor_id: Option<u64>,
-    /// Marks the session anchor as aged so newer signals take precedence.
+    /// Marks the session anchor as aged so newer signals take precedence in legacy mode.
     pub anchor_stale: bool,
+    /// Number of tracks played since session start for smooth anchor decay.
+    pub tracks_played_since_start: Option<usize>,
+    /// When `true`, the anchor is a station seed that stays pinned first at weight `1.1`.
+    pub is_station: bool,
+    /// Representative track IDs from the originating context profile (oldest to newest).
+    pub profile_ids: Option<&'a [u64]>,
     /// Track IDs liked during the current session, oldest to newest.
     pub liked_session_ids: &'a [u64],
-    /// Track IDs genuinely completed during the current session, oldest to newest.
+    /// Non-autopilot track IDs genuinely completed during the current session, oldest to newest.
     pub completed_ids: &'a [u64],
+    /// Autopilot-zone track IDs completed with a strong signal (enter at `0.75×` weight).
+    pub autopilot_completed_ids: Option<&'a [u64]>,
     /// Fallback track ID used only when fewer than two seeds were collected.
     pub fallback_id: Option<u64>,
+    /// Optional per-seed session weight multipliers clamped to `[0.2, 1.6]`.
+    pub seed_multipliers: Option<&'a HashMap<u64, f64>>,
     /// Maximum number of seeds to return.
     pub max_seeds: usize,
 }
@@ -689,27 +699,52 @@ impl Default for WeightedAutopilotSeedOptions<'_> {
         Self {
             anchor_id: None,
             anchor_stale: false,
+            tracks_played_since_start: None,
+            is_station: false,
+            profile_ids: None,
             liked_session_ids: &[],
             completed_ids: &[],
+            autopilot_completed_ids: None,
             fallback_id: None,
+            seed_multipliers: None,
             max_seeds: 3,
         }
     }
 }
 
-/// Selects prioritized, weighted seed tracks for Autopilot v2: most recent session like (1.35),
-/// up to two recent unique completed tracks (1.2, 1.0), the anchor (1.1 or 0.65 when stale and
-/// skipped if 2+ seeds exist), and a fallback only when fewer than 2 seeds were collected.
+fn clamp_seed_multiplier(mult: Option<f64>) -> f64 {
+    match mult {
+        Some(v) if v.is_finite() => v.clamp(0.2, 1.6),
+        _ => 1.0,
+    }
+}
+
+/// Selects prioritized, weighted seed tracks for Autopilot: preserves legacy behavior when only
+/// legacy fields are supplied, and otherwise mixes 1–2 stable context profile seeds (smoothly
+/// decaying the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1)
+/// with 1 fresh signal (session like, source completion, or 0.75× autopilot completion).
 pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) -> Vec<WeightedSeed> {
     if opts.max_seeds == 0 {
         return Vec::new();
     }
 
-    let mut weights: HashMap<u64, f64> = HashMap::new();
-    let mut order: Vec<u64> = Vec::new();
+    let enhanced_mode = opts.is_station
+        || opts.tracks_played_since_start.is_some()
+        || opts.profile_ids.is_some()
+        || opts.autopilot_completed_ids.is_some();
 
-    let add_seed =
-        |weights: &mut HashMap<u64, f64>, order: &mut Vec<u64>, id: Option<u64>, weight: f64| {
+    let mult_of = |id: u64| -> f64 {
+        clamp_seed_multiplier(opts.seed_multipliers.and_then(|m| m.get(&id).copied()))
+    };
+
+    if !enhanced_mode {
+        let mut weights: HashMap<u64, f64> = HashMap::new();
+        let mut order: Vec<u64> = Vec::new();
+
+        let add_seed = |weights: &mut HashMap<u64, f64>,
+                        order: &mut Vec<u64>,
+                        id: Option<u64>,
+                        weight: f64| {
             let Some(v) = is_valid_track_id(id) else {
                 return;
             };
@@ -723,9 +758,96 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
             }
         };
 
+        for &id in opts.liked_session_ids.iter().rev() {
+            if id > 0 {
+                add_seed(&mut weights, &mut order, Some(id), 1.35);
+                break;
+            }
+        }
+
+        let mut seen_completed: HashSet<u64> = HashSet::new();
+        for &id in opts.completed_ids.iter().rev() {
+            if seen_completed.len() >= 2 {
+                break;
+            }
+            if id == 0 || !seen_completed.insert(id) {
+                continue;
+            }
+            let slot_weight = if seen_completed.len() == 1 { 1.2 } else { 1.0 };
+            add_seed(&mut weights, &mut order, Some(id), slot_weight);
+        }
+
+        if let Some(anchor) = is_valid_track_id(opts.anchor_id) {
+            if !(opts.anchor_stale && order.len() >= 2) {
+                let weight = if opts.anchor_stale { 0.65 } else { 1.1 };
+                add_seed(&mut weights, &mut order, Some(anchor), weight);
+            }
+        }
+
+        if order.len() < 2 {
+            add_seed(&mut weights, &mut order, opts.fallback_id, 0.9);
+        }
+
+        return order
+            .into_iter()
+            .take(opts.max_seeds)
+            .filter_map(|id| {
+                weights.get(&id).copied().map(|weight| WeightedSeed {
+                    id,
+                    weight: weight * mult_of(id),
+                })
+            })
+            .collect();
+    }
+
+    let anchor_id = is_valid_track_id(opts.anchor_id);
+    let anchor_weight = if opts.is_station {
+        1.1
+    } else if let Some(played) = opts.tracks_played_since_start {
+        (1.1 - 0.04 * (played.saturating_sub(2) as f64)).max(0.5)
+    } else if opts.anchor_stale {
+        0.65
+    } else {
+        1.1
+    };
+
+    let mut profile_pool: Vec<(u64, f64)> = Vec::new();
+    let mut profile_seen: HashSet<u64> = HashSet::new();
+    if let Some(anchor) = anchor_id {
+        profile_seen.insert(anchor);
+        profile_pool.push((anchor, anchor_weight));
+    }
+    if let Some(profile_ids) = opts.profile_ids {
+        for &id in profile_ids.iter().rev() {
+            if id == 0 || !profile_seen.insert(id) {
+                continue;
+            }
+            profile_pool.push((id, 1.0));
+        }
+    }
+
+    let mut fresh_pool: Vec<(u64, f64)> = Vec::new();
+    let mut fresh_weights: HashMap<u64, f64> = HashMap::new();
+    let mut push_fresh = |id: Option<u64>, weight: f64| {
+        let Some(v) = is_valid_track_id(id) else {
+            return;
+        };
+        if let Some(prev) = fresh_weights.get_mut(&v) {
+            if weight > *prev {
+                *prev = weight;
+                if let Some(entry) = fresh_pool.iter_mut().find(|(eid, _)| *eid == v) {
+                    entry.1 = weight;
+                }
+            }
+        } else {
+            fresh_weights.insert(v, weight);
+            fresh_pool.push((v, weight));
+        }
+    };
+
     for &id in opts.liked_session_ids.iter().rev() {
         if id > 0 {
-            add_seed(&mut weights, &mut order, Some(id), 1.35);
+            push_fresh(Some(id), 1.35);
             break;
         }
     }
@@ -738,29 +860,95 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
         if id == 0 || !seen_completed.insert(id) {
             continue;
         }
-        let slot_weight = if seen_completed.len() == 1 { 1.2 } else { 1.0 };
-        add_seed(&mut weights, &mut order, Some(id), slot_weight);
+        push_fresh(Some(id), if seen_completed.len() == 1 { 1.2 } else { 1.0 });
     }
 
-    if let Some(anchor) = is_valid_track_id(opts.anchor_id) {
-        if !(opts.anchor_stale && order.len() >= 2) {
-            let weight = if opts.anchor_stale { 0.65 } else { 1.1 };
-            add_seed(&mut weights, &mut order, Some(anchor), weight);
+    if let Some(ap_completed) = opts.autopilot_completed_ids {
+        let mut seen_ap: HashSet<u64> = HashSet::new();
+        for &id in ap_completed.iter().rev() {
+            if seen_ap.len() >= 2 {
+                break;
+            }
+            if id == 0 || !seen_ap.insert(id) {
+                continue;
+            }
+            let base = if seen_ap.len() == 1 { 1.2 } else { 1.0 };
+            push_fresh(Some(id), base * 0.75);
         }
     }
 
+    let mut weights: HashMap<u64, f64> = HashMap::new();
+    let mut order: Vec<u64> = Vec::new();
+    let add_selected =
+        |weights: &mut HashMap<u64, f64>, order: &mut Vec<u64>, id: u64, weight: f64| {
+            if let Some(prev) = weights.get_mut(&id) {
+                if weight > *prev {
+                    *prev = weight;
+                }
+            } else {
+                weights.insert(id, weight);
+                order.push(id);
+            }
+        };
+
+    let has_distinct_fresh = fresh_pool.iter().any(|&(id, _)| Some(id) != anchor_id);
+    let reserve_fresh = usize::from(opts.max_seeds >= 2 && has_distinct_fresh);
+    let profile_target = 2.min(opts.max_seeds.saturating_sub(reserve_fresh));
+
+    for &(id, weight) in &profile_pool {
+        if order.len() >= profile_target {
+            break;
+        }
+        let effective = fresh_weights
+            .get(&id)
+            .copied()
+            .filter(|&w| w > weight)
+            .unwrap_or(weight);
+        add_selected(&mut weights, &mut order, id, effective);
+    }
+
+    if order.len() < opts.max_seeds {
+        for &(id, weight) in &fresh_pool {
+            if weights.contains_key(&id) {
+                add_selected(&mut weights, &mut order, id, weight);
+            } else {
+                add_selected(&mut weights, &mut order, id, weight);
+                break;
+            }
+        }
+    }
+
+    for &(id, weight) in &profile_pool {
+        if order.len() >= opts.max_seeds {
+            break;
+        }
+        let effective = fresh_weights
+            .get(&id)
+            .copied()
+            .filter(|&w| w > weight)
+            .unwrap_or(weight);
+        add_selected(&mut weights, &mut order, id, effective);
+    }
+    for &(id, weight) in &fresh_pool {
+        if order.len() >= opts.max_seeds {
+            break;
+        }
+        add_selected(&mut weights, &mut order, id, weight);
+    }
     if order.len() < 2 {
-        add_seed(&mut weights, &mut order, opts.fallback_id, 0.9);
+        if let Some(fb) = is_valid_track_id(opts.fallback_id) {
+            add_selected(&mut weights, &mut order, fb, 0.9);
+        }
     }
 
     order
         .into_iter()
         .take(opts.max_seeds)
         .filter_map(|id| {
-            weights
-                .get(&id)
-                .copied()
-                .map(|weight| WeightedSeed { id, weight })
+            weights.get(&id).copied().map(|weight| WeightedSeed {
+                id,
+                weight: weight * mult_of(id),
+            })
         })
         .collect()
 }
@@ -1091,7 +1279,12 @@ fn sample_softmax_index<R: FnMut() -> f64>(
     if sum_weights <= 0.0 || !sum_weights.is_finite() {
         return first;
     }
-    let u = rng().clamp(0.0, 0.9999999999999999);
+    let raw_rng = rng();
+    let u = if raw_rng.is_finite() {
+        raw_rng.clamp(0.0, 0.9999999999999999)
+    } else {
+        0.0
+    };
     let target = u * sum_weights;
     let mut acc = 0.0;
     for (i, &w) in weights.iter().enumerate() {
@@ -1784,6 +1977,7 @@ mod tests {
             completed_ids: &[30, 40, 50],
             fallback_id: Some(99),
             max_seeds: 3,
+            ..Default::default()
         });
         assert_eq!(
             weighted,
@@ -2583,5 +2777,109 @@ mod tests {
             first_batch.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![10, 12, 13, 11]
         );
+    }
+
+    #[test]
+    fn step23_profile_station_anchor_decay_and_nan_guard_match_ts_parity() {
+        let decayed5 = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(5),
+            profile_ids: Some(&[10, 11, 12]),
+            completed_ids: &[30],
+            ..Default::default()
+        });
+        assert_eq!(decayed5[0].id, 10);
+        assert!((decayed5[0].weight - 0.98).abs() < 1e-9);
+        assert_eq!(
+            decayed5.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![10, 12, 30]
+        );
+        assert!((decayed5[1].weight - 1.0).abs() < 1e-9);
+        assert!((decayed5[2].weight - 1.2).abs() < 1e-9);
+
+        let decayed_floor = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(30),
+            profile_ids: Some(&[10, 11]),
+            liked_session_ids: &[50],
+            completed_ids: &[30],
+            ..Default::default()
+        });
+        assert_eq!(decayed_floor[0].id, 10);
+        assert!((decayed_floor[0].weight - 0.5).abs() < 1e-9);
+        assert_eq!(
+            decayed_floor[1],
+            WeightedSeed {
+                id: 11,
+                weight: 1.0
+            }
+        );
+        assert_eq!(
+            decayed_floor[2],
+            WeightedSeed {
+                id: 50,
+                weight: 1.35
+            }
+        );
+
+        let station_seeds = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            is_station: true,
+            tracks_played_since_start: Some(50),
+            profile_ids: Some(&[10, 20, 30]),
+            liked_session_ids: &[20],
+            autopilot_completed_ids: Some(&[40]),
+            ..Default::default()
+        });
+        assert_eq!(
+            station_seeds,
+            vec![
+                WeightedSeed {
+                    id: 10,
+                    weight: 1.1
+                },
+                WeightedSeed {
+                    id: 30,
+                    weight: 1.0
+                },
+                WeightedSeed {
+                    id: 20,
+                    weight: 1.35
+                },
+            ]
+        );
+
+        let mut multipliers = HashMap::new();
+        multipliers.insert(10, 0.6);
+        multipliers.insert(12, 5.0);
+        multipliers.insert(40, 0.05);
+        let ap_only_fresh = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(10),
+            profile_ids: Some(&[10, 11, 12]),
+            autopilot_completed_ids: Some(&[40]),
+            seed_multipliers: Some(&multipliers),
+            ..Default::default()
+        });
+        assert_eq!(ap_only_fresh[0].id, 10);
+        assert!((ap_only_fresh[0].weight - 0.78 * 0.6).abs() < 1e-9);
+        assert_eq!(ap_only_fresh[1].id, 12);
+        assert!((ap_only_fresh[1].weight - 1.6).abs() < 1e-9);
+        assert_eq!(ap_only_fresh[2].id, 40);
+        assert!((ap_only_fresh[2].weight - 1.2 * 0.75 * 0.2).abs() < 1e-9);
+
+        let t_good = make_track(2, "Beta", "Song Two");
+        let t_plain = make_track(1, "Alpha", "Song One");
+        let nan_rng = rank_autopilot_candidates_detailed_with(
+            &[vec![t_good, t_plain]],
+            &RankAutopilotOptions {
+                limit: 2,
+                ..Default::default()
+            },
+            primary_artist_key,
+            || f64::NAN,
+        );
+        assert_eq!(nan_rng[0].track.id, 2);
+        assert!(nan_rng[1].breakdown.total.is_finite());
     }
 }

@@ -5,6 +5,7 @@ import {
   classifyGenreFamily,
   detectTrackScript,
   orderBatchCoherently,
+  pickWeightedAutopilotSeeds,
   rankAutopilotCandidates,
   rankAutopilotCandidatesDetailed,
 } from "./autopilot.ts";
@@ -489,4 +490,89 @@ test("v3 isFirstBatch halves softmax temperature and orderBatchCoherently chains
     firstBatch.map((t) => t.id),
     [10, 12, 13, 11],
   );
+});
+
+test("Step 2.3: smooth anchor decay, station pinning, profile+fresh mix, 0.75x autopilot completions, and math guards", () => {
+  // 1. Smooth anchor decay from 1.1 down to 0.5 floor (never dropped).
+  const decayed5 = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 5,
+    profileIds: [10, 11, 12],
+    completedIds: [30],
+    fallbackId: null,
+  });
+  assert.equal(decayed5[0]?.id, 10);
+  assert.ok(Math.abs(decayed5[0]!.weight - 0.98) < 1e-9);
+  assert.deepEqual(
+    decayed5.map((s) => s.id),
+    [10, 12, 30],
+  );
+  assert.ok(Math.abs(decayed5[1]!.weight - 1.0) < 1e-9);
+  assert.ok(Math.abs(decayed5[2]!.weight - 1.2) < 1e-9);
+
+  const decayedFloor = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 30,
+    profileIds: [10, 11],
+    likedSessionIds: [50],
+    completedIds: [30],
+    fallbackId: null,
+  });
+  assert.equal(decayedFloor[0]?.id, 10);
+  assert.ok(Math.abs(decayedFloor[0]!.weight - 0.5) < 1e-9);
+  assert.deepEqual(decayedFloor[1], { id: 11, weight: 1.0 });
+  assert.deepEqual(decayedFloor[2], { id: 50, weight: 1.35 });
+
+  // 2. Station seed stays pinned first at 1.1 forever regardless of tracksPlayedSinceStart.
+  const stationSeeds = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    isStation: true,
+    tracksPlayedSinceStart: 50,
+    profileIds: [10, 20, 30],
+    likedSessionIds: [20],
+    completedIds: [],
+    autopilotCompletedIds: [40],
+    fallbackId: null,
+  });
+  assert.deepEqual(stationSeeds, [
+    { id: 10, weight: 1.1 },
+    { id: 30, weight: 1.0 },
+    { id: 20, weight: 1.35 },
+  ]);
+
+  // 3. Autopilot completions enter at 1.2 * 0.75 = 0.9 when no stronger fresh signal exists.
+  const apOnlyFresh = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 10,
+    profileIds: [10, 11, 12],
+    completedIds: [],
+    autopilotCompletedIds: [40],
+    fallbackId: null,
+    seedMultipliers: new Map([
+      [10, 0.6],
+      [12, 5.0], // clamped to 1.6
+      [40, 0.05], // clamped to 0.2
+    ]),
+  });
+  assert.equal(apOnlyFresh[0]?.id, 10);
+  assert.ok(Math.abs(apOnlyFresh[0]!.weight - 0.78 * 0.6) < 1e-9);
+  assert.equal(apOnlyFresh[1]?.id, 12);
+  assert.ok(Math.abs(apOnlyFresh[1]!.weight - 1.6) < 1e-9);
+  assert.equal(apOnlyFresh[2]?.id, 40);
+  assert.ok(Math.abs(apOnlyFresh[2]!.weight - 1.2 * 0.75 * 0.2) < 1e-9);
+
+  // 4. Math guards: NaN rng picks top-scored candidate, and non-finite/negative plays & likes stay finite.
+  const badMeta = makeTrack(1, "Alpha", "Song One", { plays: Number.NaN, likes: -10 });
+  const goodMeta = makeTrack(2, "Beta", "Song Two", { plays: 5000, likes: 250 });
+  const nanRng = rankAutopilotCandidatesDetailed([[goodMeta, badMeta]], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    rng: () => Number.NaN,
+    limit: 2,
+  });
+  assert.equal(nanRng[0]?.track.id, 2);
+  assert.equal(Number.isFinite(nanRng[1]!.breakdown.total), true);
+  assert.equal(nanRng[1]!.breakdown.engagement, 0);
 });

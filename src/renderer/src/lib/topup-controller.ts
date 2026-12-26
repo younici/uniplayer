@@ -29,7 +29,9 @@ export interface TopUpState {
 export interface AutopilotSignals {
   anchorTrack: Track | null;
   tracksPlayedSinceStart: number;
+  sessionProfile?: Track[];
   completedTracks: Track[];
+  autopilotCompletedTracks?: Track[];
   likedSessionTracks: Track[];
   recentPlayedIds: number[];
   history: Track[];
@@ -37,6 +39,7 @@ export interface AutopilotSignals {
   skippedArtists: Map<string, number>;
   boostedArtists: Map<string, number>;
   rejectedIds: Set<number>;
+  seedMultipliers?: Map<number, number>;
   autopilotEnabled: boolean;
   autopilotMode: AutopilotMode;
 }
@@ -116,9 +119,15 @@ export interface TopUpDeps {
   pickWeightedAutopilotSeeds: (opts: {
     anchorId: number | null;
     anchorStale?: boolean;
+    tracksPlayedSinceStart?: number;
+    isStation?: boolean;
+    profileIds?: number[];
     likedSessionIds?: number[];
     completedIds: number[];
+    autopilotCompletedIds?: number[];
     fallbackId: number | null;
+    seedMultipliers?: Map<number, number>;
+    maxSeeds?: number;
   }) => { id: number; weight: number }[];
   rankAutopilotCandidates: (seedLists: Track[][], opts: RankCandidatesOptions) => Track[];
   rankAutopilotCandidatesDetailed?: (seedLists: Track[][], opts: RankCandidatesOptions) => RankedAutopilotCandidate[];
@@ -290,8 +299,10 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           const cur = s.queue[s.index] ?? null;
           const hasScSignal =
             (!!sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id)) ||
+            (sig.sessionProfile ?? []).some((t) => !deps.isLocalTrack(t.id)) ||
             sig.likedSessionTracks.some((t) => !deps.isLocalTrack(t.id)) ||
-            sig.completedTracks.some((t) => !deps.isLocalTrack(t.id));
+            sig.completedTracks.some((t) => !deps.isLocalTrack(t.id)) ||
+            (sig.autopilotCompletedTracks ?? []).some((t) => !deps.isLocalTrack(t.id));
           let fallbackSeedTrack: Track | null = cur && !deps.isLocalTrack(cur.id) ? cur : null;
           if (!fallbackSeedTrack && cur && deps.isLocalTrack(cur.id) && !hasScSignal) {
             stage = "resolveLocalSeed";
@@ -301,15 +312,22 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           const seeds = deps.pickWeightedAutopilotSeeds({
             anchorId: sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id) ? sig.anchorTrack.id : null,
             anchorStale: sig.tracksPlayedSinceStart >= deps.anchorStaleAfter,
+            tracksPlayedSinceStart: sig.tracksPlayedSinceStart,
+            isStation: s.source.kind === "station",
+            profileIds: (sig.sessionProfile ?? []).map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
             likedSessionIds: sig.likedSessionTracks.map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
             completedIds: sig.completedTracks.map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
+            autopilotCompletedIds: (sig.autopilotCompletedTracks ?? []).map((t) => t.id).filter((id) => !deps.isLocalTrack(id)),
             fallbackId: fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id) ? fallbackSeedTrack.id : null,
+            seedMultipliers: sig.seedMultipliers,
           });
           if (!seeds.length) return { kind: "stopped", reason: "noSeeds" };
           const trackById = new Map<number, Track>();
           if (sig.anchorTrack && !deps.isLocalTrack(sig.anchorTrack.id)) trackById.set(sig.anchorTrack.id, sig.anchorTrack);
+          for (const t of sig.sessionProfile ?? []) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
           for (const t of sig.likedSessionTracks) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
           for (const t of sig.completedTracks) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
+          for (const t of sig.autopilotCompletedTracks ?? []) if (!deps.isLocalTrack(t.id)) trackById.set(t.id, t);
           if (fallbackSeedTrack && !deps.isLocalTrack(fallbackSeedTrack.id)) trackById.set(fallbackSeedTrack.id, fallbackSeedTrack);
 
           stage = "related";
@@ -438,7 +456,11 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             const secondary: Track[] = [];
             const seenSec = new Set<number>();
             const autoSlice = deps.getState().autoFrom >= 0 ? qNow.slice(deps.getState().autoFrom) : [];
-            for (const candidate of [...autoSlice.slice().reverse(), ...sig.completedTracks.slice().reverse()]) {
+            for (const candidate of [
+              ...autoSlice.slice().reverse(),
+              ...sig.completedTracks.slice().reverse(),
+              ...(sig.autopilotCompletedTracks ?? []).slice().reverse(),
+            ]) {
               if (deps.isLocalTrack(candidate.id) || candidate.id <= 0) continue;
               if (primaryIds.has(candidate.id) || seenSec.has(candidate.id)) continue;
               seenSec.add(candidate.id);

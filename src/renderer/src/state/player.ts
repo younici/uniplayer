@@ -159,6 +159,8 @@ const recentPlayedIds: number[] = [];
 
 const REJECTED_MAX = 200;
 const SESSION_REROLLED_MAX = 100;
+const SESSION_PROFILE_MAX = 10;
+const PROFILE_SAMPLE_COUNT = 5;
 const COMPLETED_MAX = 5;
 const LIKED_SESSION_MAX = 5;
 const ANCHOR_STALE_AFTER = 10;
@@ -166,36 +168,82 @@ const ANCHOR_STALE_AFTER = 10;
 /** Keeps `autoFrom` pointing at a valid queue index, or -1 when there are no autopilot tracks left. */
 const clampAutoFrom = (autoFrom: number, len: number) => (autoFrom >= 0 && autoFrom < len ? autoFrom : -1);
 
-/** Session signals driving multi-seed autopilot: anchor, completed and liked tracks, skips, boosts, and rerolls. */
+/** Session signals driving multi-seed autopilot: anchor, context profile, completions, likes, skips, boosts, and rerolls. */
 let anchorTrack: Track | null = null;
 let tracksPlayedSinceStart = 0;
+const sessionProfile: Track[] = [];
 const completedTracks: Track[] = [];
+const autopilotCompletedTracks: Track[] = [];
 const likedSessionTracks: Track[] = [];
 const skippedArtists = new Map<string, number>();
 const boostedArtists = new Map<string, number>();
 const sessionRerolledIds = new Set<number>();
 const localSeedCache = new Map<number, Track | null>();
 
-function resetSessionSignals(anchor: Track | null) {
+function addToSessionProfile(track: Track | null) {
+  if (!track || isLocalTrack(track.id)) return;
+  if (anchorTrack && track.id === anchorTrack.id) {
+    if (!sessionProfile.some((t) => t.id === track.id)) {
+      sessionProfile.unshift(track);
+      if (sessionProfile.length > SESSION_PROFILE_MAX) sessionProfile.splice(1, sessionProfile.length - SESSION_PROFILE_MAX);
+    }
+    return;
+  }
+  const existingIdx = sessionProfile.findIndex((t) => t.id === track.id);
+  if (existingIdx >= 0) sessionProfile.splice(existingIdx, 1);
+  sessionProfile.push(track);
+  while (sessionProfile.length > SESSION_PROFILE_MAX) {
+    const evictIdx = anchorTrack && sessionProfile[0]?.id === anchorTrack.id ? 1 : 0;
+    sessionProfile.splice(evictIdx, 1);
+  }
+}
+
+function resetSessionSignals(anchor: Track | null, tracks?: Track[], index?: number, source?: QueueSource) {
   anchorTrack = anchor;
   tracksPlayedSinceStart = 0;
+  sessionProfile.length = 0;
   completedTracks.length = 0;
+  autopilotCompletedTracks.length = 0;
   likedSessionTracks.length = 0;
   skippedArtists.clear();
   boostedArtists.clear();
   sessionRerolledIds.clear();
+  if (!anchor) return;
+  if (!isLocalTrack(anchor.id)) sessionProfile.push(anchor);
+  if (tracks && source && source.kind !== "static" && source.kind !== "station") {
+    const seen = new Set<number>(isLocalTrack(anchor.id) ? [] : [anchor.id]);
+    const candidates: Track[] = [];
+    for (let i = 0; i < tracks.length; i++) {
+      if (i === index) continue;
+      const t = tracks[i]!;
+      if (isLocalTrack(t.id) || !playable(t) || seen.has(t.id)) continue;
+      seen.add(t.id);
+      candidates.push(t);
+    }
+    const sampleCount = Math.min(PROFILE_SAMPLE_COUNT, candidates.length);
+    for (let k = 0; k < sampleCount; k++) {
+      const pickIdx = sampleCount === candidates.length ? k : Math.floor((k * candidates.length) / sampleCount);
+      addToSessionProfile(candidates[pickIdx] ?? null);
+    }
+  }
 }
 
 function recordCompleted(track: Track | null, natural: boolean): boolean {
   if (!track || isLocalTrack(track.id)) return false;
   const pos = currentPlaybackPosition();
   const dur = get().duration || track.durationMs / 1000;
-  const qualified = natural || pos >= 45 || (dur > 0 && pos / dur >= 0.6);
+  const qualified = natural || (dur > 0 && pos / dur >= 0.8);
   if (!qualified) return false;
-  const idx = completedTracks.findIndex((t) => t.id === track.id);
-  if (idx >= 0) completedTracks.splice(idx, 1);
-  completedTracks.push(track);
-  if (completedTracks.length > COMPLETED_MAX) completedTracks.shift();
+  const { index, autoFrom, source } = get();
+  const inAutopilot = autoFrom >= 0 && index >= autoFrom;
+  const targetList = inAutopilot ? autopilotCompletedTracks : completedTracks;
+  const idx = targetList.findIndex((t) => t.id === track.id);
+  if (idx >= 0) targetList.splice(idx, 1);
+  targetList.push(track);
+  if (targetList.length > COMPLETED_MAX) targetList.shift();
+  if (!inAutopilot || source.kind === "station") {
+    addToSessionProfile(track);
+  }
   return true;
 }
 
@@ -472,7 +520,9 @@ const topUpController = createTopUpController({
     return {
       anchorTrack,
       tracksPlayedSinceStart,
+      sessionProfile,
       completedTracks,
+      autopilotCompletedTracks,
       likedSessionTracks,
       recentPlayedIds,
       history: settingsState.history,
@@ -658,7 +708,7 @@ export const player = {
     rebuild++;
     topUpController.cancelRetry();
     engine.clearPrefetch();
-    resetSessionSignals(target);
+    resetSessionSignals(target, tracks, index, source);
     const requestedAutoFrom = opts?.autoFrom ?? -1;
     if (get().shuffle && requestedAutoFrom < 0) {
       const rest = balancedShuffle(
@@ -1031,7 +1081,7 @@ export const roomPlayer = {
       engine.stop();
       return;
     }
-    resetSessionSignals(b.queue[b.index] ?? null);
+    resetSessionSignals(b.queue[b.index] ?? null, b.queue, b.index, b.source);
     set({ queue: b.queue, index: b.index, source: b.source, original: b.original, pending: b.pending, autoFrom: b.autoFrom, shuffle: b.shuffle, repeat: b.repeat });
     start(b.index, { autoplay: false, startAt: b.position });
   },
@@ -1117,13 +1167,18 @@ useLikes.subscribe((s) => {
   for (const id of s.ids) {
     if (before.has(id) || isLocalTrack(id)) continue;
     const cur = queue[index];
-    const match = cur?.id === id ? cur : queue.find((t) => t.id === id);
+    const matchIdx = cur?.id === id ? index : queue.findIndex((t) => t.id === id);
+    const match = matchIdx >= 0 ? queue[matchIdx] : undefined;
     if (!match) continue;
     recordAutopilotOutcome(match.id, "liked");
     const existingIdx = likedSessionTracks.findIndex((t) => t.id === match.id);
     if (existingIdx >= 0) likedSessionTracks.splice(existingIdx, 1);
     likedSessionTracks.push(match);
     if (likedSessionTracks.length > LIKED_SESSION_MAX) likedSessionTracks.shift();
+    const { autoFrom, source } = get();
+    if (source.kind === "station" || autoFrom < 0 || matchIdx < autoFrom) {
+      addToSessionProfile(match);
+    }
     const key = primaryArtistKey(match);
     if (key) boostedArtists.set(key, (boostedArtists.get(key) ?? 0) + 1);
   }
