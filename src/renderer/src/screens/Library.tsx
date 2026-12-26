@@ -7,6 +7,7 @@ import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
 import { useT, numberLocale } from "@/i18n";
 import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, primaryArtistKey, rankAutopilotCandidates } from "@/lib/autopilot";
+import { getAutopilotScoringVersion } from "@/lib/autopilot-telemetry";
 import { useVisibleTracks } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { useAuth } from "@/state/auth";
@@ -68,6 +69,8 @@ export async function startStation(seed: Track) {
         familiarArtists,
         rejectedIds,
         mode: prefs.autopilotMode,
+        scoringVersion: getAutopilotScoringVersion(),
+        isFirstBatch: true,
         anchorDurationMs: seed.durationMs,
         anchorAltered: isAlteredVersion(seed.title),
         keyOf: primaryArtistKey,

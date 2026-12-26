@@ -820,6 +820,8 @@ pub struct RankAutopilotOptions {
     pub scoring_version: AutopilotScoringVersion,
     /// Optional softmax sampling temperature override (`<= 0.0` picks greedily).
     pub temperature: Option<f64>,
+    /// Lowers softmax temperature by half for the first batch at a playlist/list junction.
+    pub is_first_batch: bool,
     /// When `true`, full playable streams are preferred (and exclude previews in v3 when enough exist).
     pub prefer_full_playable: bool,
     /// Soft cap on tracks from the same artist per batch before relaxing.
@@ -851,11 +853,174 @@ impl Default for RankAutopilotOptions {
             mode: AutopilotMode::Similar,
             scoring_version: AutopilotScoringVersion::V3,
             temperature: None,
+            is_first_batch: false,
             prefer_full_playable: true,
             max_per_artist: 1,
             cooldown_window: 4,
         }
     }
+}
+
+/// Configuration for [`order_batch_coherently`] and [`order_batch_coherently_with`].
+#[derive(Debug, Clone)]
+pub struct OrderBatchOptions {
+    /// Artist keys already at the tail of the queue for cooldown spacing.
+    pub tail_artists: Vec<String>,
+    /// Number of preceding artists checked for cooldown spacing.
+    pub cooldown_window: usize,
+}
+
+impl Default for OrderBatchOptions {
+    fn default() -> Self {
+        Self {
+            tail_artists: Vec::new(),
+            cooldown_window: 4,
+        }
+    }
+}
+
+struct CoherentFeatures {
+    artist: String,
+    family: Option<GenreFamily>,
+    tags: HashSet<String>,
+    script: TrackScript,
+    log_plays: Option<f64>,
+    duration_ms: u64,
+}
+
+fn transition_similarity(prev: &CoherentFeatures, cand: &CoherentFeatures) -> f64 {
+    let mut sim = 0.0;
+    if let (Some(pf), Some(cf)) = (prev.family, cand.family) {
+        if pf == cf {
+            sim += 1.5;
+        }
+    }
+    if !prev.tags.is_empty() && !cand.tags.is_empty() {
+        let shared = cand.tags.iter().filter(|t| prev.tags.contains(*t)).count();
+        sim += (shared as f64 * 0.5).min(1.0);
+    }
+    if prev.script != TrackScript::Mixed && prev.script == cand.script {
+        sim += 0.8;
+    }
+    if let (Some(pp), Some(cp)) = (prev.log_plays, cand.log_plays) {
+        if (pp - cp).abs() <= 1.0 {
+            sim += 0.6;
+        }
+    }
+    if prev.duration_ms > 0 && cand.duration_ms > 0 {
+        let ratio = cand.duration_ms as f64 / prev.duration_ms as f64;
+        if (0.65..=1.5).contains(&ratio) {
+            sim += 0.4;
+        }
+    }
+    sim
+}
+
+fn order_coherent_indices<K>(tracks: &[Track], opts: &OrderBatchOptions, key_of: &K) -> Vec<usize>
+where
+    K: Fn(&Track) -> String,
+{
+    if tracks.len() <= 2 {
+        return (0..tracks.len()).collect();
+    }
+
+    let features: Vec<CoherentFeatures> = tracks
+        .iter()
+        .map(|track| {
+            let mut tags = HashSet::new();
+            if let Some(raw_tags) = &track.tags {
+                for tag in raw_tags {
+                    let norm = collapse_words(&strip_diacritics(tag));
+                    if !norm.is_empty() {
+                        tags.insert(norm);
+                    }
+                }
+            }
+            let log_plays = track.plays.map(|p| (p as f64 + 1.0).log10());
+            CoherentFeatures {
+                artist: key_of(track),
+                family: classify_genre_family(track.genre.as_deref()),
+                tags,
+                script: detect_track_script(&track.title, &track.artist),
+                log_plays,
+                duration_ms: track.duration_ms,
+            }
+        })
+        .collect();
+
+    let mut ordered_indices = Vec::with_capacity(tracks.len());
+    ordered_indices.push(0);
+    let mut remaining: Vec<usize> = (1..tracks.len()).collect();
+    let mut recent_artists = opts.tail_artists.clone();
+    if let Some(first) = features.first() {
+        recent_artists.push(first.artist.clone());
+    }
+
+    while !remaining.is_empty() {
+        let Some(prev_feature) = ordered_indices.last().and_then(|&idx| features.get(idx)) else {
+            break;
+        };
+        let cooldown_start = recent_artists.len().saturating_sub(opts.cooldown_window);
+        let cooldown_window = if opts.cooldown_window > 0 {
+            recent_artists.get(cooldown_start..).unwrap_or(&[])
+        } else {
+            &[]
+        };
+
+        let mut eligible_pos: Vec<usize> = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &idx)| {
+                let artist = features.get(idx).map(|f| f.artist.as_str()).unwrap_or("");
+                (artist.is_empty() || !cooldown_window.iter().any(|a| a == artist)).then_some(pos)
+            })
+            .collect();
+        if eligible_pos.is_empty() {
+            eligible_pos = (0..remaining.len()).collect();
+        }
+
+        let mut best_pos = eligible_pos.first().copied().unwrap_or(0);
+        let mut best_sim = f64::NEG_INFINITY;
+        for &pos in &eligible_pos {
+            if let Some(cand_feature) = remaining.get(pos).and_then(|&idx| features.get(idx)) {
+                let sim = transition_similarity(prev_feature, cand_feature);
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_pos = pos;
+                }
+            }
+        }
+
+        let chosen_idx = remaining.remove(best_pos);
+        ordered_indices.push(chosen_idx);
+        if let Some(chosen_feature) = features.get(chosen_idx) {
+            recent_artists.push(chosen_feature.artist.clone());
+        }
+    }
+
+    ordered_indices
+}
+
+/// Keeps `tracks[0]` anchored first and greedily chains the remaining tracks to maximize smooth
+/// transition similarity (genre family, shared tags, script, play count, and duration) while
+/// preserving the artist cooldown window whenever possible.
+pub fn order_batch_coherently(tracks: &[Track], opts: &OrderBatchOptions) -> Vec<Track> {
+    order_batch_coherently_with(tracks, opts, primary_artist_key)
+}
+
+/// Same as [`order_batch_coherently`] with an injected artist-key function.
+pub fn order_batch_coherently_with<K>(
+    tracks: &[Track],
+    opts: &OrderBatchOptions,
+    key_of: K,
+) -> Vec<Track>
+where
+    K: Fn(&Track) -> String,
+{
+    order_coherent_indices(tracks, opts, &key_of)
+        .into_iter()
+        .filter_map(|idx| tracks.get(idx).cloned())
+        .collect()
 }
 
 fn median_duration(seed_tracks: &[Track], anchor_duration_ms: Option<u64>) -> Option<f64> {
@@ -1011,9 +1176,14 @@ where
     let target_duration_ms = median_duration(&opts.seed_tracks, opts.anchor_duration_ms);
     let long_anchor = opts.anchor_duration_ms.unwrap_or(0) > 600_000
         || target_duration_ms.is_some_and(|d| d > 600_000.0);
-    let temperature = opts
+    let base_temperature = opts
         .temperature
         .unwrap_or_else(|| default_temperature(opts.mode));
+    let temperature = if is_v3 && opts.is_first_batch {
+        base_temperature * 0.5
+    } else {
+        base_temperature
+    };
 
     let mut effective_rejected = opts.rejected_ids.clone();
     if let Some(now_ms) = opts.now_ms {
@@ -1518,6 +1688,22 @@ where
         });
     }
 
+    if is_v3 && selected.len() > 2 {
+        let batch_tracks: Vec<Track> = selected.iter().map(|s| s.track.clone()).collect();
+        let batch_opts = OrderBatchOptions {
+            tail_artists: opts.tail_artists.clone(),
+            cooldown_window: opts.cooldown_window,
+        };
+        let order = order_coherent_indices(&batch_tracks, &batch_opts, &key_of);
+        let reordered: Vec<RankedAutopilotCandidate> = order
+            .into_iter()
+            .filter_map(|idx| selected.get(idx).cloned())
+            .collect();
+        if reordered.len() == selected.len() {
+            return reordered;
+        }
+    }
+
     selected
 }
 
@@ -1992,7 +2178,7 @@ mod tests {
         );
         assert_eq!(
             greedy.iter().map(|r| r.track.id).collect::<Vec<_>>(),
-            vec![5, 4, 3, 1, 2, 6]
+            vec![5, 1, 2, 6, 4, 3]
         );
         let item3 = greedy.iter().find(|r| r.track.id == 3).unwrap();
         assert_eq!(item3.genre_family, Some(GenreFamily::Electronic));
@@ -2020,7 +2206,7 @@ mod tests {
         );
         assert_eq!(
             sampled.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![5, 4, 1, 3, 2, 7]
+            vec![5, 1, 2, 4, 3, 7]
         );
 
         let legacy_opts = RankAutopilotOptions {
@@ -2281,5 +2467,121 @@ mod tests {
         let v2_outlier = res_v2.iter().find(|r| r.track.id == 303).unwrap();
         assert_eq!(v2_outlier.breakdown.script_penalty, 0.0);
         assert_eq!(v2_outlier.breakdown.popularity_penalty, 0.0);
+    }
+
+    #[test]
+    fn v3_first_batch_halves_temperature_and_order_batch_coherently_matches_ts_parity() {
+        let with_meta = |id: u64,
+                         artist: &str,
+                         title: &str,
+                         genre: &str,
+                         tags: &[&str],
+                         plays: u64,
+                         dur: u64| {
+            let mut t = make_track(id, artist, title);
+            t.genre = Some(genre.to_string());
+            if !tags.is_empty() {
+                t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+            }
+            t.plays = Some(plays);
+            t.duration_ms = dur;
+            t
+        };
+
+        let t0 = with_meta(
+            1,
+            "Alpha",
+            "Track Zero",
+            "Trap",
+            &["dark", "808"],
+            100_000,
+            180_000,
+        );
+        let t1_contrast = with_meta(
+            2,
+            "Beta",
+            "Песня Один",
+            "Classical",
+            &["piano"],
+            500,
+            420_000,
+        );
+        let t2_same_fam_tags = with_meta(
+            3,
+            "Gamma",
+            "Track Two",
+            "Phonk",
+            &["dark", "808"],
+            120_000,
+            190_000,
+        );
+        let t3_same_fam = with_meta(4, "Delta", "Track Three", "Hip-Hop", &[], 150_000, 200_000);
+        let t4_cooldown = with_meta(
+            5,
+            "Alpha",
+            "Alpha Encore",
+            "Trap",
+            &["dark", "808"],
+            100_000,
+            180_000,
+        );
+
+        let chained = order_batch_coherently(
+            &[t0, t1_contrast, t2_same_fam_tags, t3_same_fam, t4_cooldown],
+            &OrderBatchOptions {
+                cooldown_window: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            chained.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 3, 4, 5, 2]
+        );
+
+        let seed = with_meta(90, "Seed", "Seed Song", "Other", &[], 10_000, 180_000);
+        let pool: Vec<Track> = (0..6)
+            .map(|i| {
+                with_meta(
+                    10 + i,
+                    &format!("Artist {i}"),
+                    &format!("Song {i}"),
+                    "Other",
+                    &[],
+                    10_000,
+                    180_000,
+                )
+            })
+            .collect();
+
+        let later_batch = rank_autopilot_candidates_with(
+            std::slice::from_ref(&pool),
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed.clone()],
+                is_first_batch: false,
+                limit: 4,
+                ..Default::default()
+            },
+            primary_artist_key,
+            make_lcg(777),
+        );
+        let first_batch = rank_autopilot_candidates_with(
+            &[pool],
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed],
+                is_first_batch: true,
+                limit: 4,
+                ..Default::default()
+            },
+            primary_artist_key,
+            make_lcg(777),
+        );
+        assert_eq!(
+            later_batch.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![11, 13, 14, 10]
+        );
+        assert_eq!(
+            first_batch.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![10, 12, 13, 11]
+        );
     }
 }

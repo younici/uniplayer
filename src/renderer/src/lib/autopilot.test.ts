@@ -4,6 +4,7 @@ import type { Playability, Track } from "../../../shared/types.ts";
 import {
   classifyGenreFamily,
   detectTrackScript,
+  orderBatchCoherently,
   rankAutopilotCandidates,
   rankAutopilotCandidatesDetailed,
 } from "./autopilot.ts";
@@ -237,7 +238,7 @@ test("v3 golden parity vectors: deterministic softmax sampling, capped artist bo
   });
   assert.deepEqual(
     greedy.map((r) => r.track.id),
-    [5, 4, 3, 1, 2, 6],
+    [5, 1, 2, 6, 4, 3],
   );
   // Check exact breakdown for track 3 (capped artist boost = 2.4, not 11.0).
   const item3 = greedy.find((r) => r.track.id === 3)!;
@@ -266,7 +267,7 @@ test("v3 golden parity vectors: deterministic softmax sampling, capped artist bo
   });
   assert.deepEqual(
     sampled.map((t) => t.id),
-    [5, 4, 1, 3, 2, 7],
+    [5, 1, 2, 4, 3, 7],
   );
 
   // Golden Vector 3: v2 legacy scoring preserves original weights for A/B comparison.
@@ -410,4 +411,82 @@ test("v3 script mismatch, >=70% non-mixed seed rule, popularity gap penalty, and
   assert.ok(v2Outlier);
   assert.equal(v2Outlier.breakdown.scriptPenalty, 0);
   assert.equal(v2Outlier.breakdown.popularityPenalty, 0);
+});
+
+test("v3 isFirstBatch halves softmax temperature and orderBatchCoherently chains transitions with cooldown", () => {
+  // Part 1: orderBatchCoherently keeps batch[0] first and chains by genre, tags, script, plays, duration, and cooldown.
+  const t0 = makeTrack(1, "Alpha", "Track Zero", {
+    genre: "Trap",
+    tags: ["dark", "808"],
+    plays: 100_000,
+    durationMs: 180_000,
+  });
+  const t1Contrast = makeTrack(2, "Beta", "Песня Один", {
+    genre: "Classical",
+    tags: ["piano"],
+    plays: 500,
+    durationMs: 420_000,
+  });
+  const t2SameFamAndTags = makeTrack(3, "Gamma", "Track Two", {
+    genre: "Phonk",
+    tags: ["dark", "808"],
+    plays: 120_000,
+    durationMs: 190_000,
+  });
+  const t3SameFamNoTags = makeTrack(4, "Delta", "Track Three", {
+    genre: "Hip-Hop",
+    tags: [],
+    plays: 150_000,
+    durationMs: 200_000,
+  });
+  const t4SameArtistCooldown = makeTrack(5, "Alpha", "Alpha Encore", {
+    genre: "Trap",
+    tags: ["dark", "808"],
+    plays: 100_000,
+    durationMs: 180_000,
+  });
+
+  const chained = orderBatchCoherently([t0, t1Contrast, t2SameFamAndTags, t3SameFamNoTags, t4SameArtistCooldown], {
+    cooldownWindow: 2,
+  });
+  // t0 stays first; t4 (same artist Alpha) is held by cooldownWindow=2 until after t2 and t3;
+  // t2 (+1.5 fam, +1.0 tags, +0.8 script, +0.6 plays, +0.4 dur = 4.3) precedes t3 (3.3), then t4 beats t1Contrast.
+  assert.deepEqual(
+    chained.map((t) => t.id),
+    [1, 3, 4, 5, 2],
+  );
+
+  // Part 2: isFirstBatch halves softmax temperature (0.55 -> 0.275 in similar mode), keeping picks closer to top-ranked.
+  const seed = makeTrack(90, "Seed", "Seed Song", { genre: "Other", plays: 10_000 });
+  const pool = Array.from({ length: 6 }, (_, i) =>
+    makeTrack(10 + i, `Artist ${i}`, `Song ${i}`, { genre: "Other", plays: 10_000 }),
+  );
+  const laterBatch = rankAutopilotCandidates([pool], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seed],
+    isFirstBatch: false,
+    rng: makeLcg(777),
+    limit: 4,
+  });
+  const firstBatch = rankAutopilotCandidates([pool], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seed],
+    isFirstBatch: true,
+    rng: makeLcg(777),
+    limit: 4,
+  });
+  assert.deepEqual(
+    laterBatch.map((t) => t.id),
+    [11, 13, 14, 10],
+  );
+  assert.deepEqual(
+    firstBatch.map((t) => t.id),
+    [10, 12, 13, 11],
+  );
 });

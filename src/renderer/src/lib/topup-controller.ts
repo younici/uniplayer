@@ -366,6 +366,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             rejectedIds: sig.rejectedIds,
             mode: sig.autopilotMode,
             scoringVersion,
+            isFirstBatch: s.autoFrom < 0,
             anchorDurationMs: anchorForRules?.durationMs,
             anchorAltered: anchorForRules ? deps.isAlteredVersion(anchorForRules.title) : false,
             preferFullPlayable: true,

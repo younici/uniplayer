@@ -625,3 +625,23 @@ test("exact 20th empty pending batch returns guardExhausted instead of filled", 
   const outcome = await h.controller.topUp(true);
   assert.deepEqual(outcome, { kind: "failed", reason: "guardExhausted" });
 });
+
+test("topUp sets isFirstBatch true when autoFrom < 0 and false on subsequent autopilot batches", async () => {
+  const firstFlags: Array<boolean | undefined> = [];
+  let nextId = 700;
+  const h = createHarness(
+    {
+      fetchRelated: async () => [makeTrack(nextId++, "Rel Artist", `Rel ${nextId}`)],
+      rankAutopilotCandidates: (lists, opts) => {
+        firstFlags.push(opts.isFirstBatch);
+        return rankAutopilotCandidates(lists, opts);
+      },
+    },
+    { autoFrom: -1 },
+  );
+
+  await h.controller.topUp(true);
+  assert.equal(h.state.autoFrom, 1);
+  // First iteration saw autoFrom < 0 (true); subsequent iterations after autoFrom=1 saw autoFrom >= 0 (false).
+  assert.deepEqual(firstFlags, [true, false, false]);
+});

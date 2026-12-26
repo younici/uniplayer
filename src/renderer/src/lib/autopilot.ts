@@ -411,9 +411,119 @@ export interface RankAutopilotOptions {
   mode?: AutopilotMode;
   scoringVersion?: AutopilotScoringVersion;
   temperature?: number;
+  isFirstBatch?: boolean;
   preferFullPlayable?: boolean;
   maxPerArtist?: number;
   cooldownWindow?: number;
+}
+
+export interface OrderBatchOptions {
+  tailArtists?: string[];
+  cooldownWindow?: number;
+  keyOf?: (track: Track) => string;
+}
+
+interface CoherentFeatures {
+  artist: string;
+  family: GenreFamily | null;
+  tags: Set<string>;
+  script: TrackScript;
+  logPlays: number | null;
+  durationMs: number;
+}
+
+function transitionSimilarity(prev: CoherentFeatures, cand: CoherentFeatures): number {
+  let sim = 0;
+  if (prev.family !== null && prev.family === cand.family) sim += 1.5;
+  if (prev.tags.size > 0 && cand.tags.size > 0) {
+    let shared = 0;
+    for (const tag of cand.tags) {
+      if (prev.tags.has(tag)) shared++;
+    }
+    sim += Math.min(1.0, shared * 0.5);
+  }
+  if (prev.script !== "mixed" && prev.script === cand.script) sim += 0.8;
+  if (prev.logPlays !== null && cand.logPlays !== null && Math.abs(prev.logPlays - cand.logPlays) <= 1.0) {
+    sim += 0.6;
+  }
+  if (prev.durationMs > 0 && cand.durationMs > 0) {
+    const ratio = cand.durationMs / prev.durationMs;
+    if (ratio >= 0.65 && ratio <= 1.5) sim += 0.4;
+  }
+  return sim;
+}
+
+function orderCoherentIndices(tracks: Track[], opts?: OrderBatchOptions): number[] {
+  if (tracks.length <= 2) return tracks.map((_, i) => i);
+
+  const keyOf = opts?.keyOf ?? primaryArtistKey;
+  const cooldownSize = opts?.cooldownWindow ?? 4;
+  const features: CoherentFeatures[] = tracks.map((track) => {
+    const tags = new Set<string>();
+    if (track.tags) {
+      for (const tag of track.tags) {
+        const norm = collapseWords(stripDiacritics(tag));
+        if (norm) tags.add(norm);
+      }
+    }
+    const logPlays =
+      typeof track.plays === "number" && Number.isFinite(track.plays) && track.plays >= 0
+        ? Math.log10(track.plays + 1)
+        : null;
+    return {
+      artist: keyOf(track),
+      family: classifyGenreFamily(track.genre),
+      tags,
+      script: detectTrackScript(track.title, track.artist),
+      logPlays,
+      durationMs: track.durationMs,
+    };
+  });
+
+  const orderedIndices: number[] = [0];
+  const remaining: number[] = [];
+  for (let i = 1; i < tracks.length; i++) remaining.push(i);
+  const recentArtists = [...(opts?.tailArtists ?? []), features[0]!.artist];
+
+  while (remaining.length > 0) {
+    const prevFeature = features[orderedIndices[orderedIndices.length - 1]!]!;
+    const cooldownWindow = cooldownSize > 0 ? recentArtists.slice(-cooldownSize) : [];
+    const eligiblePos: number[] = [];
+    for (let r = 0; r < remaining.length; r++) {
+      const artist = features[remaining[r]!]!.artist;
+      if (!artist || !cooldownWindow.includes(artist)) {
+        eligiblePos.push(r);
+      }
+    }
+    if (eligiblePos.length === 0) {
+      for (let r = 0; r < remaining.length; r++) eligiblePos.push(r);
+    }
+
+    let bestPos = eligiblePos[0]!;
+    let bestSim = -Infinity;
+    for (const r of eligiblePos) {
+      const sim = transitionSimilarity(prevFeature, features[remaining[r]!]!);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestPos = r;
+      }
+    }
+
+    const [chosenIdx] = remaining.splice(bestPos, 1);
+    orderedIndices.push(chosenIdx!);
+    recentArtists.push(features[chosenIdx!]!.artist);
+  }
+
+  return orderedIndices;
+}
+
+/**
+ * Keeps `tracks[0]` anchored first and greedily chains the remaining tracks to maximize smooth
+ * transition similarity (genre family, shared tags, script, play count, and duration) while
+ * preserving the artist cooldown window whenever possible.
+ */
+export function orderBatchCoherently(tracks: Track[], opts?: OrderBatchOptions): Track[] {
+  return orderCoherentIndices(tracks, opts).map((i) => tracks[i]!);
 }
 
 const medianDuration = (seedTracks: Track[], anchorDurationMs?: number): number | null => {
@@ -499,7 +609,8 @@ export function rankAutopilotCandidatesDetailed(
   const cooldownSize = opts.cooldownWindow ?? 4;
   const targetDurationMs = medianDuration(seedTracks, opts.anchorDurationMs);
   const longAnchor = (opts.anchorDurationMs ?? 0) > 600_000 || (targetDurationMs !== null && targetDurationMs > 600_000);
-  const temperature = opts.temperature ?? DEFAULT_TEMPERATURE[mode];
+  const baseTemperature = opts.temperature ?? DEFAULT_TEMPERATURE[mode];
+  const temperature = isV3 && opts.isFirstBatch ? baseTemperature * 0.5 : baseTemperature;
 
   const seedGenres = new Set<string>();
   const seedFamilies = new Set<GenreFamily>();
@@ -813,6 +924,14 @@ export function rankAutopilotCandidatesDetailed(
     if (picked!.artist) {
       artistCounts.set(picked!.artist, (artistCounts.get(picked!.artist) ?? 0) + 1);
     }
+  }
+
+  if (isV3 && selected.length > 2) {
+    const order = orderCoherentIndices(
+      selected.map((item) => item.track),
+      { tailArtists: opts.tailArtists, cooldownWindow: cooldownSize, keyOf },
+    );
+    return order.map((idx) => selected[idx]!);
   }
 
   return selected;
