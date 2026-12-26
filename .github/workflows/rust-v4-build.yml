@@ -2,7 +2,6 @@ name: Rust v4 Build (Android APK & Desktop)
 
 on:
   push:
-    branches: ["main"]
     tags:
       - "v*"
   workflow_dispatch:
@@ -164,7 +163,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             name: linux
-          - os: macos-14
+          - os: macos-latest
             name: macos
           - os: windows-latest
             name: windows
