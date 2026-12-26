@@ -281,7 +281,7 @@ jobs:
 
   release:
     needs: [build-android-apk, build-desktop]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -295,12 +295,21 @@ jobs:
       - name: Flatten bundle directories and generate updater manifests (Tauri + legacy Electron)
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p flat-release
-          find release-files -type f -exec mv -t flat-release {} +
+          if [ -d release-files ]; then
+            find release-files -type f -exec mv -t flat-release {} +
+          fi
+          if [ -z "$(ls -A flat-release)" ]; then
+            echo "::error::No build artifacts were produced; skipping release publication"
+            exit 1
+          fi
+          # Preserve platforms from an existing latest.json when a single runner (e.g. macOS) was queued out.
+          gh release download "$TAG" --repo "$REPO" --pattern "latest.json" --output existing-latest.json >/dev/null 2>&1 || true
           ls -lh flat-release
           node -e '
             const crypto = require("crypto");
@@ -347,7 +356,16 @@ jobs:
               console.log(`Generated legacy ${filename} -> ${asset} (${size} bytes)`);
             };
 
-            const platforms = {};
+            let platforms = {};
+            if (fs.existsSync("existing-latest.json")) {
+              try {
+                const prev = JSON.parse(fs.readFileSync("existing-latest.json", "utf8"));
+                if (prev && prev.platforms && typeof prev.platforms === "object") {
+                  platforms = { ...prev.platforms };
+                }
+              } catch {}
+            }
+
             const addPlatform = (key, pattern) => {
               const asset = files.find((f) => pattern.test(f));
               if (!asset) return;
