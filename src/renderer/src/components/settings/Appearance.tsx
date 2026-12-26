@@ -27,7 +27,10 @@ export default function Appearance() {
   const set = (patch: Partial<Look>) => setPref("look", { ...useSettings.getState().prefs.look, ...patch });
   const colorLabels = { hue: t.colorHue, saturation: t.colorSaturation, lightness: t.colorLightness, code: t.colorCode };
   const [steam, setSteam] = useState(false);
-  const isWin = window.sky.platform === "win32";
+  const platform = (window as { sky?: { platform?: string } }).sky?.platform;
+  const android = platform === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
+  const isWin = !android && platform === "win32";
+  const memorySaver = !android && prefs.memorySaver;
 
   const pick = async () => {
     try {
@@ -42,7 +45,7 @@ export default function Appearance() {
     <Section title={t.secAppearance}>
       <Row
         label={t.background}
-        hint={look.bg === "file" ? (look.bgFile ? `${look.bgFileType === "video" ? (prefs.memorySaver ? t.bgVideoSaver : t.bgVideo) : t.bgImage}` : t.bgFileNone) : prefs.memorySaver && look.bg === "liquid" ? t.bgLiquidSaver : t.backgroundHint}
+        hint={look.bg === "file" ? (look.bgFile ? `${look.bgFileType === "video" ? (memorySaver ? t.bgVideoSaver : t.bgVideo) : t.bgImage}` : t.bgFileNone) : memorySaver && look.bg === "liquid" ? t.bgLiquidSaver : t.backgroundHint}
       >
         <Choice<BackgroundKind>
           value={look.bg}
@@ -95,8 +98,8 @@ export default function Appearance() {
       <Row label={t.restingPlayer} hint={t.restingPlayerHint}>
         <Toggle on={prefs.restingPlayer} onChange={(v) => setPref("restingPlayer", v)} label={t.restingPlayer} />
       </Row>
-      <Row label={t.liteEffects} hint={prefs.memorySaver ? t.liteEffectsSaver : t.liteEffectsHint}>
-        <Toggle on={look.lite || prefs.memorySaver} disabled={prefs.memorySaver} onChange={(v) => set({ lite: v })} label={t.liteEffects} />
+      <Row label={t.liteEffects} hint={memorySaver ? t.liteEffectsSaver : t.liteEffectsHint}>
+        <Toggle on={look.lite || memorySaver} disabled={memorySaver} onChange={(v) => set({ lite: v })} label={t.liteEffects} />
       </Row>
       <Row label={t.lookReset} hint={t.lookResetHint}>
         <PaperButton onClick={() => set({ ...PREFS_DEFAULTS.look, design: "studio", bg: look.bg, bgFile: look.bgFile, bgFileType: look.bgFileType, bgSource: look.bgSource, steamWorkshopId: look.steamWorkshopId })}>{t.reset}</PaperButton>

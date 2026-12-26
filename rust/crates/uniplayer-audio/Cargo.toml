@@ -1,0 +1,30 @@
+[package]
+name = "uniplayer-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Cross-platform audio engine, DSP (10-band EQ, crossfade, FFT), HLS parser, and mobile bridge for UniPlayer v4."
+
+[features]
+default = []
+# Desktop-only native decode and output via symphonia + cpal.
+# Android and iOS keep this disabled and drive Media3/ExoPlayer or AVPlayer via ExternalAudioBackend.
+desktop-audio = ["dep:symphonia", "dep:cpal", "dep:reqwest"]
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+uniplayer-core = { path = "../uniplayer-core" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true }
+rustfft = { workspace = true }
+symphonia = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+
+[lints]
+workspace = true

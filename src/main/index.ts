@@ -879,9 +879,10 @@ ${str(code, "code").slice(0, 80)}
   handle("update:download", () => updater.download());
   handle("update:install", () => {
     quitting = true;
-  if (waitingForBrowser()) stopBrowserSignIn();
+    if (waitingForBrowser()) stopBrowserSignIn();
     updater.install();
   });
+  handle("update:installNow", () => updater.installNow());
 
   handle("clipboard:write", (_e, text) => clipboard.writeText(str(text, "text")));
   handle("clipboard:read", async () => (await clipboard.readText()).slice(0, 2000));
@@ -1171,7 +1172,14 @@ void app.whenReady().then(async () => {
   main.webContents.once("did-finish-load", () => send(main, "hotkeys:failed", failed));
   timed("autostart", () => applyAutostart(p.startWithWindows));
   log("main", `start: set up in ${Math.round(process.uptime() * 1000) - readyMs} ms after ready`);
-  updater.initUpdater(() => main, () => prefs().checkUpdates);
+  updater.initUpdater(
+    () => main,
+    () => prefs().checkUpdates,
+    () => {
+      quitting = true;
+      if (waitingForBrowser()) stopBrowserSignIn();
+    },
+  );
   social.initSocial(() => main);
   setBrowserSignInHandler(async (token, trusted) => {
     if (!trusted && !(await askBrowserSignIn())) {

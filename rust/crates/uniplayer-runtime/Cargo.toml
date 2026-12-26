@@ -1,0 +1,39 @@
+[package]
+name = "uniplayer-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Headless UniPlayer v4 runtime unifying all core crates and IPC dispatch without any Tauri dependency."
+
+[features]
+default = []
+desktop-audio = ["dep:uniplayer-audio", "uniplayer-audio/desktop-audio"]
+desktop-whisper = ["uniplayer-core/desktop-whisper", "uniplayer-lyrics/desktop-whisper"]
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+uniplayer-store = { path = "../uniplayer-store" }
+uniplayer-core = { path = "../uniplayer-core" }
+uniplayer-match = { path = "../uniplayer-match" }
+uniplayer-queue = { path = "../uniplayer-queue" }
+uniplayer-net = { path = "../uniplayer-net" }
+uniplayer-sc = { path = "../uniplayer-sc" }
+uniplayer-audio = { path = "../uniplayer-audio", optional = true }
+uniplayer-sync = { path = "../uniplayer-sync" }
+uniplayer-social = { path = "../uniplayer-social" }
+uniplayer-library = { path = "../uniplayer-library" }
+uniplayer-lyrics = { path = "../uniplayer-lyrics" }
+uniplayer-import = { path = "../uniplayer-import" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1009,6 +1009,17 @@ export const en = {
   moreControls: "More controls",
   homeStartImport: "Import playlists",
   homeStartLocal: "Local music",
+
+  // AI voice-to-text tab & one-click auto-update
+  secAiLyrics: "AI voice-to-text",
+  aiLyricsTitle: "AI voice-to-text lyrics sync",
+  aiLyricsDesc: "Turn off Whisper completely if you don't want local speech-to-text processing or extra disk/memory usage.",
+  aiLyricsEnabled: "Enable AI voice-to-text",
+  aiLyricsDisabledState: "AI voice-to-text is turned off. Plain lyrics won't be processed with Whisper.",
+  aiLyricsDesktopOnly: "AI voice-to-text (Whisper) is available on Desktop only to save battery and memory on Android.",
+  upInstallNow: "Install update",
+  upDownloadingAuto: (p: number) => `Downloading & installing… ${p}%`,
+  upAutoHint: "Click once — the app downloads the update and restarts automatically.",
 };
 
 export type Dict = typeof en;

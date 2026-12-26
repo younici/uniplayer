@@ -1033,4 +1033,15 @@ export const ru: Dict = {
   moreControls: "Ещё",
   homeStartImport: "Импорт плейлистов",
   homeStartLocal: "Музыка с диска",
+
+  // AI voice-to-text tab & one-click auto-update
+  secAiLyrics: "ИИ текста",
+  aiLyricsTitle: "ИИ распознавание речи для текста",
+  aiLyricsDesc: "Полностью выключите Whisper, если вам не нужно локальное распознавание речи или лишний расход памяти и диска.",
+  aiLyricsEnabled: "Включить ИИ распознавания речи",
+  aiLyricsDisabledState: "ИИ для текста выключен. Простые тексты не будут обрабатываться через Whisper.",
+  aiLyricsDesktopOnly: "ИИ распознавания речи (Whisper) доступен только на ПК, чтобы экономить батарею и память на Android.",
+  upInstallNow: "Установить обновление",
+  upDownloadingAuto: (p: number) => `Скачиваем и устанавливаем… ${p}%`,
+  upAutoHint: "Нажмите один раз — приложение само скачает обновление и перезапустится.",
 };

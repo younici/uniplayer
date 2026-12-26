@@ -1,8 +1,9 @@
 import type HlsType from "hls.js";
 import type { ErrorData } from "hls.js";
 import { EQ_BANDS } from "@shared/ipc";
+import { isTauri } from "@shared/platform";
 import type { ErrorCode, StreamInfo, Track } from "@shared/types";
-import { call, errorCode } from "@/lib/sky";
+import { call, errorCode, invokeRaw, onRaw } from "@/lib/sky";
 
 /**
  * Playback. SoundCloud streams AAC over HLS (hls.js feeds it through Media Source Extensions); a progressive MP3
@@ -243,6 +244,217 @@ const decks = [new Deck(), new Deck()] as const;
 let active: Deck = decks[0];
 const other = () => (active === decks[0] ? decks[1] : decks[0]);
 
+// ---- native Rust / Media3 audio bridge (Tauri v2) -----------------------------------------------------------------
+
+interface NativeTrackMeta {
+  id: number;
+  title: string;
+  artist: string;
+  artworkUrl: string | null;
+  durationMs: number;
+}
+
+type NativeAudioCommand =
+  | {
+      load: {
+        url: string;
+        protocol: StreamInfo["protocol"];
+        startAtSec: number;
+        autoplay: boolean;
+        meta: NativeTrackMeta;
+      };
+    }
+  | "play"
+  | "pause"
+  | "stop"
+  | { seek: { positionSec: number } }
+  | { setVolume: { volume: number } }
+  | { setMuted: { muted: boolean } }
+  | { setEq: { enabled: boolean; gains: number[] } }
+  | { setCrossfade: { seconds: number } }
+  | { setOutputDevice: { deviceId: string | null } }
+  | { prefetch: { url: string; protocol: StreamInfo["protocol"] } };
+
+type NativeAudioEvent =
+  | "loading"
+  | "playing"
+  | "paused"
+  | "stopped"
+  | "ended"
+  | { time: { positionSec: number } }
+  | { duration: { durationSec: number } }
+  | { error: { code: ErrorCode; message: string } }
+  | { snippetDetected: { trackId: number } }
+  | { advanced: { trackId: number } }
+  | { fftFrame: { bands: number[] } }
+  | { remoteAction: unknown };
+
+const NATIVE_FFT_SIZE = 1024;
+const NATIVE_FFT_BINS = NATIVE_FFT_SIZE / 2;
+const NATIVE_SAMPLE_RATE = 48_000;
+const nativeFftBins = new Uint8Array(NATIVE_FFT_BINS);
+let nativeBandMap: Int16Array | null = null;
+let nativeBandCount = 0;
+
+function ensureNativeBandMap(bandCount: number): Int16Array {
+  if (nativeBandMap && nativeBandCount === bandCount) return nativeBandMap;
+  const map = new Int16Array(NATIVE_FFT_BINS);
+  const hzPerBin = NATIVE_SAMPLE_RATE / NATIVE_FFT_SIZE;
+  const minHz = 40;
+  const maxHz = 14_000;
+  const logRatio = Math.log(maxHz / minHz);
+  for (let bin = 0; bin < NATIVE_FFT_BINS; bin++) {
+    const hz = Math.max(minHz, Math.min(maxHz, bin * hzPerBin));
+    const t = Math.log(hz / minHz) / logRatio;
+    map[bin] = Math.max(0, Math.min(bandCount - 1, Math.floor(t * bandCount)));
+  }
+  nativeBandMap = map;
+  nativeBandCount = bandCount;
+  return map;
+}
+
+function updateNativeFft(bands: number[]) {
+  if (!bands.length) {
+    nativeFftBins.fill(0);
+    return;
+  }
+  const map = ensureNativeBandMap(bands.length);
+  for (let i = 0; i < NATIVE_FFT_BINS; i++) {
+    const raw = bands[map[i]!] ?? 0;
+    nativeFftBins[i] = Math.max(0, Math.min(255, Math.round(raw)));
+  }
+}
+
+/** Read-only AnalyserNode shim backed by FFT frames streamed from the Rust audio backend. */
+const nativeAnalyser = {
+  fftSize: NATIVE_FFT_SIZE,
+  frequencyBinCount: NATIVE_FFT_BINS,
+  smoothingTimeConstant: 0.3,
+  context: { sampleRate: NATIVE_SAMPLE_RATE },
+  getByteFrequencyData(target: Uint8Array<ArrayBufferLike>) {
+    const len = Math.min(target.length, nativeFftBins.length);
+    for (let i = 0; i < len; i++) target[i] = nativeFftBins[i]!;
+  },
+} as unknown as AnalyserNode;
+
+let nativeTrack: Track | null = null;
+let nativeStreamId = 0;
+let nativeGen = 0;
+let nativeTime = 0;
+let nativeDuration = 0;
+let nativePaused = true;
+let nativeOffEvent: (() => void) | null = null;
+let nativePrefetchSentId = 0;
+
+function sendNativeCommand(cmd: NativeAudioCommand): Promise<void> {
+  return invokeRaw<void>("audio:command", cmd).catch(() => undefined);
+}
+
+function handleNativeEvent(ev: NativeAudioEvent) {
+  if (typeof ev === "string") {
+    switch (ev) {
+      case "loading":
+        events?.loading();
+        break;
+      case "playing":
+        nativePaused = false;
+        events?.playing();
+        break;
+      case "paused":
+        nativePaused = true;
+        events?.paused();
+        break;
+      case "stopped":
+        nativePaused = true;
+        nativeFftBins.fill(0);
+        break;
+      case "ended":
+        nativePaused = true;
+        events?.ended();
+        break;
+    }
+    return;
+  }
+  if ("time" in ev) {
+    if (Number.isFinite(ev.time.positionSec)) {
+      nativeTime = ev.time.positionSec;
+      events?.time(nativeTime);
+      maybeNativePrefetch();
+    }
+    return;
+  }
+  if ("duration" in ev) {
+    if (Number.isFinite(ev.duration.durationSec)) {
+      nativeDuration = ev.duration.durationSec;
+      events?.duration(nativeDuration);
+    }
+    return;
+  }
+  if ("error" in ev) {
+    events?.error(ev.error.code);
+    return;
+  }
+  if ("snippetDetected" in ev) {
+    if (nativeTrack && nativeTrack.id === ev.snippetDetected.trackId && nativeStreamId === nativeTrack.id && nativeTrack.playability === "ok") {
+      events?.snippet(nativeTrack);
+    }
+    return;
+  }
+  if ("advanced" in ev) {
+    const next = events?.peekNext();
+    if (next && next.track.id === ev.advanced.trackId) {
+      nativeTrack = next.track;
+      nativeStreamId = next.streamId;
+      nativeTime = 0;
+      nativePrefetchSentId = 0;
+      events?.advanced(next.track);
+    }
+    return;
+  }
+  if ("fftFrame" in ev) {
+    updateNativeFft(ev.fftFrame.bands);
+  }
+}
+
+function ensureNativeListener() {
+  if (nativeOffEvent) return;
+  nativeOffEvent = onRaw<NativeAudioEvent>("audio:event", handleNativeEvent);
+}
+
+function maybeNativePrefetch() {
+  if (nativePaused) return;
+  const remaining = nativeDuration - nativeTime;
+  if (!Number.isFinite(nativeDuration) || !Number.isFinite(remaining)) return;
+  if (!(nativeDuration > 20 && remaining <= Math.max(15, crossfade + 5) && remaining > crossfade + 1)) return;
+  const next = events?.peekNext();
+  if (!next) return;
+  const id = next.streamId;
+  if (prefetchingId === id || nativePrefetchSentId === id) return;
+  if (prefetched && prefetched.streamId === id && Date.now() - prefetched.at < PREFETCH_TTL) {
+    nativePrefetchSentId = id;
+    void sendNativeCommand({ prefetch: { url: prefetched.info.url, protocol: prefetched.info.protocol } });
+    return;
+  }
+  const gen = ++prefetchGen;
+  prefetchingId = id;
+  prefetchPromise = call("data:stream", id)
+    .then((info) => {
+      if (gen !== prefetchGen) return;
+      prefetched = { streamId: id, info, at: Date.now() };
+      nativePrefetchSentId = id;
+      return sendNativeCommand({ prefetch: { url: info.url, protocol: info.protocol } });
+    })
+    .catch(() => {
+      /* prefetching is best-effort; load fetches normally if it fails */
+    })
+    .finally(() => {
+      if (gen === prefetchGen) {
+        prefetchingId = 0;
+        prefetchPromise = null;
+      }
+    });
+}
+
 // ---- stream prefetching -------------------------------------------------------------------------------------------
 
 const PREFETCH_TTL = 90_000;
@@ -359,15 +571,62 @@ function maybeCrossfade() {
 
 // ---- public -------------------------------------------------------------------------------------------------------
 
-export const currentTime = () => active.audio.currentTime;
+export const currentTime = () => (isTauri() ? nativeTime : active.audio.currentTime);
 /** whose stream the current deck plays (the track's own id, or a substitute upload's) */
-export const activeStreamId = () => active.streamId;
+export const activeStreamId = () => (isTauri() ? nativeStreamId : active.streamId);
 
 export function bindEngine(handlers: EngineEvents) {
   events = handlers;
+  if (isTauri()) ensureNativeListener();
 }
 
 export async function load(track: Track, opts: { autoplay: boolean; startAt?: number; streamId?: number }) {
+  if (isTauri()) {
+    ensureNativeListener();
+    const gen = ++nativeGen;
+    const targetStreamId = opts.streamId ?? track.id;
+    nativeTrack = track;
+    nativeStreamId = targetStreamId;
+    nativeTime = Math.max(0, opts.startAt ?? 0);
+    nativeDuration = Number.isFinite(track.durationMs) ? track.durationMs / 1000 : 0;
+    nativePaused = !opts.autoplay;
+    nativePrefetchSentId = 0;
+    if (prefetched?.streamId !== targetStreamId && prefetchingId !== targetStreamId) clearPrefetch();
+    events?.loading();
+    try {
+      let info = consumePrefetched(targetStreamId);
+      if (!info && prefetchingId === targetStreamId && prefetchPromise) {
+        await prefetchPromise;
+        if (gen !== nativeGen) return;
+        info = consumePrefetched(targetStreamId);
+      }
+      if (!info) info = await call("data:stream", targetStreamId);
+      if (gen !== nativeGen) return;
+      await invokeRaw<void>("audio:command", {
+        load: {
+          url: info.url,
+          protocol: info.protocol,
+          startAtSec: opts.startAt ?? 0,
+          autoplay: opts.autoplay,
+          meta: {
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            artworkUrl: track.artworkUrl ?? null,
+            durationMs: Math.max(0, Math.round(track.durationMs)),
+          },
+        },
+      } satisfies NativeAudioCommand);
+      if (info.snipped && targetStreamId === track.id && track.playability === "ok") events?.snippet(track);
+      if (!opts.autoplay) events?.paused();
+    } catch (err) {
+      if (gen === nativeGen) {
+        nativePaused = true;
+        events?.error(errorCode(err));
+      }
+    }
+    return;
+  }
   endFade();
   preparing = false;
   other().stop();
@@ -381,24 +640,51 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
 }
 
 export function stop() {
+  if (isTauri()) {
+    nativeGen++;
+    nativeTrack = null;
+    nativeStreamId = 0;
+    nativeTime = 0;
+    nativeDuration = 0;
+    nativePaused = true;
+    nativePrefetchSentId = 0;
+    nativeFftBins.fill(0);
+    clearPrefetch();
+    void sendNativeCommand("stop");
+    return;
+  }
   endFade();
   clearPrefetch();
   decks.forEach((d) => d.stop());
 }
 
 export function play() {
+  if (isTauri()) {
+    if (!nativeTrack) return;
+    void sendNativeCommand("play");
+    return;
+  }
   if (!active.track) return;
   void ctx?.resume();
   void active.audio.play().catch(() => events?.paused());
 }
 
 export function pause() {
+  if (isTauri()) {
+    void sendNativeCommand("pause");
+    return;
+  }
   endFade();
   active.audio.pause();
 }
 
 export function seek(seconds: number) {
   if (!Number.isFinite(seconds)) return;
+  if (isTauri()) {
+    nativeTime = Math.max(0, seconds);
+    void sendNativeCommand({ seek: { positionSec: nativeTime } });
+    return;
+  }
   endFade();
   active.audio.currentTime = Math.max(0, seconds);
 }
@@ -407,6 +693,7 @@ export function seek(seconds: number) {
  * A touch faster or slower (a listening room catching up with the others), the pitch kept; a new track starts at 1.
  */
 export function setRate(rate: number) {
+  if (isTauri()) return;
   const r = Math.max(0.9, Math.min(1.1, rate));
   for (const d of decks) {
     d.audio.preservesPitch = true;
@@ -418,16 +705,30 @@ export function setRate(rate: number) {
 export function setVolume(v: number, m: boolean) {
   volume = Math.max(0, Math.min(1, v));
   muted = m;
+  if (isTauri()) {
+    // Rust DSP applies the quadratic volume curve internally, so pass the linear 0..1 slider value.
+    void sendNativeCommand({ setVolume: { volume } });
+    void sendNativeCommand({ setMuted: { muted } });
+    return;
+  }
   decks.forEach((d) => d.applyLevel());
 }
 
 export function setCrossfade(seconds: number) {
   crossfade = Math.max(0, Math.min(12, seconds));
+  if (isTauri()) {
+    void sendNativeCommand({ setCrossfade: { seconds: crossfade } });
+  }
 }
 
 /** The equalizer: the Web Audio chain is built the first time it's switched on (and stays for the session). */
 export function setEq(next: { enabled: boolean; gains: number[] }) {
   eq = next;
+  if (isTauri()) {
+    const gains = Array.from({ length: EQ_BANDS.length }, (_, i) => next.gains[i] ?? 0);
+    void sendNativeCommand({ setEq: { enabled: next.enabled, gains } });
+    return;
+  }
   if (eq.enabled) graph();
   applyEq();
 }
@@ -439,6 +740,10 @@ let analyserNode: AnalyserNode | null = null;
  * Web Audio chain if it isn't there yet (as switching the equalizer on does).
  */
 export function analyser(): AnalyserNode {
+  if (isTauri()) {
+    ensureNativeListener();
+    return nativeAnalyser;
+  }
   const c = graph();
   if (!analyserNode) {
     analyserNode = c.createAnalyser();
@@ -456,6 +761,10 @@ export async function setOutput(id: string) {
   // helper, ~60 MB) even for ""
   if (id === sinkId) return;
   sinkId = id;
+  if (isTauri()) {
+    await sendNativeCommand({ setOutputDevice: { deviceId: id || null } });
+    return;
+  }
   await applySink();
 }
 

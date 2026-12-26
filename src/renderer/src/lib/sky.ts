@@ -1,5 +1,96 @@
-import type { EventMap, InvokeChannel, InvokeMap } from "@shared/ipc";
+import type { EventMap, InvokeChannel, InvokeMap, Result } from "@shared/ipc";
+import { isTauri } from "@shared/platform";
 import type { ErrorCode } from "@shared/types";
+
+interface TauriInternals {
+  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  transformCallback?<T = unknown>(callback: (response: T) => void, once?: boolean): number;
+  unregisterCallback?(id: number): void;
+}
+
+interface TauriEventEnvelope<T> {
+  event: string;
+  id: number;
+  payload: T;
+}
+
+interface SkyEventPayload {
+  channel: string;
+  payload: unknown;
+}
+
+function getTauriInternals(): TauriInternals | null {
+  if (!isTauri()) return null;
+  const candidate = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  return candidate && typeof candidate.invoke === "function" ? candidate : null;
+}
+
+function hasElectronSky(): boolean {
+  return typeof window !== "undefined" && typeof window.sky?.invoke === "function";
+}
+
+function isResultEnvelope<T>(value: unknown): value is Result<T> {
+  return typeof value === "object" && value !== null && "ok" in value && typeof (value as { ok?: unknown }).ok === "boolean";
+}
+
+function unwrapResult<T>(value: unknown): T {
+  if (isResultEnvelope<T>(value)) {
+    if (value.ok) return value.data;
+    throw new SkyError(value.error.code, value.error.message);
+  }
+  return value as T;
+}
+
+function toSkyError(err: unknown): SkyError {
+  if (err instanceof SkyError) return err;
+  if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
+    const code = String((err as { code: unknown }).code) as ErrorCode;
+    const message = String((err as { message: unknown }).message);
+    return new SkyError(code, message);
+  }
+  return new SkyError("unknown", err instanceof Error ? err.message : String(err));
+}
+
+function listenTauriEvent<T>(eventName: string, listener: (payload: T) => void): () => void {
+  const tauri = getTauriInternals();
+  if (!tauri || typeof tauri.transformCallback !== "function") return () => undefined;
+
+  let disposed = false;
+  let eventId: number | null = null;
+  const callbackId = tauri.transformCallback<TauriEventEnvelope<T>>((msg) => {
+    if (disposed) return;
+    listener(msg.payload);
+  });
+
+  void tauri
+    .invoke<number>("plugin:event|listen", {
+      event: eventName,
+      target: { kind: "Any" },
+      handler: callbackId,
+    })
+    .then((id) => {
+      if (disposed) {
+        void tauri.invoke("plugin:event|unlisten", { event: eventName, eventId: id }).catch(() => undefined);
+        tauri.unregisterCallback?.(callbackId);
+        return;
+      }
+      eventId = id;
+    })
+    .catch(() => {
+      tauri.unregisterCallback?.(callbackId);
+    });
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (eventId !== null) {
+      const id = eventId;
+      eventId = null;
+      void tauri.invoke("plugin:event|unlisten", { event: eventName, eventId: id }).catch(() => undefined);
+    }
+    tauri.unregisterCallback?.(callbackId);
+  };
+}
 
 /** A failure from main, with the code the UI turns into a readable message. */
 export class SkyError extends Error {
@@ -12,15 +103,69 @@ export class SkyError extends Error {
   }
 }
 
-/** Calls main; resolves with the data or throws SkyError. */
+/** Calls main (Electron IPC or Tauri v2 `sky_invoke`); resolves with the data or throws SkyError. */
 export async function call<K extends InvokeChannel>(channel: K, ...args: Parameters<InvokeMap[K]>): Promise<ReturnType<InvokeMap[K]>> {
-  const res = await window.sky.invoke(channel, ...args);
-  if (res.ok) return res.data;
-  throw new SkyError(res.error.code, res.error.message);
+  if (hasElectronSky()) {
+    const res = await window.sky.invoke(channel, ...args);
+    if (res.ok) return res.data;
+    throw new SkyError(res.error.code, res.error.message);
+  }
+  const tauri = getTauriInternals();
+  if (tauri) {
+    try {
+      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args });
+      return unwrapResult<ReturnType<InvokeMap[K]>>(res);
+    } catch (err) {
+      throw toSkyError(err);
+    }
+  }
+  throw new SkyError("unknown", `Bridge unavailable for ${channel}`);
 }
 
-export function on<K extends keyof EventMap>(channel: K, listener: (payload: EventMap[K]) => void) {
-  return window.sky.on(channel, listener);
+/**
+ * Invokes an untyped or Rust-only IPC channel (such as `"audio:command"`,
+ * `"update:installNow"`, or `"app:capabilities"`) without loosening `InvokeMap`.
+ */
+export async function invokeRaw<T>(channel: string, ...args: unknown[]): Promise<T> {
+  if (hasElectronSky()) {
+    const invoke = window.sky.invoke as unknown as (ch: string, ...rest: unknown[]) => Promise<Result<T>>;
+    const res = await invoke(channel, ...args);
+    if (res.ok) return res.data;
+    throw new SkyError(res.error.code, res.error.message);
+  }
+  const tauri = getTauriInternals();
+  if (tauri) {
+    try {
+      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args });
+      return unwrapResult<T>(res);
+    } catch (err) {
+      throw toSkyError(err);
+    }
+  }
+  throw new SkyError("unknown", `Bridge unavailable for ${channel}`);
+}
+
+/** Subscribes to a typed backend event channel on Electron or Tauri v2 (`sky_event`). */
+export function on<K extends keyof EventMap>(channel: K, listener: (payload: EventMap[K]) => void): () => void {
+  if (hasElectronSky()) {
+    return window.sky.on(channel, listener);
+  }
+  if (isTauri()) {
+    return listenTauriEvent<SkyEventPayload>("sky_event", (evt) => {
+      if (evt && evt.channel === channel) {
+        listener(evt.payload as EventMap[K]);
+      }
+    });
+  }
+  return () => undefined;
+}
+
+/** Subscribes to a raw Tauri event name (such as `"audio:event"`). */
+export function onRaw<T = unknown>(eventName: string, listener: (payload: T) => void): () => void {
+  if (isTauri()) {
+    return listenTauriEvent<T>(eventName, listener);
+  }
+  return () => undefined;
 }
 
 export const errorCode = (err: unknown): ErrorCode => (err instanceof SkyError ? err.code : "unknown");

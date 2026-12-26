@@ -1,0 +1,18 @@
+[package]
+name = "uniplayer-queue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure queue state machine, Autopilot RRF ranker, balanced artist-spaced shuffle, track filters, and formatting helpers."
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+serde = { workspace = true }
+regex = { workspace = true }
+rand = { workspace = true }
+unicode-normalization = { workspace = true }
+
+[lints]
+workspace = true

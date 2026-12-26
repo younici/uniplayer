@@ -1,0 +1,17 @@
+[package]
+name = "uniplayer-match"
+description = "Track matching by text normalization, version detection, and waveform similarity."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+serde = { workspace = true }
+aho-corasick = { workspace = true }
+unicode-normalization = { workspace = true }
+regex = { workspace = true }

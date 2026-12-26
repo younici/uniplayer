@@ -1,0 +1,23 @@
+//! Pure playback queue management, Autopilot ranking, balanced shuffling, and track filtering.
+
+pub mod autopilot;
+pub mod filter;
+pub mod queue;
+pub mod smart_shuffle;
+
+pub use autopilot::{
+    AUTOPILOT_REJECTED_TTL_MS, RankAutopilotOptions, WeightedAutopilotSeedOptions, WeightedSeed,
+    active_rejected_ids, is_altered_version, is_non_music_noise, normalize_track_key,
+    pick_autopilot_seeds, pick_weighted_autopilot_seeds, primary_artist_key,
+    primary_artist_key_parts, rank_autopilot_candidates, rank_autopilot_candidates_with,
+};
+pub use filter::{
+    QUALITY_ACTIVE_BATCH, QUALITY_ACTIVE_TAIL_MS, QUALITY_DROP_SHARE, QUALITY_HITCH_MS,
+    QUALITY_HITCHES, QUALITY_IDLE_WINDOW_MS, QUALITY_MAX_LEVEL, QUALITY_MIN_FPS, QUALITY_SETTLE_MS,
+    QUALITY_STEP_SCORE, QualityGovernor, filter_visible_tracks, format_count, format_time,
+    format_time_secs, is_track_hidden, resolve_quality_level, short_version,
+};
+pub use queue::QueueState;
+pub use smart_shuffle::{
+    artist_key, artist_key_parts, balanced_shuffle, balanced_shuffle_with_recent, space_batch,
+};

@@ -4,6 +4,17 @@ members = [
     "crates/uniplayer-types",
     "crates/uniplayer-store",
     "crates/uniplayer-core",
+    "crates/uniplayer-match",
+    "crates/uniplayer-queue",
+    "crates/uniplayer-net",
+    "crates/uniplayer-sc",
+    "crates/uniplayer-audio",
+    "crates/uniplayer-sync",
+    "crates/uniplayer-social",
+    "crates/uniplayer-library",
+    "crates/uniplayer-lyrics",
+    "crates/uniplayer-import",
+    "crates/uniplayer-runtime",
 ]
 
 [workspace.package]
@@ -17,10 +28,32 @@ rust-version = "1.85"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["fs", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
 async-trait = "0.1"
 tracing = "0.1"
 tempfile = "3"
+aho-corasick = "1"
+unicode-normalization = "0.1"
+regex = "1"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "stream", "socks"] }
+rand = "0.9"
+symphonia = { version = "0.5", features = ["aac", "mp3", "isomp4", "ogg", "vorbis", "flac", "pcm", "wav"] }
+cpal = "0.15"
+rustfft = "6"
+argon2 = "0.5"
+aes-gcm = "0.10"
+flate2 = "1"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+lofty = "0.22"
+walkdir = "2"
+roxmltree = "0.20"
+futures-util = "0.3"
+bytes = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

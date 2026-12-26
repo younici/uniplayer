@@ -1,0 +1,150 @@
+package com.younici.uniplayer.media
+
+import android.content.Intent
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+
+/**
+ * Foreground MediaSessionService owning the single ExoPlayer instance on Android.
+ *
+ * Handles audio focus, Bluetooth/headphone unplug pause (`setHandleAudioBecomingNoisy`),
+ * lockscreen/notification metadata, HLS and progressive playback, and screen-off continuity.
+ */
+@OptIn(UnstableApi::class)
+class UniPlayerMediaService : MediaSessionService() {
+
+    private var player: ExoPlayer? = null
+    private var mediaSession: MediaSession? = null
+
+    override fun onCreate() {
+        super.onCreate()
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.CONTENT_TYPE_MUSIC)
+            .build()
+
+        val exoPlayer = ExoPlayer.Builder(this)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val (code, message) = classifyPlaybackError(error)
+                errorListener?.invoke(code, message)
+            }
+        })
+
+        // Route hardware/lockscreen skip buttons back to Rust's queue controller rather than
+        // letting ExoPlayer attempt to advance inside a single-item playlist.
+        val forwardingPlayer = object : ForwardingPlayer(exoPlayer) {
+            override fun getAvailableCommands(): Player.Commands {
+                return super.getAvailableCommands()
+                    .buildUpon()
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean {
+                return when (command) {
+                    Player.COMMAND_SEEK_TO_NEXT,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
+                    else -> super.isCommandAvailable(command)
+                }
+            }
+
+            override fun seekToNext() {
+                remoteActionListener?.invoke("next")
+            }
+
+            override fun seekToNextMediaItem() {
+                remoteActionListener?.invoke("next")
+            }
+
+            override fun seekToPrevious() {
+                remoteActionListener?.invoke("previous")
+            }
+
+            override fun seekToPreviousMediaItem() {
+                remoteActionListener?.invoke("previous")
+            }
+        }
+
+        player = exoPlayer
+        mediaSession = MediaSession.Builder(this, forwardingPlayer)
+            .setId("uniplayer-media-session")
+            .build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        return mediaSession
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val activePlayer = player
+        if (activePlayer == null || !activePlayer.playWhenReady || activePlayer.mediaItemCount == 0) {
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        mediaSession?.run {
+            player.release()
+            release()
+        }
+        mediaSession = null
+        player = null
+        super.onDestroy()
+    }
+
+    /**
+     * Maps ExoPlayer HTTP/network failures into UniPlayer `ErrorCode` snake_case strings so Rust
+     * can refresh expired signed stream URLs (401/403/410) or surface offline errors cleanly.
+     */
+    private fun classifyPlaybackError(error: PlaybackException): Pair<String, String> {
+        val cause = error.cause
+        if (cause is HttpDataSource.InvalidResponseCodeException) {
+            return when (cause.responseCode) {
+                401, 403 -> "unauthorized" to "Stream URL expired or rejected (HTTP ${cause.responseCode})"
+                404, 410 -> "unavailable" to "Stream URL no longer available (HTTP ${cause.responseCode})"
+                429 -> "rate_limited" to "Stream request rate-limited (HTTP 429)"
+                else -> "unknown" to "HTTP playback error (${cause.responseCode})"
+            }
+        }
+        if (cause is HttpDataSource.HttpDataSourceException) {
+            return "offline" to (error.message ?: "Network error during playback")
+        }
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "offline" to (error.message ?: "Network connection lost")
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                "unavailable" to (error.message ?: "Stream HTTP failure")
+            else -> "unknown" to (error.message ?: "Playback error (${error.errorCodeName})")
+        }
+    }
+
+    companion object {
+        @Volatile
+        var remoteActionListener: ((String) -> Unit)? = null
+
+        @Volatile
+        var errorListener: ((code: String, message: String) -> Unit)? = null
+    }
+}

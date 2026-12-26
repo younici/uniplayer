@@ -13,7 +13,9 @@ const EVERY = 6 * 3600 * 1000;
  * link to the release). Off in development.
  */
 let status: UpdateStatus = { state: "idle" };
+let autoInstall = false;
 let send: (s: UpdateStatus) => void = () => {};
+let beforeInstall: () => void = () => {};
 const portable = () => isPortableRelease();
 
 function setStatus(next: UpdateStatus) {
@@ -21,7 +23,13 @@ function setStatus(next: UpdateStatus) {
   send(status);
 }
 
-export function initUpdater(win: () => BrowserWindow | null, enabled: () => boolean) {
+function quitAndInstallNow() {
+  beforeInstall();
+  autoUpdater.quitAndInstall(false, true);
+}
+
+export function initUpdater(win: () => BrowserWindow | null, enabled: () => boolean, onBeforeInstall: () => void = () => {}) {
+  beforeInstall = onBeforeInstall;
   send = (s) => {
     const w = win();
     if (w && !w.isDestroyed()) w.webContents.send("update:status", s);
@@ -38,8 +46,15 @@ export function initUpdater(win: () => BrowserWindow | null, enabled: () => bool
   autoUpdater.on("download-progress", (p) => {
     if (status.state === "available" || status.state === "downloading") setStatus({ state: "downloading", version: status.version, percent: Math.round(p.percent) });
   });
-  autoUpdater.on("update-downloaded", (info) => setStatus({ state: "ready", version: info.version }));
+  autoUpdater.on("update-downloaded", (info) => {
+    setStatus({ state: "ready", version: info.version });
+    if (autoInstall) {
+      autoInstall = false;
+      quitAndInstallNow();
+    }
+  });
   autoUpdater.on("error", (err) => {
+    autoInstall = false;
     // the first line only: electron-updater appends the response headers and a stack
     log("main", `update: ${err.message.split("\n")[0]}`);
     setStatus({ state: "error", message: err.message });
@@ -69,5 +84,21 @@ export function download() {
 }
 
 export function install() {
-  if (status.state === "ready") autoUpdater.quitAndInstall(false, true);
+  if (status.state === "ready") quitAndInstallNow();
+}
+
+/** One-click update: downloads if needed and restarts to install immediately when done. */
+export function installNow() {
+  if (status.state === "ready") {
+    quitAndInstallNow();
+    return;
+  }
+  if (status.state === "downloading") {
+    autoInstall = true;
+    return;
+  }
+  if (status.state === "available" && !portable()) {
+    autoInstall = true;
+    void autoUpdater.downloadUpdate();
+  }
 }

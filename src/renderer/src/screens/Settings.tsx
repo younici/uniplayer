@@ -26,6 +26,11 @@ import { useViewState } from "@/state/viewState";
 
 const RELEASES = "https://github.com/younici/uniplayer/releases/latest";
 
+function isAndroidPlatform(): boolean {
+  const p = (window as { sky?: { platform?: string } }).sky?.platform;
+  return p === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
+}
+
 function OutputDevice() {
   const t = useT();
   const value = useSettings((s) => s.prefs.outputDevice);
@@ -107,10 +112,10 @@ function Updates({ info }: { info: AppInfo | null }) {
       line = t.upNone;
       break;
     case "available":
-      line = t.upAvailable(update.version);
+      line = update.portable ? t.upAvailable(update.version) : `${t.upAvailable(update.version)} ${t.upAutoHint}`;
       break;
     case "downloading":
-      line = t.upDownloading(update.percent);
+      line = t.upDownloadingAuto(update.percent);
       break;
     case "ready":
       line = t.upReady(update.version);
@@ -121,12 +126,31 @@ function Updates({ info }: { info: AppInfo | null }) {
     default:
       line = "";
   }
+  const canInstall = (update.state === "available" && !update.portable) || update.state === "ready";
   return (
     <>
-      <Row label={t.versionLine(info ? shortVersion(info.version) : __APP_VERSION__)} hint={info && !info.packaged ? t.upDev : line}>
-        {update.state === "available" && !update.portable && <MarkerButton onClick={() => void call("update:download")}>{t.upDownload}</MarkerButton>}
-        {update.state === "ready" && <MarkerButton onClick={() => void call("update:install")}>{t.upRestart}</MarkerButton>}
-        {update.state !== "available" && update.state !== "ready" && update.state !== "downloading" && (
+      <Row
+        label={t.versionLine(info ? shortVersion(info.version) : __APP_VERSION__)}
+        hint={
+          info && !info.packaged ? (
+            t.upDev
+          ) : (
+            <>
+              {line}
+              {update.state === "downloading" && (
+                <div className="mt-2 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-white/10">
+                  <div className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-150" style={{ width: `${Math.max(2, Math.min(100, update.percent))}%` }} />
+                </div>
+              )}
+            </>
+          )
+        }
+      >
+        {canInstall && <MarkerButton onClick={() => void call("update:installNow")}>{t.upInstallNow}</MarkerButton>}
+        {update.state === "downloading" && (
+          <MarkerButton disabled>{`${Math.round(update.percent)}%`}</MarkerButton>
+        )}
+        {!canInstall && update.state !== "downloading" && (
           <PaperButton disabled={!info?.packaged || update.state === "checking"} onClick={() => void call("update:check").then((s) => useSystem.setState({ update: s }))}>
             {t.checkNow}
           </PaperButton>
@@ -300,13 +324,15 @@ function Diagnostics() {
 
 /** Settings. Everything is saved at once; main applies what it is responsible for (tray, autostart, shortcuts). */
 /** The settings in tabs, so nothing is far down a long page; the tab stays while the app runs. */
-type Tab = "playback" | "look" | "premium" | "app" | "hidden" | "network" | "account";
+type Tab = "playback" | "ai" | "look" | "premium" | "app" | "hidden" | "network" | "account";
 
 export default function Settings() {
   const t = useT();
+  const android = isAndroidPlatform();
   const [tab, setTab] = useViewState<Tab>("settings:tab", "playback");
   const tabs: [Tab, string][] = [
     ["playback", t.secPlayback],
+    ["ai", t.secAiLyrics],
     ["look", t.secAppearance],
     ["premium", t.secPremium],
     ["app", t.settingsApp],
@@ -396,14 +422,13 @@ export default function Settings() {
             </Row>
           </Section>
 
-          <LyricsSync />
-
           <Section title={t.secSound}>
             <Equalizer />
             <OutputDevice />
           </Section>
         </>
       )}
+      {tab === "ai" && <LyricsSync />}
       {tab === "look" && (
         <>
           <Appearance />
@@ -427,70 +452,82 @@ export default function Settings() {
               />
             </Row>
           </Section>
-          <Section title={t.secMemory}>
-            <Row label={t.memorySaver} hint={info && info.memorySaver !== prefs.memorySaver ? t.memorySaverRestart : t.memorySaverHint}>
-              {info && info.memorySaver !== prefs.memorySaver && <PaperButton onClick={() => void call("app:relaunch")}>{t.restartNow}</PaperButton>}
-              <Toggle on={prefs.memorySaver} onChange={(v) => setPref("memorySaver", v)} label={t.memorySaver} />
-            </Row>
-          </Section>
+          {!android && (
+            <Section title={t.secMemory}>
+              <Row label={t.memorySaver} hint={info && info.memorySaver !== prefs.memorySaver ? t.memorySaverRestart : t.memorySaverHint}>
+                {info && info.memorySaver !== prefs.memorySaver && <PaperButton onClick={() => void call("app:relaunch")}>{t.restartNow}</PaperButton>}
+                <Toggle on={prefs.memorySaver} onChange={(v) => setPref("memorySaver", v)} label={t.memorySaver} />
+              </Row>
+            </Section>
+          )}
           <Section title={t.secWindow}>
-            <Row label={t.closeButton} hint={t.closeHint}>
-              <Choice
-                label={t.closeButton}
-                value={prefs.closeToTray ? "tray" : "quit"}
-                options={[
-                  ["tray", t.closeToTray],
-                  ["quit", t.closeQuits],
-                ]}
-                onChange={(v) => setPref("closeToTray", v === "tray")}
-              />
-            </Row>
-            <Row label={t.startWithWindows} hint={autostartOk ? undefined : t.autostartUnavailable}>
-              <Toggle on={prefs.startWithWindows} disabled={!autostartOk} onChange={(v) => setPref("startWithWindows", v)} label={t.startWithWindows} />
-            </Row>
-            <Row label={t.startMinimized}>
-              <Toggle on={prefs.startMinimized} disabled={!prefs.startWithWindows} onChange={(v) => setPref("startMinimized", v)} label={t.startMinimized} />
-            </Row>
+            {!android && (
+              <>
+                <Row label={t.closeButton} hint={t.closeHint}>
+                  <Choice
+                    label={t.closeButton}
+                    value={prefs.closeToTray ? "tray" : "quit"}
+                    options={[
+                      ["tray", t.closeToTray],
+                      ["quit", t.closeQuits],
+                    ]}
+                    onChange={(v) => setPref("closeToTray", v === "tray")}
+                  />
+                </Row>
+                <Row label={t.startWithWindows} hint={autostartOk ? undefined : t.autostartUnavailable}>
+                  <Toggle on={prefs.startWithWindows} disabled={!autostartOk} onChange={(v) => setPref("startWithWindows", v)} label={t.startWithWindows} />
+                </Row>
+                <Row label={t.startMinimized}>
+                  <Toggle on={prefs.startMinimized} disabled={!prefs.startWithWindows} onChange={(v) => setPref("startMinimized", v)} label={t.startMinimized} />
+                </Row>
+              </>
+            )}
             <Row label={t.notifications} hint={t.notificationsHint}>
               <Toggle on={prefs.notifications} onChange={(v) => setPref("notifications", v)} label={t.notifications} />
             </Row>
-            <Row label={t.trackPopup} hint={t.trackPopupHint}>
-              <Toggle on={prefs.trackPopup} onChange={(v) => setPref("trackPopup", v)} label={t.trackPopup} />
-            </Row>
-            <Row label={t.discordPresence} hint={t.discordPresenceHint}>
-              <Toggle on={prefs.discordPresence} onChange={(v) => setPref("discordPresence", v)} label={t.discordPresence} />
-            </Row>
-            <Row label={t.popupCorner}>
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <Choice
-                  value={prefs.popupCorner}
-                  label={t.popupCorner}
-                  onChange={(v) => setPref("popupCorner", v)}
-                  options={[
-                    ["bottom-right", t.cornerBottomRight],
-                    ["top-right", t.cornerTopRight],
-                    ["bottom-left", t.cornerBottomLeft],
-                    ["top-left", t.cornerTopLeft],
-                  ]}
-                />
-                <PaperButton onClick={() => void call("popup:preview")}>{t.showPopup}</PaperButton>
-              </div>
-            </Row>
+            {!android && (
+              <>
+                <Row label={t.trackPopup} hint={t.trackPopupHint}>
+                  <Toggle on={prefs.trackPopup} onChange={(v) => setPref("trackPopup", v)} label={t.trackPopup} />
+                </Row>
+                <Row label={t.discordPresence} hint={t.discordPresenceHint}>
+                  <Toggle on={prefs.discordPresence} onChange={(v) => setPref("discordPresence", v)} label={t.discordPresence} />
+                </Row>
+                <Row label={t.popupCorner}>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Choice
+                      value={prefs.popupCorner}
+                      label={t.popupCorner}
+                      onChange={(v) => setPref("popupCorner", v)}
+                      options={[
+                        ["bottom-right", t.cornerBottomRight],
+                        ["top-right", t.cornerTopRight],
+                        ["bottom-left", t.cornerBottomLeft],
+                        ["top-left", t.cornerTopLeft],
+                      ]}
+                    />
+                    <PaperButton onClick={() => void call("popup:preview")}>{t.showPopup}</PaperButton>
+                  </div>
+                </Row>
+              </>
+            )}
           </Section>
 
-          <Section title={t.secHotkeys}>
-            <p className="px-3 pb-1 text-sm text-muted">{t.hkHint}</p>
-            {hotkeyRows.map(([action, label]) => (
-              <Row key={action} label={label}>
-                <HotkeyRecorder label={label} value={prefs.hotkeys[action]} taken={failed.includes(action)} onChange={(accel) => setPref("hotkeys", { ...prefs.hotkeys, [action]: accel })} />
-              </Row>
-            ))}
-            <div className="px-3 pt-1">
-              <button type="button" onClick={() => setPref("hotkeys", PREFS_DEFAULTS.hotkeys)} className="font-type text-xs text-muted underline-offset-2 hover:text-text hover:underline">
-                {t.hkReset}
-              </button>
-            </div>
-          </Section>
+          {!android && (
+            <Section title={t.secHotkeys}>
+              <p className="px-3 pb-1 text-sm text-muted">{t.hkHint}</p>
+              {hotkeyRows.map(([action, label]) => (
+                <Row key={action} label={label}>
+                  <HotkeyRecorder label={label} value={prefs.hotkeys[action]} taken={failed.includes(action)} onChange={(accel) => setPref("hotkeys", { ...prefs.hotkeys, [action]: accel })} />
+                </Row>
+              ))}
+              <div className="px-3 pt-1">
+                <button type="button" onClick={() => setPref("hotkeys", PREFS_DEFAULTS.hotkeys)} className="font-type text-xs text-muted underline-offset-2 hover:text-text hover:underline">
+                  {t.hkReset}
+                </button>
+              </div>
+            </Section>
+          )}
 
           <Section title={t.secUpdates}>
             <Updates info={info} />

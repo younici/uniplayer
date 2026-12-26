@@ -5,14 +5,26 @@ import { useLyricsSync } from "@/lib/lyricsSync";
 import { call } from "@/lib/sky";
 import { useSettings } from "@/state/settings";
 
-/** Settings → Lyrics: matching plain words to the song on this computer, and the model it needs. */
+function isAndroidPlatform(): boolean {
+  const p = (window as { sky?: { platform?: string } }).sky?.platform;
+  return p === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
+}
+
+/** Settings → AI voice-to-text: master toggle for local Whisper speech-to-text lyrics sync and model management. */
 export default function LyricsSync() {
   const t = useT();
+  const android = isAndroidPlatform();
   const on = useSettings((s) => s.prefs.autoSyncLyrics);
   const setPref = useSettings((s) => s.setPref);
   const status = useLyricsSync((s) => s.status);
   const accurate = useSettings((s) => s.prefs.accurateSync);
   const download = () => void call("lyricsSync:download").then((s) => useLyricsSync.setState({ status: s }));
+  const remove = () => void call("lyricsSync:deleteModel").then((s) => useLyricsSync.setState({ status: s }));
+
+  const turnOff = () => {
+    setPref("autoSyncLyrics", false);
+    if (accurate) setPref("accurateSync", false);
+  };
 
   const state =
     status?.model === "downloading" ? (
@@ -29,26 +41,37 @@ export default function LyricsSync() {
     ) : null;
 
   return (
-    <Section title={t.secLyrics}>
+    <Section title={t.aiLyricsTitle}>
+      <p className="px-3 pb-1 text-sm text-muted">{android ? t.aiLyricsDesktopOnly : t.aiLyricsDesc}</p>
       <Row
-        label={t.autoSync}
+        label={t.aiLyricsEnabled}
         hint={
-          <>
-            {t.autoSyncHint(status?.sizeMb ?? 77)}
-            {on && state && <span className="mt-1 block text-text/80">{state}</span>}
-          </>
+          android ? (
+            t.aiLyricsDesktopOnly
+          ) : (
+            <>
+              {on ? t.autoSyncHint(status?.sizeMb ?? 77) : t.aiLyricsDisabledState}
+              {on && state && <span className="mt-1 block text-text/80">{state}</span>}
+            </>
+          )
         }
       >
         <Toggle
-          on={on}
-          label={t.autoSync}
+          on={!android && on}
+          disabled={android}
+          label={t.aiLyricsEnabled}
           onChange={(v) => {
-            setPref("autoSyncLyrics", v);
-            if (v && status?.model !== "ready") download();
+            if (android) return;
+            if (v) {
+              setPref("autoSyncLyrics", true);
+              if (status?.model !== "ready") download();
+            } else {
+              turnOff();
+            }
           }}
         />
       </Row>
-      {on && (
+      {!android && on && (
         <Row label={t.accurateSync} hint={t.accurateSyncHint}>
           <Toggle
             on={accurate}
@@ -61,9 +84,9 @@ export default function LyricsSync() {
           />
         </Row>
       )}
-      {!on && status?.model === "ready" && (
-        <Row label={t.syncRemove}>
-          <PaperButton onClick={() => void call("lyricsSync:deleteModel").then((s) => useLyricsSync.setState({ status: s }))}>{t.syncRemove}</PaperButton>
+      {status?.model === "ready" && (
+        <Row label={t.syncRemove} hint={on ? undefined : t.syncReady}>
+          <PaperButton onClick={remove}>{t.syncRemove}</PaperButton>
         </Row>
       )}
     </Section>

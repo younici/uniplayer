@@ -38,26 +38,28 @@ jobs:
       - name: Run workspace tests (default features)
         run: cargo test --manifest-path rust/Cargo.toml --workspace
 
-      - name: Run workspace tests (desktop-whisper feature)
-        run: cargo test --manifest-path rust/Cargo.toml --workspace --features uniplayer-core/desktop-whisper
+      - name: Run workspace tests (desktop features)
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --features uniplayer-runtime/desktop-whisper
 
-      - name: Verify uniplayer-core isolation (no tauri, no default ort)
+      - name: Verify uniplayer-core and uniplayer-runtime isolation (no tauri, no default ort)
         shell: bash
         run: |
           set -euo pipefail
-          default_tree="$(cargo tree --manifest-path rust/Cargo.toml -p uniplayer-core --prefix none)"
-          if echo "$default_tree" | grep -Eq '^(tauri|ort)([[:space:]-]|$)'; then
-            echo "ERROR: uniplayer-core (default features) must not depend on tauri or ort!"
-            echo "$default_tree" | grep -E '^(tauri|ort)([[:space:]-]|$)'
-            exit 1
-          fi
-          all_tree="$(cargo tree --manifest-path rust/Cargo.toml -p uniplayer-core --all-features --prefix none)"
-          if echo "$all_tree" | grep -Eq '^tauri([[:space:]-]|$)'; then
-            echo "ERROR: uniplayer-core (--all-features) must never depend on tauri!"
-            echo "$all_tree" | grep -E '^tauri([[:space:]-]|$)'
-            exit 1
-          fi
-          echo "OK: uniplayer-core has no tauri dependency and no default ort dependency."
+          for pkg in uniplayer-core uniplayer-runtime; do
+            default_tree="$(cargo tree --manifest-path rust/Cargo.toml -p "$pkg" --prefix none)"
+            if echo "$default_tree" | grep -Eq '^(tauri|ort)([[:space:]-]|$)'; then
+              echo "ERROR: $pkg (default features) must not depend on tauri or ort!"
+              echo "$default_tree" | grep -E '^(tauri|ort)([[:space:]-]|$)'
+              exit 1
+            fi
+            all_tree="$(cargo tree --manifest-path rust/Cargo.toml -p "$pkg" --all-features --prefix none)"
+            if echo "$all_tree" | grep -Eq '^tauri([[:space:]-]|$)'; then
+              echo "ERROR: $pkg (--all-features) must never depend on tauri!"
+              echo "$all_tree" | grep -E '^tauri([[:space:]-]|$)'
+              exit 1
+            fi
+          done
+          echo "OK: uniplayer-core and uniplayer-runtime have zero tauri dependency and zero default ort dependency."
 
-      - name: Check uniplayer-core Android cross-compilation
-        run: cargo check --manifest-path rust/Cargo.toml -p uniplayer-core --target aarch64-linux-android --no-default-features
+      - name: Check Android cross-compilation (no desktop-audio, no desktop-whisper)
+        run: cargo check --manifest-path rust/Cargo.toml -p uniplayer-runtime --target aarch64-linux-android --no-default-features

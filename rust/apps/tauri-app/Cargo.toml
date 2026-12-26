@@ -1,0 +1,62 @@
+[package]
+name = "uniplayer-tauri"
+version = "4.0.0-alpha.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/younici/uniplayer"
+rust-version = "1.85"
+description = "Tauri v2 desktop and Android shell for UniPlayer v4"
+
+# Standalone crate kept outside rust/Cargo.toml so headless CI tests workspace crates without WebKit2GTK headers.
+[workspace]
+
+[lib]
+name = "uniplayer_tauri"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "uniplayer"
+path = "src/main.rs"
+
+[features]
+default = []
+# Whisper ONNX auto-sync is strictly opt-in and desktop-only (never compiled on Android).
+desktop-whisper = ["uniplayer-runtime/desktop-whisper"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-shell = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-notification = "2"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+uniplayer-core = { path = "../../crates/uniplayer-core" }
+uniplayer-audio = { path = "../../crates/uniplayer-audio" }
+uniplayer-net = { path = "../../crates/uniplayer-net" }
+uniplayer-sc = { path = "../../crates/uniplayer-sc" }
+uniplayer-store = { path = "../../crates/uniplayer-store" }
+uniplayer-types = { path = "../../crates/uniplayer-types" }
+uniplayer-runtime = { path = "../../crates/uniplayer-runtime" }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+uniplayer-audio = { path = "../../crates/uniplayer-audio", features = ["desktop-audio"] }
+uniplayer-runtime = { path = "../../crates/uniplayer-runtime", features = ["desktop-audio"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

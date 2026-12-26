@@ -1,0 +1,27 @@
+[package]
+name = "uniplayer-library"
+description = "Local tracks, likes, playlists, listening history, themes, and cached follows for UniPlayer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+uniplayer-store = { path = "../uniplayer-store" }
+uniplayer-core = { path = "../uniplayer-core" }
+async-trait = { workspace = true }
+lofty = { workspace = true }
+walkdir = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

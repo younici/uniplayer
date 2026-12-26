@@ -458,6 +458,8 @@ export interface InvokeMap {
   "update:check": () => UpdateStatus;
   "update:download": () => void;
   "update:install": () => void;
+  /** Download the available update (if needed) and restart to install automatically. */
+  "update:installNow": () => void;
 
   /** uni player's own server: the messenger (friend codes, tracks only) */
   "social:status": () => SocialStatus;
@@ -732,6 +734,7 @@ export const INVOKE_CHANNELS = [
   "update:check",
   "update:download",
   "update:install",
+  "update:installNow",
   "history:get",
   "history:recordTrack",
   "history:recordPlaylist",

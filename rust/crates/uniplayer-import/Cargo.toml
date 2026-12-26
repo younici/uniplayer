@@ -1,0 +1,24 @@
+[package]
+name = "uniplayer-import"
+description = "External playlist and track importer (Yandex Music, Spotify, YouTube Music, VK links, and text lists)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+uniplayer-types = { path = "../uniplayer-types" }
+uniplayer-core = { path = "../uniplayer-core" }
+uniplayer-match = { path = "../uniplayer-match" }
+uniplayer-net = { path = "../uniplayer-net" }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

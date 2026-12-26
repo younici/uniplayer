@@ -1,12 +1,15 @@
-import { Suspense, lazy } from "react";
+import { Suspense, lazy, useEffect, useSyncExternalStore } from "react";
 import { MotionConfig, motion } from "framer-motion";
+import { isMobile, shouldAutoLite } from "@shared/platform";
 import LivingBackdrop from "@/components/deco/LivingBackdrop";
+import MobileShell from "@/components/mobile/MobileShell";
 import NowPlaying from "@/components/player/NowPlaying";
 import AppearancePopover from "@/components/studio/AppearancePopover";
 import StudioPlayerBar from "@/components/studio/PlayerBar";
 import StudioQueue from "@/components/studio/Queue";
 import StudioSidebar from "@/components/studio/Sidebar";
 import StudioTitleBar from "@/components/studio/TitleBar";
+import "@/styles/mobile.css";
 import { useUi } from "@/state/ui";
 import ScreenBoundary from "@/components/ui/ScreenBoundary";
 import { Loading } from "@/components/ui/States";
@@ -101,15 +104,38 @@ function Page() {
   );
 }
 
+const MOBILE_QUERY = "(max-width: 768px)";
+
+function subscribeMobileViewport(listener: () => void): () => void {
+  const mql = window.matchMedia(MOBILE_QUERY);
+  mql.addEventListener("change", listener);
+  return () => mql.removeEventListener("change", listener);
+}
+
+function getMobileViewport(): boolean {
+  return isMobile() || window.matchMedia(MOBILE_QUERY).matches;
+}
+
 /**
  * The window: title bar with search, sidebar, the page, the queue on the right, the player, over the living
- * background. While the workshop takes its picture of the look (`posing`), the page and the toasts step aside so
+ * background. On mobile viewports (or Android/iOS), switches to the touch-first bottom-tab shell.
+ * While the workshop takes its picture of the look (`posing`), the page and the toasts step aside so
  * the background shows in the middle.
  */
 export default function App() {
   const full = useUi((s) => s.fullOpen);
   const sideQueue = useUi((s) => s.sideQueue);
   const posing = useUi((s) => s.posing);
+  const mobile = useSyncExternalStore(subscribeMobileViewport, getMobileViewport, () => false);
+
+  useEffect(() => {
+    if (!shouldAutoLite()) return;
+    document.documentElement.dataset.autoLite = "true";
+    return () => {
+      delete document.documentElement.dataset.autoLite;
+    };
+  }, []);
+
   return (
     <MotionConfig reducedMotion="user">
       <LivingBackdrop />
@@ -120,16 +146,20 @@ export default function App() {
       <RoomSheet />
       <InviteFloat />
       <SkipNotice />
-      <div className={`s-shell relative z-10${sideQueue ? " with-queue" : ""}${full ? " full-open" : ""}`}>
-        <StudioTitleBar />
-        <StudioSidebar />
-        <main className="relative min-h-0 overflow-hidden">
-          {!posing && <Page />}
-        </main>
-        {sideQueue && <StudioQueue />}
-        <StudioPlayerBar />
-        <NowPlaying />
-      </div>
+      {mobile ? (
+        <MobileShell>{!posing && <Page />}</MobileShell>
+      ) : (
+        <div className={`s-shell relative z-10${sideQueue ? " with-queue" : ""}${full ? " full-open" : ""}`}>
+          <StudioTitleBar />
+          <StudioSidebar />
+          <main className="relative min-h-0 overflow-hidden">
+            {!posing && <Page />}
+          </main>
+          {sideQueue && <StudioQueue />}
+          <StudioPlayerBar />
+          <NowPlaying />
+        </div>
+      )}
       <AppearancePopover />
       {!posing && <Toast />}
       <Dialog />

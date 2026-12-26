@@ -1033,4 +1033,15 @@ export const uk: Dict = {
   moreControls: "Ще",
   homeStartImport: "Імпорт плейлистів",
   homeStartLocal: "Музика з диска",
+
+  // AI voice-to-text tab & one-click auto-update
+  secAiLyrics: "ШІ тексту",
+  aiLyricsTitle: "ШІ розпізнавання мовлення для тексту",
+  aiLyricsDesc: "Повністю вимкніть Whisper, якщо вам не потрібне локальне розпізнавання мовлення чи зайва витрата пам'яті й диска.",
+  aiLyricsEnabled: "Увімкнути ШІ розпізнавання мовлення",
+  aiLyricsDisabledState: "ШІ для тексту вимкнено. Прості тексти не оброблятимуться через Whisper.",
+  aiLyricsDesktopOnly: "ШІ розпізнавання мовлення (Whisper) доступний лише на ПК, щоб економити батарею та пам'ять на Android.",
+  upInstallNow: "Встановити оновлення",
+  upDownloadingAuto: (p: number) => `Завантажуємо та встановлюємо… ${p}%`,
+  upAutoHint: "Натисніть один раз — застосунок сам завантажить оновлення й перезапуститься.",
 };

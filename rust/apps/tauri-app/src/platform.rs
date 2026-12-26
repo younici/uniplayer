@@ -1,0 +1,167 @@
+//! `PlatformHost` adapter backed by Tauri v2 shell, clipboard, path, and Android Custom Tabs APIs.
+
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tauri::{AppHandle, Manager, Runtime};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_shell::ShellExt;
+use uniplayer_core::{
+    CoreError, PlatformCapabilities, PlatformHost, PlatformKind, PlatformPaths, WebViewEngine,
+};
+
+#[cfg(target_os = "android")]
+use crate::android_bridge::AndroidMediaBridge;
+
+/// Validates that an external URL uses an allowed scheme before handing it to the OS handler.
+fn validate_external_url(url: &str) -> Result<(), CoreError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("uniplayer://")
+    {
+        Ok(())
+    } else {
+        Err(CoreError::Unavailable(format!(
+            "refused to open URL with unsupported scheme: {trimmed}"
+        )))
+    }
+}
+
+/// Validates that an OAuth authorization URL uses HTTP(S) before opening a browser or Custom Tab.
+fn validate_oauth_url(url: &str) -> Result<(), CoreError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Ok(())
+    } else {
+        Err(CoreError::Unavailable(format!(
+            "refused to open OAuth URL with unsupported scheme: {trimmed}"
+        )))
+    }
+}
+
+/// Resolves the compile-time OS family and default WebView engine for this shell build.
+#[must_use]
+pub fn current_platform_and_webview() -> (PlatformKind, WebViewEngine) {
+    #[cfg(target_os = "windows")]
+    {
+        (PlatformKind::Windows, WebViewEngine::WebView2)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        (PlatformKind::MacOs, WebViewEngine::WkWebView)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        (PlatformKind::Linux, WebViewEngine::WebKitGtk)
+    }
+    #[cfg(target_os = "android")]
+    {
+        (PlatformKind::Android, WebViewEngine::AndroidWebView)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        (PlatformKind::Ios, WebViewEngine::WkWebView)
+    }
+}
+
+/// Thin [`PlatformHost`] implementation bridging `uniplayer-core` to Tauri v2 APIs.
+pub struct TauriPlatformHost<R: Runtime> {
+    app: AppHandle<R>,
+    platform: PlatformKind,
+    capabilities: PlatformCapabilities,
+    paths: PlatformPaths,
+    #[cfg(target_os = "android")]
+    android_bridge: Option<Arc<AndroidMediaBridge<R>>>,
+}
+
+impl<R: Runtime> TauriPlatformHost<R> {
+    /// Creates a new platform host using OS-standard data, cache, and log directories from Tauri.
+    pub fn new(
+        app: AppHandle<R>,
+        #[cfg(target_os = "android")] android_bridge: Option<Arc<AndroidMediaBridge<R>>>,
+    ) -> Result<Self, CoreError> {
+        let (platform, webview) = current_platform_and_webview();
+        let capabilities = PlatformCapabilities::for_target(platform, webview);
+
+        let resolver = app.path();
+        let data_dir = resolver
+            .app_data_dir()
+            .map_err(|err| CoreError::Other(format!("failed to resolve app data dir: {err}")))?;
+        let cache_dir = resolver
+            .app_cache_dir()
+            .map_err(|err| CoreError::Other(format!("failed to resolve app cache dir: {err}")))?;
+        let logs_dir = resolver
+            .app_log_dir()
+            .map_err(|err| CoreError::Other(format!("failed to resolve app log dir: {err}")))?;
+
+        Ok(Self {
+            app,
+            platform,
+            capabilities,
+            paths: PlatformPaths {
+                data_dir,
+                cache_dir,
+                logs_dir,
+            },
+            #[cfg(target_os = "android")]
+            android_bridge,
+        })
+    }
+}
+
+#[async_trait]
+impl<R: Runtime + 'static> PlatformHost for TauriPlatformHost<R> {
+    fn platform(&self) -> PlatformKind {
+        self.platform
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        self.capabilities
+    }
+
+    fn paths(&self) -> &PlatformPaths {
+        &self.paths
+    }
+
+    async fn open_external_url(&self, url: &str) -> Result<(), CoreError> {
+        validate_external_url(url)?;
+        #[allow(deprecated)]
+        self.app
+            .shell()
+            .open(url, None)
+            .map_err(|err| CoreError::Other(format!("failed to open external URL: {err}")))
+    }
+
+    async fn open_oauth_url(&self, url: &str) -> Result<(), CoreError> {
+        validate_oauth_url(url)?;
+
+        #[cfg(target_os = "android")]
+        if let Some(bridge) = &self.android_bridge {
+            return bridge.open_custom_tab(url);
+        }
+
+        #[allow(deprecated)]
+        self.app
+            .shell()
+            .open(url, None)
+            .map_err(|err| CoreError::Other(format!("failed to open OAuth URL: {err}")))
+    }
+
+    async fn clipboard_read(&self) -> Result<String, CoreError> {
+        self.app
+            .clipboard()
+            .read_text()
+            .map_err(|err| CoreError::Other(format!("failed to read clipboard: {err}")))
+    }
+
+    async fn clipboard_write(&self, text: &str) -> Result<(), CoreError> {
+        self.app
+            .clipboard()
+            .write_text(text)
+            .map_err(|err| CoreError::Other(format!("failed to write clipboard: {err}")))
+    }
+}
