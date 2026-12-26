@@ -9,6 +9,12 @@ import {
   rankAutopilotCandidates,
   rankAutopilotCandidatesDetailed,
 } from "./autopilot.ts";
+import {
+  clearAutopilotTelemetry,
+  emptyAutopilotBreakdown,
+  getAutopilotTrackDebugSummary,
+  recordAutopilotPick,
+} from "./autopilot-telemetry.ts";
 
 function makeLcg(seed = 1337): () => number {
   let state = seed >>> 0;
@@ -616,4 +622,38 @@ test("Step 2.4: penalizedGenreFamilies and penalizedTags reduce v3 genreTag scor
   });
   // +1.1 - 1.5 - 1.0 = -1.4
   assert.ok(Math.abs(capped[0]!.breakdown.genreTag - -1.4) < 1e-9);
+});
+
+test("Step 2.7: getAutopilotTrackDebugSummary formats compact dev tooltip from latest telemetry pick", () => {
+  clearAutopilotTelemetry();
+  assert.equal(getAutopilotTrackDebugSummary(555), null);
+
+  recordAutopilotPick({
+    trackId: 555,
+    scoringVersion: "v2",
+    seedIds: [10],
+    genreFamily: null,
+    breakdown: { ...emptyAutopilotBreakdown(), rrf: 1.0, total: 1.0 },
+  });
+  recordAutopilotPick({
+    trackId: 555,
+    scoringVersion: "v3",
+    seedIds: [101, 202],
+    genreFamily: "hiphop",
+    breakdown: {
+      ...emptyAutopilotBreakdown(),
+      rrf: 3.6,
+      coOccurrence: 1.8,
+      genreTag: 0.8,
+      scriptPenalty: 0,
+      popularityPenalty: 0,
+      total: 5.42,
+    },
+  });
+
+  assert.equal(
+    getAutopilotTrackDebugSummary(555),
+    "[v3] score=5.42 (RRF 3.60, co 1.80, genre +0.80, script 0.00, pop 0.00) | genre=hiphop | seeds=101,202",
+  );
+  clearAutopilotTelemetry();
 });

@@ -318,3 +318,21 @@ export function summarizeAutopilotTelemetry(entries?: AutopilotTelemetryEntry[])
     v3: summarizeVersion(source, "v3"),
   };
 }
+
+/**
+ * Formats a compact one-line debug summary of the latest telemetry entry for `trackId`, used by
+ * the dev-only queue row tooltip (`import.meta.env.DEV`).
+ */
+export function getAutopilotTrackDebugSummary(trackId: number): string | null {
+  const entries = ensureEntriesLoaded();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.trackId !== trackId) continue;
+    const b = entry.breakdown;
+    const signed = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`;
+    const genre = entry.genreFamily ?? "neutral";
+    const seeds = entry.seedIds.length ? entry.seedIds.join(",") : "none";
+    return `[${entry.scoringVersion}] score=${b.total.toFixed(2)} (RRF ${b.rrf.toFixed(2)}, co ${b.coOccurrence.toFixed(2)}, genre ${signed(b.genreTag)}, script ${b.scriptPenalty.toFixed(2)}, pop ${b.popularityPenalty.toFixed(2)}) | genre=${genre} | seeds=${seeds}`;
+  }
+  return null;
+}

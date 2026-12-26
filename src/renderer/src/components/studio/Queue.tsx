@@ -3,6 +3,7 @@ import type { AutopilotMode, Playlist, QueueSource, Track } from "@shared/types"
 import { artwork } from "@shared/types";
 import { queryClient } from "@/api/queries";
 import { useT, dateLocale } from "@/i18n";
+import { getAutopilotTrackDebugSummary } from "@/lib/autopilot-telemetry";
 import { duration } from "@/lib/format";
 import { player, usePlayer } from "@/state/player";
 import { useRoom } from "@/state/room";
@@ -90,6 +91,7 @@ function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Trac
       onDragEnd={drag.end}
       onDoubleClick={() => player.jumpTo(index)}
       onKeyDown={onKey}
+      title={import.meta.env.DEV && isAuto ? (getAutopilotTrackDebugSummary(track.id) ?? undefined) : undefined}
       className={`s-qi group relative cursor-default ${dragging ? "opacity-40" : ""}`}
     >
       {over && <span aria-hidden="true" className="absolute inset-x-2 -top-px h-0.5 rounded bg-[var(--accent)]" />}
