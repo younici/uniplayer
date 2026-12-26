@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "UniPlayer",
-  "version": "4.0.0-alpha.0",
+  "version": "4.0.0",
   "identifier": "com.younici.uniplayer",
   "build": {
     "frontendDist": "../../../out/renderer",

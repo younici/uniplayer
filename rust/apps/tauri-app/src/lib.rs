@@ -19,10 +19,9 @@ use uniplayer_core::{AudioBackend, AudioEvent, PlatformHost};
 use uniplayer_net::HttpClientFactory;
 use uniplayer_runtime::events::channels;
 use uniplayer_runtime::{RuntimeConfig, RuntimeDeps, UniPlayerRuntime};
-use uniplayer_sc::{AlternativesCache, AuthManager, ClientId, ScHttp, WebSessionProvider};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use uniplayer_sc::{
-    matches_active_nonce, parse_friend_from_args, parse_nonce_from_args, parse_token_from_args,
+    AlternativesCache, AuthManager, ClientId, ScHttp, WebSessionProvider, matches_active_nonce,
+    parse_friend_from_args, parse_nonce_from_args, parse_token_from_args,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use uniplayer_store::FileVault;
@@ -37,7 +36,6 @@ use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_deep_link::DeepLinkExt;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -191,16 +189,22 @@ fn android_audio_event(event: AudioEvent, state: tauri::State<'_, AppState>) -> 
     }
 }
 
-/// Brings the main application window back to the foreground.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Brings the main application window back to the foreground on desktop platforms.
 fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
-    if let Some(state) = app.try_state::<AppState>() {
-        state.window_visible.store(true, Ordering::Relaxed);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.window_visible.store(true, Ordering::Relaxed);
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
     }
 }
 
@@ -301,7 +305,6 @@ fn setup_global_shortcuts<R: Runtime + 'static>(
 }
 
 /// Registers the `uniplayer://` deep-link handler for OAuth callbacks and friend invite links.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn setup_deep_links<R: Runtime + 'static>(
     app: &tauri::AppHandle<R>,
     runtime: Arc<UniPlayerRuntime>,
@@ -449,6 +452,9 @@ pub fn run() {
                 let (backend, handle) = ExternalAudioBackend::new("android-media3");
                 let handle = Arc::new(handle);
                 if let Some(bridge) = &android_bridge {
+                    if let Err(err) = bridge.register_audio_event_channel(Arc::clone(&handle)) {
+                        tracing::warn!(error = %err, "failed to subscribe to Android audioEvent channel");
+                    }
                     Arc::clone(bridge).spawn_command_pump(Arc::clone(&handle));
                 }
                 (Arc::new(backend), Some(handle))
@@ -547,17 +553,18 @@ pub fn run() {
             spawn_event_forwarder(app_handle.clone(), Arc::clone(&runtime));
             spawn_updater_forwarder(Arc::clone(&runtime), updater_host);
 
+            setup_deep_links(
+                &app_handle,
+                Arc::clone(&runtime),
+                Arc::clone(&active_oauth_nonce),
+            );
+
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 if let Err(err) = setup_tray(&app_handle, Arc::clone(&runtime)) {
                     tracing::warn!(error = %err, "failed to initialize system tray");
                 }
                 setup_global_shortcuts(&app_handle, Arc::clone(&runtime));
-                setup_deep_links(
-                    &app_handle,
-                    Arc::clone(&runtime),
-                    Arc::clone(&active_oauth_nonce),
-                );
             }
 
             app.manage(AppState {

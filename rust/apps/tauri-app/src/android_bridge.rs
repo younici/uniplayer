@@ -3,11 +3,15 @@
 #[cfg(target_os = "android")]
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
-use tauri::{Runtime, plugin::PluginHandle};
+use tauri::{
+    Runtime,
+    ipc::{Channel, InvokeResponseBody},
+    plugin::PluginHandle,
+};
 #[cfg(target_os = "android")]
 use uniplayer_audio::ExternalAudioHandle;
 #[cfg(target_os = "android")]
-use uniplayer_core::{AudioCommand, AudioTrackMeta, CoreError};
+use uniplayer_core::{AudioCommand, AudioEvent, AudioTrackMeta, CoreError};
 #[cfg(target_os = "android")]
 use uniplayer_types::StreamProtocol;
 
@@ -115,6 +119,19 @@ pub struct AndroidAudioFile {
 #[serde(rename_all = "camelCase")]
 struct PickLocalAudioResponse {
     files: Vec<AndroidAudioFile>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+struct RegisterListenerArgs<'a> {
+    event: &'a str,
+    handler: Channel,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+struct AudioEventEnvelope {
+    event: AudioEvent,
 }
 
 #[cfg(target_os = "android")]
@@ -246,6 +263,42 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
             .run_mobile_plugin::<PickLocalAudioResponse>("pickLocalAudio", serde_json::json!({}))
             .map_err(|err| CoreError::Other(format!("android audio picker failed: {err}")))?;
         Ok(resp.files)
+    }
+
+    /// Registers a direct Tauri [`Channel`] listener on `UniPlayerMediaPlugin`'s `"audioEvent"`
+    /// stream so Media3 playback and lockscreen remote events reach Rust even while backgrounded.
+    pub fn register_audio_event_channel(
+        &self,
+        handle: std::sync::Arc<ExternalAudioHandle>,
+    ) -> Result<(), CoreError> {
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(payload) = body {
+                match serde_json::from_str::<AudioEventEnvelope>(&payload) {
+                    Ok(envelope) => {
+                        handle.emit_event(envelope.event);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "ignored unparseable Android audioEvent payload");
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        self.plugin
+            .run_mobile_plugin::<serde_json::Value>(
+                "registerListener",
+                RegisterListenerArgs {
+                    event: "audioEvent",
+                    handler: channel,
+                },
+            )
+            .map(|_| ())
+            .map_err(|err| {
+                CoreError::Other(format!(
+                    "failed to register Android audioEvent channel listener: {err}"
+                ))
+            })
     }
 
     /// Spawns a background task draining commands from [`ExternalAudioHandle`] into Media3.

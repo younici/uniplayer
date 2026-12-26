@@ -8,7 +8,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.WebView
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -180,8 +182,8 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    override fun load() {
-        super.load()
+    override fun load(webView: WebView) {
+        super.load(webView)
         UniPlayerMediaService.remoteActionListener = { action ->
             emitEvent(JSObject().apply { put("remoteAction", action) })
         }
@@ -651,7 +653,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    override fun onDestroy() {
+    override fun onDestroy(activity: AppCompatActivity) {
         stopPositionTicker()
         pendingCommands.clear()
         UniPlayerMediaService.remoteActionListener = null
@@ -660,7 +662,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         controller = null
-        super.onDestroy()
+        super.onDestroy(activity)
     }
 
     companion object {

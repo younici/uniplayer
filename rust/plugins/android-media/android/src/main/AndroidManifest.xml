@@ -15,19 +15,5 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
-
-        <!-- Merged with the host Tauri app MainActivity for OAuth callbacks and friend invite links. -->
-        <activity
-            android:name="com.younici.uniplayer.MainActivity"
-            android:exported="true"
-            android:launchMode="singleTask">
-            <intent-filter android:autoVerify="false">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="uniplayer" android:host="signin" />
-                <data android:scheme="uniplayer" android:host="friend" />
-            </intent-filter>
-        </activity>
     </application>
 </manifest>

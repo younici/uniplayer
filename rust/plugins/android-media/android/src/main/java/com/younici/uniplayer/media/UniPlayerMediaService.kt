@@ -102,7 +102,7 @@ class UniPlayerMediaService : MediaSessionService() {
                 val restrictedCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
                     .buildUpon()
                     .remove(Player.COMMAND_SET_MEDIA_ITEM)
-                    .remove(Player.COMMAND_SET_MEDIA_ITEMS_METADATA)
+                    .remove(Player.COMMAND_SET_PLAYLIST_METADATA)
                     .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
                     .remove(Player.COMMAND_PREPARE)
                     .build()

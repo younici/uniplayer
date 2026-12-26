@@ -5,11 +5,10 @@ plugins {
 
 android {
     namespace = "com.younici.uniplayer.media"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 24
-        targetSdk = 35
         consumerProguardFiles("consumer-rules.pro")
     }
 
