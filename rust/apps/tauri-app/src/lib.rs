@@ -4,18 +4,27 @@ mod android_bridge;
 mod platform;
 mod updater;
 
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::sync::atomic::AtomicBool;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use rand::RngCore;
 use tauri::{Emitter, Manager, Runtime};
+use tokio::sync::broadcast::error::RecvError;
 use uniplayer_core::{AudioBackend, AudioEvent, PlatformHost};
 use uniplayer_net::HttpClientFactory;
 use uniplayer_runtime::events::channels;
 use uniplayer_runtime::{RuntimeConfig, RuntimeDeps, UniPlayerRuntime};
+use uniplayer_sc::{AlternativesCache, AuthManager, ClientId, ScHttp, WebSessionProvider};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use uniplayer_sc::{
-    AlternativesCache, AuthManager, ClientId, ScHttp, WebSessionProvider, parse_friend_from_args,
-    parse_token_from_args,
+    matches_active_nonce, parse_friend_from_args, parse_nonce_from_args, parse_token_from_args,
 };
-use uniplayer_store::{FileVault, PlaintextCipher, SecretVault};
+#[cfg(not(target_os = "android"))]
+use uniplayer_store::{FileVault, PlaintextCipher};
+use uniplayer_store::SecretVault;
 use uniplayer_types::{AppErrorInfo, ErrorCode, IpcResult};
 
 #[cfg(target_os = "android")]
@@ -39,8 +48,32 @@ use crate::updater::TauriUpdaterHost;
 /// Shared shell state managed by Tauri for IPC command dispatch and mobile audio callbacks.
 struct AppState {
     runtime: Arc<UniPlayerRuntime>,
+    /// Tracks whether the main window is currently visible for background sync throttling.
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    window_visible: Arc<AtomicBool>,
+    /// Active CSRF nonce expected on the next `uniplayer://signin` OAuth deep-link callback.
+    active_oauth_nonce: Arc<Mutex<Option<String>>>,
     #[cfg(target_os = "android")]
     android_audio: Option<Arc<ExternalAudioHandle>>,
+}
+
+/// Acquires a [`Mutex`] guard without panicking if an earlier holder poisoned the lock.
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Generates a 256-bit hex-encoded CSRF nonce for browser OAuth deep-link verification.
+fn generate_oauth_nonce() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 /// Forwards a renderer IPC invocation to [`UniPlayerRuntime`] using the shared `IpcResult` envelope.
@@ -48,8 +81,87 @@ struct AppState {
 async fn sky_invoke(
     channel: String,
     args: Vec<serde_json::Value>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Result<IpcResult<serde_json::Value>, ()> {
+    match channel.as_str() {
+        "win:minimize" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Err(err) = window.minimize() {
+                return Ok(IpcResult::Err(AppErrorInfo::new(
+                    ErrorCode::Unknown,
+                    format!("failed to minimize window: {err}"),
+                )));
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = &window;
+            return Ok(IpcResult::Ok(serde_json::Value::Null));
+        }
+        "win:toggleMaximize" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let is_max = window.is_maximized().unwrap_or(false);
+                let res = if is_max {
+                    window.unmaximize()
+                } else {
+                    window.maximize()
+                };
+                if let Err(err) = res {
+                    return Ok(IpcResult::Err(AppErrorInfo::new(
+                        ErrorCode::Unknown,
+                        format!("failed to toggle maximize: {err}"),
+                    )));
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = &window;
+            return Ok(IpcResult::Ok(serde_json::Value::Null));
+        }
+        "win:close" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                if state.runtime.settings.get().prefs.close_to_tray {
+                    state.window_visible.store(false, Ordering::Relaxed);
+                    let _ = window.hide();
+                } else {
+                    state.runtime.flush_all();
+                    let _ = window.close();
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = &window;
+                state.runtime.flush_all();
+            }
+            return Ok(IpcResult::Ok(serde_json::Value::Null));
+        }
+        "app:relaunch" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                state.runtime.flush_all();
+                app.restart();
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = &app;
+                return Ok(IpcResult::Err(AppErrorInfo::new(
+                    ErrorCode::Unavailable,
+                    "relaunch is not supported on mobile",
+                )));
+            }
+        }
+        "auth:browser" => {
+            let nonce = generate_oauth_nonce();
+            *lock_unpoison(&state.active_oauth_nonce) = Some(nonce);
+        }
+        "auth:browserCancel" => {
+            *lock_unpoison(&state.active_oauth_nonce) = None;
+        }
+        _ => {}
+    }
+
+    let _ = (&app, &window);
     Ok(state.runtime.invoke(&channel, args).await)
 }
 
@@ -83,6 +195,9 @@ fn android_audio_event(
 /// Brings the main application window back to the foreground.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.window_visible.store(true, Ordering::Relaxed);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -188,6 +303,7 @@ fn setup_global_shortcuts<R: Runtime + 'static>(
 fn setup_deep_links<R: Runtime + 'static>(
     app: &tauri::AppHandle<R>,
     runtime: Arc<UniPlayerRuntime>,
+    active_oauth_nonce: Arc<Mutex<Option<String>>>,
 ) {
     let app_handle = app.clone();
     app.deep_link().on_open_url(move |event| {
@@ -196,26 +312,64 @@ fn setup_deep_links<R: Runtime + 'static>(
             runtime.emit_typed(channels::SOCIAL_FRIEND_LINK, &friend_code);
             show_main_window(&app_handle);
         } else if let Some(token) = parse_token_from_args(&args) {
+            let received_nonce = parse_nonce_from_args(&args);
+            let nonce_valid = {
+                let mut guard = lock_unpoison(&active_oauth_nonce);
+                match guard.as_deref() {
+                    Some(expected) if matches_active_nonce(received_nonce.as_deref(), expected) => {
+                        *guard = None;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !nonce_valid {
+                tracing::warn!("rejected OAuth deep link with missing or mismatched CSRF nonce");
+                runtime.emit(channels::AUTH_BROWSER_REFUSED, serde_json::Value::Null);
+                show_main_window(&app_handle);
+                return;
+            }
             let rt = Arc::clone(&runtime);
             let handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = rt.auth.set_token(&token).await;
+                match rt.auth.set_token(&token).await {
+                    Ok(status) => rt.emit_typed(channels::AUTH_CHANGED, &status),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "rejected OAuth deep-link token");
+                        rt.emit(channels::AUTH_BROWSER_REFUSED, serde_json::Value::Null);
+                    }
+                }
                 show_main_window(&handle);
             });
         }
     });
 }
 
-/// Spawns a background task forwarding `UniPlayerRuntime` events to the WebView as `sky_event`.
+/// Spawns a background task forwarding `UniPlayerRuntime` events to the WebView as `sky_event`
+/// (and mirroring `audio:event` directly for playback listeners).
 fn spawn_event_forwarder<R: Runtime + 'static>(
     app: tauri::AppHandle<R>,
     runtime: Arc<UniPlayerRuntime>,
 ) {
     let mut rx = runtime.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            if let Err(err) = app.emit("sky_event", &event) {
-                tracing::warn!(error = %err, "failed to emit sky_event to webview");
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if event.channel == channels::AUDIO_EVENT {
+                        if let Err(err) = app.emit(channels::AUDIO_EVENT, &event.payload) {
+                            tracing::warn!(error = %err, "failed to emit audio:event to webview");
+                        }
+                    }
+                    if let Err(err) = app.emit("sky_event", &event) {
+                        tracing::warn!(error = %err, "failed to emit sky_event to webview");
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "event forwarder lagged behind runtime broadcast");
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });
@@ -228,8 +382,15 @@ fn spawn_updater_forwarder<R: Runtime + 'static>(
 ) {
     let mut rx = updater.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(status) = rx.recv().await {
-            runtime.emit_typed(channels::UPDATE_STATUS, &status);
+        loop {
+            match rx.recv().await {
+                Ok(status) => runtime.emit_typed(channels::UPDATE_STATUS, &status),
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "updater forwarder lagged behind status broadcast");
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            }
         }
     });
 }
@@ -306,8 +467,8 @@ pub fn run() {
             ) = {
                 let (backend, handle) = ExternalAudioBackend::new("android-media3");
                 let handle = Arc::new(handle);
-                if let Some(bridge) = android_bridge {
-                    bridge.spawn_command_pump(Arc::clone(&handle));
+                if let Some(bridge) = &android_bridge {
+                    Arc::clone(bridge).spawn_command_pump(Arc::clone(&handle));
                 }
                 (Arc::new(backend), Some(handle))
             };
@@ -323,10 +484,12 @@ pub fn run() {
                 Some(bridge) => Arc::new(android_bridge::AndroidKeystoreVault::new(Arc::clone(
                     bridge,
                 ))),
-                None => Arc::new(FileVault::new(
-                    data_dir.join("secrets.json"),
-                    PlaintextCipher,
-                )),
+                None => {
+                    return Err(std::io::Error::other(
+                        "Android Media3/Keystore plugin bridge failed to initialize",
+                    )
+                    .into());
+                }
             };
 
             #[cfg(not(target_os = "android"))]
@@ -369,9 +532,35 @@ pub fn run() {
                 },
             });
 
-            let rt_bridges = Arc::clone(&runtime);
+            let rt_weak = Arc::downgrade(&runtime);
+            updater_host.set_before_restart(Arc::new(move || {
+                if let Some(rt) = rt_weak.upgrade() {
+                    rt.flush_all();
+                }
+            }));
+
+            let window_visible = Arc::new(AtomicBool::new(true));
+            let active_oauth_nonce = Arc::new(Mutex::new(None));
+
+            let rt_startup = Arc::clone(&runtime);
+            let visible_startup = Arc::clone(&window_visible);
             tauri::async_runtime::spawn(async move {
-                rt_bridges.start_event_bridges().await;
+                rt_startup.start_event_bridges().await;
+                if let Err(err) = rt_startup.auth.restore().await {
+                    tracing::warn!(error = %err, "failed to restore saved SoundCloud auth token");
+                }
+                // `UniPlayerRuntime::refresh_social_credentials` is `pub(crate)`, so seed
+                // `LyricsService` directly from the vault until it is exposed publicly.
+                let social_secret = rt_startup.vault.get("socialSecret").await.ok().flatten();
+                let mod_token = rt_startup.vault.get("moderatorToken").await.ok().flatten();
+                let instance_tag = rt_startup.social.instance_tag();
+                rt_startup
+                    .lyrics
+                    .set_social_credentials(social_secret, Some(instance_tag));
+                rt_startup.lyrics.set_moderator_token(mod_token);
+
+                let _sync_task = rt_startup.sync.start_background_loop(visible_startup);
+                rt_startup.connect.start().await;
             });
 
             spawn_event_forwarder(app_handle.clone(), Arc::clone(&runtime));
@@ -383,11 +572,17 @@ pub fn run() {
                     tracing::warn!(error = %err, "failed to initialize system tray");
                 }
                 setup_global_shortcuts(&app_handle, Arc::clone(&runtime));
-                setup_deep_links(&app_handle, Arc::clone(&runtime));
+                setup_deep_links(
+                    &app_handle,
+                    Arc::clone(&runtime),
+                    Arc::clone(&active_oauth_nonce),
+                );
             }
 
             app.manage(AppState {
                 runtime,
+                window_visible,
+                active_oauth_nonce,
                 #[cfg(target_os = "android")]
                 android_audio: android_audio_handle,
             });
@@ -395,8 +590,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.try_state::<AppState>() {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    if state.runtime.settings.get().prefs.close_to_tray {
+                        api.prevent_close();
+                        state.window_visible.store(false, Ordering::Relaxed);
+                        let _ = window.hide();
+                        return;
+                    }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = api;
                     state.runtime.flush_all();
                 }
             }

@@ -1,5 +1,7 @@
 //! `UpdaterHost` implementation backed by `tauri-plugin-updater` for one-click desktop updates.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tauri::{AppHandle, Runtime};
 use tokio::sync::broadcast;
@@ -8,14 +10,15 @@ use uniplayer_runtime::UpdaterHost;
 use uniplayer_types::UpdateStatus;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::sync::Arc;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_updater::{Update, UpdaterExt};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::sync::Mutex;
 
 /// Capacity of the broadcast channel emitting [`UpdateStatus`] transitions to the shell.
 const UPDATE_STATUS_CAPACITY: usize = 32;
+
+/// Optional callback invoked right before restarting into an installed update.
+pub type BeforeRestartHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Cached downloaded update archive waiting for [`TauriUpdaterHost::install`] or [`TauriUpdaterHost::install_now`].
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -25,6 +28,9 @@ struct PendingUpdate {
 }
 
 /// Thin [`UpdaterHost`] adapter using `tauri-plugin-updater` on desktop and no-op on mobile.
+///
+/// All [`UpdateStatus`] updates are emitted exclusively through [`Self::subscribe`] (`status_tx`)
+/// so the shell forwarder remains the single broadcast source of truth.
 pub struct TauriUpdaterHost<R: Runtime> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     app: AppHandle<R>,
@@ -35,6 +41,8 @@ pub struct TauriUpdaterHost<R: Runtime> {
     status: Arc<Mutex<UpdateStatus>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pending: Arc<Mutex<Option<PendingUpdate>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    before_restart: std::sync::Mutex<Option<BeforeRestartHook>>,
 }
 
 impl<R: Runtime> TauriUpdaterHost<R> {
@@ -49,6 +57,7 @@ impl<R: Runtime> TauriUpdaterHost<R> {
                 status_tx,
                 status: Arc::new(Mutex::new(UpdateStatus::Idle)),
                 pending: Arc::new(Mutex::new(None)),
+                before_restart: std::sync::Mutex::new(None),
             }
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -61,10 +70,40 @@ impl<R: Runtime> TauriUpdaterHost<R> {
         }
     }
 
+    /// Registers an optional flush hook executed immediately before restarting after an update.
+    pub fn set_before_restart(&self, hook: BeforeRestartHook) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let mut guard = match self.before_restart.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = Some(hook);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = hook;
+        }
+    }
+
     /// Subscribes to live [`UpdateStatus`] transitions emitted during check and download.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<UpdateStatus> {
         self.status_tx.subscribe()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn flush_before_restart(&self) {
+        let hook = {
+            let guard = match self.before_restart.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.clone()
+        };
+        if let Some(cb) = hook {
+            cb();
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -77,20 +116,13 @@ impl<R: Runtime> TauriUpdaterHost<R> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    async fn download_update(
-        &self,
-        update: Update,
-        on_progress: Option<Arc<dyn Fn(UpdateStatus) + Send + Sync>>,
-    ) -> Result<PendingUpdate, CoreError> {
+    async fn download_update(&self, update: Update) -> Result<PendingUpdate, CoreError> {
         let version = update.version.clone();
-        let start = UpdateStatus::Downloading {
+        self.set_status(UpdateStatus::Downloading {
             version: version.clone(),
             percent: 0.0,
-        };
-        self.set_status(start.clone()).await;
-        if let Some(cb) = &on_progress {
-            cb(start);
-        }
+        })
+        .await;
 
         let tx = self.status_tx.clone();
         let status = Arc::clone(&self.status);
@@ -99,9 +131,8 @@ impl<R: Runtime> TauriUpdaterHost<R> {
         let downloaded_cb = Arc::clone(&downloaded);
         let last_pct = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let last_pct_cb = Arc::clone(&last_pct);
-        let progress_cb = on_progress.clone();
 
-        let bytes = update
+        let bytes = match update
             .download(
                 move |chunk_len, content_len| {
                     let total_done = downloaded_cb
@@ -123,22 +154,25 @@ impl<R: Runtime> TauriUpdaterHost<R> {
                         if let Ok(mut guard) = status.try_lock() {
                             *guard = next.clone();
                         }
-                        let _ = tx.send(next.clone());
-                        if let Some(cb) = &progress_cb {
-                            cb(next);
-                        }
+                        let _ = tx.send(next);
                     }
                 },
                 || {},
             )
             .await
-            .map_err(|err| CoreError::Other(format!("update download failed: {err}")))?;
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let message = format!("update download failed: {err}");
+                self.set_status(UpdateStatus::Error {
+                    message: message.clone(),
+                })
+                .await;
+                return Err(CoreError::Other(message));
+            }
+        };
 
-        let ready = UpdateStatus::Ready { version };
-        self.set_status(ready.clone()).await;
-        if let Some(cb) = &on_progress {
-            cb(ready);
-        }
+        self.set_status(UpdateStatus::Ready { version }).await;
         Ok(PendingUpdate { update, bytes })
     }
 }
@@ -206,7 +240,7 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
                 return Ok(());
             };
 
-            let pending = self.download_update(update, None).await?;
+            let pending = self.download_update(update).await?;
             let mut slot = self.pending.lock().await;
             *slot = Some(pending);
             Ok(())
@@ -222,17 +256,27 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
     async fn install(&self) -> Result<(), CoreError> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            let pending = {
+            let PendingUpdate { update, bytes } = {
                 let mut slot = self.pending.lock().await;
                 slot.take()
             }
-            .ok_or_else(|| CoreError::Unavailable("no downloaded update is ready to install".into()))?;
+            .ok_or_else(|| {
+                CoreError::Unavailable("no downloaded update is ready to install".into())
+            })?;
 
-            pending
-                .update
-                .install(pending.bytes)
-                .map_err(|err| CoreError::Other(format!("failed to install update: {err}")))?;
+            if let Err(err) = update.install(bytes.clone()) {
+                // Preserve the downloaded archive so the user can retry without re-downloading.
+                let mut slot = self.pending.lock().await;
+                *slot = Some(PendingUpdate { update, bytes });
+                let message = format!("failed to install update: {err}");
+                self.set_status(UpdateStatus::Error {
+                    message: message.clone(),
+                })
+                .await;
+                return Err(CoreError::Other(message));
+            }
 
+            self.flush_before_restart();
             self.app.restart();
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -246,11 +290,10 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
     /// True one-click update: checks and downloads with streaming `%` progress if needed, installs, and restarts.
     async fn install_now(
         &self,
-        on_progress: Box<dyn Fn(UpdateStatus) + Send + Sync>,
+        _on_progress: Box<dyn Fn(UpdateStatus) + Send + Sync>,
     ) -> Result<UpdateStatus, CoreError> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            let progress: Arc<dyn Fn(UpdateStatus) + Send + Sync> = Arc::from(on_progress);
             let existing = {
                 let mut slot = self.pending.lock().await;
                 slot.take()
@@ -259,44 +302,59 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
             let pending = match existing {
                 Some(ready) => ready,
                 None => {
-                    let checking = UpdateStatus::Checking;
-                    self.set_status(checking.clone()).await;
-                    progress(checking);
+                    self.set_status(UpdateStatus::Checking).await;
 
-                    let updater = self.app.updater().map_err(|err| {
-                        CoreError::Unavailable(format!("updater unavailable: {err}"))
-                    })?;
-                    let Some(update) = updater
-                        .check()
-                        .await
-                        .map_err(|err| CoreError::Other(format!("update check failed: {err}")))?
-                    else {
-                        let none = UpdateStatus::None;
-                        self.set_status(none.clone()).await;
-                        progress(none.clone());
-                        return Ok(none);
+                    let updater = match self.app.updater() {
+                        Ok(u) => u,
+                        Err(err) => {
+                            let message = format!("updater unavailable: {err}");
+                            self.set_status(UpdateStatus::Error {
+                                message: message.clone(),
+                            })
+                            .await;
+                            return Err(CoreError::Unavailable(message));
+                        }
                     };
-                    self.download_update(update, Some(Arc::clone(&progress)))
-                        .await?
+                    let update = match updater.check().await {
+                        Ok(Some(update)) => update,
+                        Ok(None) => {
+                            let none = UpdateStatus::None;
+                            self.set_status(none.clone()).await;
+                            return Ok(none);
+                        }
+                        Err(err) => {
+                            let message = format!("update check failed: {err}");
+                            self.set_status(UpdateStatus::Error {
+                                message: message.clone(),
+                            })
+                            .await;
+                            return Err(CoreError::Other(message));
+                        }
+                    };
+                    self.download_update(update).await?
                 }
             };
 
-            let ready = UpdateStatus::Ready {
-                version: pending.update.version.clone(),
-            };
-            progress(ready.clone());
+            let PendingUpdate { update, bytes } = pending;
+            if let Err(err) = update.install(bytes.clone()) {
+                // Preserve the downloaded archive so the user can retry without re-downloading.
+                let mut slot = self.pending.lock().await;
+                *slot = Some(PendingUpdate { update, bytes });
+                let message = format!("failed to install update: {err}");
+                self.set_status(UpdateStatus::Error {
+                    message: message.clone(),
+                })
+                .await;
+                return Err(CoreError::Other(message));
+            }
 
-            pending
-                .update
-                .install(pending.bytes)
-                .map_err(|err| CoreError::Other(format!("failed to install update: {err}")))?;
-
+            self.flush_before_restart();
             self.app.restart();
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let status = UpdateStatus::None;
-            on_progress(status.clone());
+            let _ = self.status_tx.send(status.clone());
             Ok(status)
         }
     }

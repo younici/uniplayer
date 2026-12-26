@@ -53,6 +53,13 @@ struct KeystoreGetResponse {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeystoreKeysResponse {
+    keys: Vec<String>,
+}
+
+#[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadArgs<'a> {
@@ -223,6 +230,15 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
             .map_err(|err| CoreError::Other(format!("android keystore delete failed: {err}")))
     }
 
+    /// Lists all keys stored in Android `EncryptedSharedPreferences`.
+    pub fn keystore_keys(&self) -> Result<Vec<String>, CoreError> {
+        let resp = self
+            .plugin
+            .run_mobile_plugin::<KeystoreKeysResponse>("keystoreKeys", serde_json::json!({}))
+            .map_err(|err| CoreError::Other(format!("android keystore keys failed: {err}")))?;
+        Ok(resp.keys)
+    }
+
     /// Opens the SAF / MediaStore audio picker and returns selected audio URIs.
     pub fn pick_local_audio(&self) -> Result<Vec<AndroidAudioFile>, CoreError> {
         let resp = self
@@ -284,6 +300,8 @@ impl<R: Runtime + 'static> uniplayer_store::SecretVault for AndroidKeystoreVault
     }
 
     async fn keys(&self) -> Result<Vec<String>, uniplayer_store::StoreError> {
-        Ok(Vec::new())
+        self.bridge
+            .keystore_keys()
+            .map_err(|err| uniplayer_store::StoreError::Vault(err.to_string()))
     }
 }

@@ -1,13 +1,18 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { artwork } from "@shared/types";
-import { useT } from "@/i18n";
+import { errorText, useT } from "@/i18n";
+import { looksLikeLink, openLink } from "@/lib/links";
+import { errorCode } from "@/lib/sky";
 import { useNav, type Route, type Section } from "@/state/nav";
 import { player, useCurrentTrack, usePlayer, usePosition } from "@/state/player";
 import { useRoom } from "@/state/room";
 import { unreadTotal, useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
+import { getViewValue, setViewValue, subscribeView } from "@/state/viewState";
 import NowPlaying from "@/components/player/NowPlaying";
 import Icon, { type IconName } from "@/components/ui/Icon";
+
+const SEARCH_ROUTE = JSON.stringify({ name: "search" });
 
 const LIBRARY_SECTIONS: ReadonlySet<Section> = new Set([
   "likes",
@@ -121,8 +126,123 @@ function Tab({ active, icon, label, badge, section, route }: TabProps) {
   );
 }
 
+function MobileSearchBox() {
+  const t = useT();
+  const toast = useUi((s) => s.showToast);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [text, setText] = useState(() => String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
+
+  useEffect(
+    () =>
+      subscribeView(() => {
+        if (document.activeElement !== inputRef.current) {
+          setText(String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
+        }
+      }),
+    [],
+  );
+
+  const change = (v: string) => {
+    setText(v);
+    setViewValue(SEARCH_ROUTE, "text", v);
+  };
+
+  return (
+    <label className="m-search s-glass">
+      <Icon name="search" size={16} />
+      <input
+        ref={inputRef}
+        type="search"
+        value={text}
+        onChange={(e) => change(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") inputRef.current?.blur();
+          if (e.key === "Enter" && looksLikeLink(text)) {
+            void openLink(text).catch((err) => toast(errorText(t, errorCode(err))));
+          }
+        }}
+        placeholder={t.searchPlaceholder}
+        aria-label={t.search}
+        data-titlebar-search="true"
+        data-keys-own
+        enterKeyHint="search"
+      />
+      {text && (
+        <button
+          type="button"
+          className="m-search-clear"
+          onClick={() => {
+            change("");
+            inputRef.current?.focus();
+          }}
+          aria-label={t.remove}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      )}
+    </label>
+  );
+}
+
+function LibraryPills({ section }: { section: Section }) {
+  const t = useT();
+  const open = useNav((s) => s.open);
+  const pills: { section: Section; route: Route; label: string }[] = [
+    { section: "likes", route: { name: "likes" }, label: t.likes },
+    { section: "playlists", route: { name: "playlists" }, label: t.playlists },
+    { section: "history", route: { name: "history" }, label: t.history },
+    { section: "local", route: { name: "local" }, label: t.localMusic },
+  ];
+  return (
+    <div className="m-pills" role="navigation" aria-label={t.library}>
+      {pills.map((pill) => {
+        const active = section === pill.section;
+        return (
+          <button
+            key={pill.section}
+            type="button"
+            className={`m-pill s-glass${active ? " on" : ""}`}
+            aria-current={active ? "page" : undefined}
+            onClick={() => open(pill.section, pill.route)}
+          >
+            {pill.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function MobileTopBar() {
+  const t = useT();
+  const section = useNav((s) => s.section);
+  const routeName = useNav((s) => s.route.name);
+  const canBack = useNav((s) => s.stack.length > 0);
+  const back = useNav((s) => s.back);
+  const onSearch = routeName === "search";
+  const onLibrary = LIBRARY_SECTIONS.has(section) && !onSearch;
+  if (!canBack && !onSearch && !onLibrary) return null;
+
+  return (
+    <header className="m-top">
+      {(canBack || onSearch) && (
+        <div className="m-top-row">
+          {canBack && (
+            <button type="button" className="m-back s-glass" onClick={back} aria-label={t.back} title={t.back}>
+              <Icon name="back" size={18} />
+            </button>
+          )}
+          {onSearch && <MobileSearchBox />}
+        </div>
+      )}
+      {onLibrary && <LibraryPills section={section} />}
+    </header>
+  );
+}
+
 /**
  * Touch-first mobile navigation shell: scrollable main viewport with top safe-area inset,
+ * compact top bar (back navigation, live search box, library pills),
  * compact mini-player above a 5-tab bottom bar (Home, Search, Library, Inbox, Settings)
  * with >= 44px touch targets and bottom safe-area padding.
  */
@@ -134,6 +254,7 @@ export default function MobileShell({ children }: { children: ReactNode }) {
 
   return (
     <div className={`m-shell relative z-10${fullOpen ? " full-open" : ""}`}>
+      <MobileTopBar />
       <main className="m-main">{children}</main>
       <div className="m-dock">
         <MiniPlayer />

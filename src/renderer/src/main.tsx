@@ -12,6 +12,7 @@ import { initActivity, subscribeActivity } from "@/lib/activity";
 import { watchLyricsSync } from "@/lib/lyricsSync";
 import { initRoom, useRoom } from "@/state/room";
 import { initConnectStore } from "@/state/connect";
+import { isAndroid, isMac } from "@shared/platform";
 import { initAnimationClock } from "@/lib/animClock";
 import { applyQuality } from "@/lib/quality";
 import { call } from "@/lib/sky";
@@ -37,7 +38,8 @@ async function boot() {
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => e.preventDefault());
   // macOS keeps its own window buttons at the top left: the title bars leave room for them (studio-shell.css)
-  document.documentElement.dataset.platform = window.sky.platform;
+  const plat = window.sky?.platform ?? (isAndroid() ? "android" : isMac() ? "darwin" : "web");
+  document.documentElement.dataset.platform = plat;
   initActivity();
   watchLyricsSync();
   initRoom();

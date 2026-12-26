@@ -80,7 +80,13 @@ export async function check(): Promise<UpdateStatus> {
 }
 
 export function download() {
-  if (status.state === "available" && !portable()) void autoUpdater.downloadUpdate();
+  if (status.state === "available" && !portable()) {
+    setStatus({ state: "downloading", version: status.version, percent: 0 });
+    void autoUpdater.downloadUpdate().catch((e) => {
+      autoInstall = false;
+      setStatus({ state: "error", message: e instanceof Error ? e.message : String(e) });
+    });
+  }
 }
 
 export function install() {
@@ -99,6 +105,10 @@ export function installNow() {
   }
   if (status.state === "available" && !portable()) {
     autoInstall = true;
-    void autoUpdater.downloadUpdate();
+    setStatus({ state: "downloading", version: status.version, percent: 0 });
+    void autoUpdater.downloadUpdate().catch((e) => {
+      autoInstall = false;
+      setStatus({ state: "error", message: e instanceof Error ? e.message : String(e) });
+    });
   }
 }

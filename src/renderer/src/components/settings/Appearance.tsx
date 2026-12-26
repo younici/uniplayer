@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { PREFS_DEFAULTS, type BackgroundKind, type Look } from "@shared/ipc";
+import { isAndroid } from "@shared/platform";
 import { PaperButton } from "@/components/ui/Buttons";
 import { useT } from "@/i18n";
 import { call } from "@/lib/sky";
@@ -27,8 +28,8 @@ export default function Appearance() {
   const set = (patch: Partial<Look>) => setPref("look", { ...useSettings.getState().prefs.look, ...patch });
   const colorLabels = { hue: t.colorHue, saturation: t.colorSaturation, lightness: t.colorLightness, code: t.colorCode };
   const [steam, setSteam] = useState(false);
-  const platform = (window as { sky?: { platform?: string } }).sky?.platform;
-  const android = platform === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
+  const platform = window.sky?.platform;
+  const android = platform === "android" || isAndroid();
   const isWin = !android && platform === "win32";
   const memorySaver = !android && prefs.memorySaver;
 

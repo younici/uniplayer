@@ -6,10 +6,18 @@
 /* ── Auto-lite mode (Android WebView & Linux WebKitGTK) ── */
 html[data-auto-lite="true"] .s-glass,
 html[data-auto-lite="true"] .m-mini,
-html[data-auto-lite="true"] .m-tabs {
+html[data-auto-lite="true"] .m-tabs,
+html[data-auto-lite="true"] .m-back,
+html[data-auto-lite="true"] .m-search,
+html[data-auto-lite="true"] .m-pill {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   background: rgba(var(--glass-rgb, 18, 18, 22), max(var(--glass-a, 0.88), 0.9));
+}
+
+html[data-auto-lite="true"] .m-pill.on {
+  background: var(--accent, var(--glow));
+  color: var(--on-accent, #0b0b0d);
 }
 
 html[data-auto-lite="true"] .s-pop,
@@ -54,6 +62,115 @@ html[data-auto-lite="true"] .studio-media video {
   visibility: hidden;
   pointer-events: none;
   transition: opacity 0.2s ease-out, visibility 0s linear 0.2s;
+}
+
+/* ── Compact mobile top bar (back, search input, library pills) ── */
+.m-top {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 8px 2px;
+}
+
+.m-top-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.m-back {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r2, 10px);
+  color: var(--text);
+  border: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.m-back:active {
+  background: var(--s-hover, rgba(255, 255, 255, 0.1));
+}
+
+.m-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 12px;
+  border-radius: var(--r2, 10px);
+  color: var(--muted);
+}
+
+.m-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.m-search input::placeholder {
+  color: var(--muted);
+}
+
+.m-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.m-search-clear {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.m-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 0 0 2px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.m-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.m-pill {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.m-pill.on {
+  color: var(--on-accent, #0b0b0d);
+  background: var(--accent, var(--glow));
 }
 
 .m-main {

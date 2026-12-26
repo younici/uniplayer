@@ -108,11 +108,20 @@ fn parse_ws_sort(raw: Option<&Value>) -> WsSort {
 }
 
 fn is_safe_bg_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !Path::new(name).is_absolute()
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// Recursively overlays JSON object keys so partial nested patches such as
@@ -1476,7 +1485,16 @@ impl UniPlayerRuntime {
                     }
                 }
                 if next_prefs.proxy != prev_prefs.proxy {
-                    let password = self.vault.get(SECRET_PROXY_PASSWORD).await.ok().flatten();
+                    let target_changed = next_prefs.proxy.url != prev_prefs.proxy.url
+                        || next_prefs.proxy.username != prev_prefs.proxy.username;
+                    let password = if target_changed {
+                        if let Err(err) = self.vault.delete(SECRET_PROXY_PASSWORD).await {
+                            tracing::warn!(%err, "failed to clear stale proxy password");
+                        }
+                        None
+                    } else {
+                        self.vault.get(SECRET_PROXY_PASSWORD).await.ok().flatten()
+                    };
                     let _ = self.http.apply_settings(next_prefs.proxy, password);
                 }
                 ok_null()
@@ -1591,14 +1609,25 @@ impl UniPlayerRuntime {
             }
             "update:installNow" => {
                 let tx = self.events_tx.clone();
+                let last_emitted = Arc::new(std::sync::Mutex::new(None::<UpdateStatus>));
+                let progress_last = Arc::clone(&last_emitted);
                 let progress = Box::new(move |status: UpdateStatus| {
+                    if let Ok(mut guard) = progress_last.lock() {
+                        *guard = Some(status.clone());
+                    }
                     let _ = tx.send(crate::events::RuntimeEvent::from_serializable(
                         channels::UPDATE_STATUS,
                         &status,
                     ));
                 });
                 let status = self.updater.install_now(progress).await.map_err(core_err)?;
-                self.emit_typed(channels::UPDATE_STATUS, &status);
+                let already_emitted = last_emitted
+                    .lock()
+                    .ok()
+                    .is_some_and(|guard| guard.as_ref() == Some(&status));
+                if !already_emitted {
+                    self.emit_typed(channels::UPDATE_STATUS, &status);
+                }
                 ok_json(status)
             }
 

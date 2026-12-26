@@ -86,9 +86,36 @@ class UniPlayerMediaService : MediaSessionService() {
             }
         }
 
+        val sessionCallback = object : MediaSession.Callback {
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+            ): MediaSession.ConnectionResult {
+                val isOwnApp = controller.uid == android.os.Process.myUid()
+                val isTrustedSystem = session.isMediaNotificationController(controller) ||
+                    session.isAutoCompanionController(controller)
+                if (isOwnApp || isTrustedSystem) {
+                    return MediaSession.ConnectionResult.AcceptedResultBuilder(session).build()
+                }
+                // Strip media-mutation commands for external controllers so third-party apps
+                // cannot swap stream items or hijack playback state.
+                val restrictedCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+                    .buildUpon()
+                    .remove(Player.COMMAND_SET_MEDIA_ITEM)
+                    .remove(Player.COMMAND_SET_MEDIA_ITEMS_METADATA)
+                    .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+                    .remove(Player.COMMAND_PREPARE)
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailablePlayerCommands(restrictedCommands)
+                    .build()
+            }
+        }
+
         player = exoPlayer
         mediaSession = MediaSession.Builder(this, forwardingPlayer)
             .setId("uniplayer-media-session")
+            .setCallback(sessionCallback)
             .build()
     }
 

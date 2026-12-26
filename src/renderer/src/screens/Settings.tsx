@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { PREFS_DEFAULTS, type AppInfo, type HotkeyAction, type NetCheck } from "@shared/ipc";
+import { isAndroid } from "@shared/platform";
 import type { AutopilotMode } from "@shared/types";
 import Appearance from "@/components/settings/Appearance";
 import Equalizer from "@/components/settings/Equalizer";
@@ -25,11 +26,6 @@ import { useUi } from "@/state/ui";
 import { useViewState } from "@/state/viewState";
 
 const RELEASES = "https://github.com/younici/uniplayer/releases/latest";
-
-function isAndroidPlatform(): boolean {
-  const p = (window as { sky?: { platform?: string } }).sky?.platform;
-  return p === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
-}
 
 function OutputDevice() {
   const t = useT();
@@ -103,6 +99,21 @@ function Updates({ info }: { info: AppInfo | null }) {
   const update = useSystem((s) => s.update);
   const auto = useSettings((s) => s.prefs.checkUpdates);
   const setPref = useSettings((s) => s.setPref);
+  const toast = useUi((s) => s.showToast);
+  const [installing, setInstalling] = useState(false);
+  useEffect(() => {
+    if (update.state === "downloading" || update.state === "error" || update.state === "none") {
+      setInstalling(false);
+    }
+  }, [update.state]);
+  const installNow = () => {
+    if (installing) return;
+    setInstalling(true);
+    void call("update:installNow").catch((err) => {
+      setInstalling(false);
+      toast(err instanceof Error ? err.message : t.upError);
+    });
+  };
   let line: string;
   switch (update.state) {
     case "checking":
@@ -146,7 +157,11 @@ function Updates({ info }: { info: AppInfo | null }) {
           )
         }
       >
-        {canInstall && <MarkerButton onClick={() => void call("update:installNow")}>{t.upInstallNow}</MarkerButton>}
+        {canInstall && (
+          <MarkerButton disabled={installing} onClick={installNow}>
+            {t.upInstallNow}
+          </MarkerButton>
+        )}
         {update.state === "downloading" && (
           <MarkerButton disabled>{`${Math.round(update.percent)}%`}</MarkerButton>
         )}
@@ -328,7 +343,7 @@ type Tab = "playback" | "ai" | "look" | "premium" | "app" | "hidden" | "network"
 
 export default function Settings() {
   const t = useT();
-  const android = isAndroidPlatform();
+  const android = window.sky?.platform === "android" || isAndroid();
   const [tab, setTab] = useViewState<Tab>("settings:tab", "playback");
   const tabs: [Tab, string][] = [
     ["playback", t.secPlayback],

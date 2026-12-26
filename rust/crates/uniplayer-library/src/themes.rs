@@ -3,7 +3,7 @@
 //! Mirrors `src/main/local-themes.ts`.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -262,6 +262,39 @@ fn is_valid_workshop_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_safe_bg_file(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return false,
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "webm"
+    )
+}
+
 fn clear_bg_file_fields(look: &mut Look) {
     look.bg_file.clear();
     look.bg_file_type = BgFileType::None;
@@ -290,11 +323,16 @@ fn clean_look(raw: Look) -> Look {
     } else {
         String::new()
     };
+    let (bg_file, bg_file_type) = if is_safe_bg_file(&raw.bg_file) {
+        (raw.bg_file, raw.bg_file_type)
+    } else {
+        (String::new(), BgFileType::None)
+    };
     Look {
         design: Design::Studio,
         bg: raw.bg,
-        bg_file: raw.bg_file,
-        bg_file_type: raw.bg_file_type,
+        bg_file,
+        bg_file_type,
         bg_source: Some(raw.bg_source.unwrap_or(BgSource::None)),
         steam_workshop_id: Some(steam_workshop_id),
         bg_blur: clamp_int(raw.bg_blur, 0.0, 40.0, d.bg_blur),
@@ -394,5 +432,45 @@ mod tests {
 
         let remaining = store.delete(&list[0].id).unwrap();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn strips_unsafe_bg_file_names() {
+        for bad in [
+            "",
+            "../../secrets.json",
+            "C:foo.png",
+            "sub/wall.png",
+            "sub\\wall.png",
+            "wall.png\0.jpg",
+            "wall.exe",
+            ".png",
+            "bad name.png",
+        ] {
+            let cleaned = clean_look(Look {
+                bg: BackgroundKind::File,
+                bg_file: bad.to_string(),
+                bg_file_type: BgFileType::Image,
+                ..Look::default()
+            });
+            assert!(
+                cleaned.bg_file.is_empty(),
+                "expected {bad:?} to be stripped"
+            );
+            assert_eq!(
+                cleaned.bg_file_type,
+                BgFileType::None,
+                "expected {bad:?} to clear bg_file_type"
+            );
+        }
+
+        let valid = clean_look(Look {
+            bg: BackgroundKind::File,
+            bg_file: "wall_01-dark.WEBM".to_string(),
+            bg_file_type: BgFileType::Video,
+            ..Look::default()
+        });
+        assert_eq!(valid.bg_file, "wall_01-dark.WEBM");
+        assert_eq!(valid.bg_file_type, BgFileType::Video);
     }
 }

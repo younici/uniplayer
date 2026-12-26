@@ -1,3 +1,4 @@
+import { isAndroid } from "@shared/platform";
 import { Row, Section, Toggle } from "@/components/settings/Controls";
 import { PaperButton } from "@/components/ui/Buttons";
 import { useT } from "@/i18n";
@@ -5,25 +6,22 @@ import { useLyricsSync } from "@/lib/lyricsSync";
 import { call } from "@/lib/sky";
 import { useSettings } from "@/state/settings";
 
-function isAndroidPlatform(): boolean {
-  const p = (window as { sky?: { platform?: string } }).sky?.platform;
-  return p === "android" || (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
-}
-
 /** Settings → AI voice-to-text: master toggle for local Whisper speech-to-text lyrics sync and model management. */
 export default function LyricsSync() {
   const t = useT();
-  const android = isAndroidPlatform();
+  const android = window.sky?.platform === "android" || isAndroid();
   const on = useSettings((s) => s.prefs.autoSyncLyrics);
   const setPref = useSettings((s) => s.setPref);
   const status = useLyricsSync((s) => s.status);
   const accurate = useSettings((s) => s.prefs.accurateSync);
   const download = () => void call("lyricsSync:download").then((s) => useLyricsSync.setState({ status: s }));
-  const remove = () => void call("lyricsSync:deleteModel").then((s) => useLyricsSync.setState({ status: s }));
+  const remove = () => {
+    if (on) setPref("autoSyncLyrics", false);
+    void call("lyricsSync:deleteModel").then((s) => useLyricsSync.setState({ status: s }));
+  };
 
   const turnOff = () => {
     setPref("autoSyncLyrics", false);
-    if (accurate) setPref("accurateSync", false);
   };
 
   const state =

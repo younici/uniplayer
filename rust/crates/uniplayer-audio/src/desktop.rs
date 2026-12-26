@@ -7,6 +7,8 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
@@ -27,7 +29,7 @@ use symphonia::core::units::Time;
 use tokio::sync::{broadcast, mpsc};
 use uniplayer_core::{AudioBackend, AudioCommand, AudioEvent, AudioTrackMeta, CoreError};
 use uniplayer_types::{ErrorCode, StreamProtocol};
-use url::Url;
+use url::{Host, Url};
 
 use crate::dsp::{CrossfadeState, FftAnalyzer, TenBandEq};
 use crate::hls::{HlsPlaylist, best_variant, parse_playlist};
@@ -49,6 +51,21 @@ const FFT_INTERVAL_MS: u64 = 33;
 
 /// Interval at which `AudioEvent::Time` updates are broadcast while playing.
 const TIME_INTERVAL_MS: u64 = 250;
+
+/// Maximum HLS playlist response body size (2 MiB).
+const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum single HLS init/media segment response body size (32 MiB).
+const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum progressive remote audio response body size (128 MiB).
+const MAX_PROGRESSIVE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum number of HTTP redirects followed for remote audio fetches.
+const MAX_REDIRECTS: usize = 10;
+
+/// Allowed lowercase file extensions for `file://` progressive audio playback.
+const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "aac", "flac", "ogg", "opus", "wav"];
 
 /// Metadata describing an available desktop audio output device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +114,20 @@ pub struct DesktopAudioBackend {
 impl DesktopAudioBackend {
     /// Spawns the dedicated `cpal` output thread and Tokio playback coordinator task.
     pub fn new() -> Result<Self, CoreError> {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            match validate_remote_audio_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(reason) => attempt.error(format!("blocked redirect target: {reason}")),
+            }
+        });
         let http = reqwest::Client::builder()
             .user_agent("UniPlayer/4.0")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .redirect(redirect_policy)
             .build()
             .map_err(|err| CoreError::Other(format!("failed to build HTTP client: {err}")))?;
 
@@ -452,36 +481,232 @@ fn is_current(generation: &AtomicU64, target_generation: u64) -> bool {
     generation.load(Ordering::SeqCst) == target_generation
 }
 
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+/// Validates that a remote audio or playlist URL uses HTTPS and does not target local, private,
+/// link-local, unspecified, or multicast hosts/IPs.
+fn validate_remote_audio_url(url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url).map_err(|err| format!("invalid URL: {err}"))?;
+    if parsed.scheme() != "https" {
+        return Err("only https URLs are allowed".into());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "URL is missing a host".to_string())?;
+    match host {
+        Host::Ipv4(v4) => {
+            if is_blocked_ipv4(v4) {
+                return Err("disallowed IPv4 host".into());
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_blocked_ipv6(v6) {
+                return Err("disallowed IPv6 host".into());
+            }
+        }
+        Host::Domain(domain) => {
+            let trimmed = domain.trim_end_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty()
+                || trimmed == "localhost"
+                || trimmed.ends_with(".localhost")
+                || trimmed.ends_with(".local")
+                || trimmed.ends_with(".internal")
+            {
+                return Err("disallowed hostname".into());
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                if is_blocked_ip(ip) {
+                    return Err("disallowed IP literal host".into());
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn validate_playlist_urls(playlist: &HlsPlaylist) -> Result<(), String> {
+    match playlist {
+        HlsPlaylist::Master(variants) => {
+            for variant in variants {
+                validate_remote_audio_url(&variant.uri)?;
+            }
+        }
+        HlsPlaylist::Media(media) => {
+            if let Some(init) = &media.init_segment {
+                validate_remote_audio_url(&init.uri)?;
+            }
+            for seg in &media.segments {
+                validate_remote_audio_url(&seg.uri)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_allowed_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .is_some_and(|ext| ALLOWED_AUDIO_EXTENSIONS.contains(&ext.as_str()))
+}
+
+fn validate_local_audio_path(raw_url: &str) -> Result<PathBuf, (ErrorCode, String)> {
+    let parsed = Url::parse(raw_url)
+        .map_err(|err| (ErrorCode::NotFound, format!("invalid file URL: {err}")))?;
+    let path = parsed.to_file_path().map_err(|_| {
+        (
+            ErrorCode::NotFound,
+            "file URL is not a valid local path".into(),
+        )
+    })?;
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err((
+            ErrorCode::Unavailable,
+            "file URL must not contain parent directory traversal".into(),
+        ));
+    }
+    if !has_allowed_audio_extension(&path) {
+        return Err((
+            ErrorCode::Unavailable,
+            "file URL does not have an allowed audio extension".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(&path).map_err(|err| {
+        (
+            ErrorCode::NotFound,
+            format!("cannot resolve local file: {err}"),
+        )
+    })?;
+    if !has_allowed_audio_extension(&canonical) {
+        return Err((
+            ErrorCode::Unavailable,
+            "resolved local file does not have an allowed audio extension".into(),
+        ));
+    }
+    let metadata = std::fs::metadata(&canonical).map_err(|err| {
+        (
+            ErrorCode::NotFound,
+            format!("cannot inspect local file: {err}"),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err((
+            ErrorCode::Unavailable,
+            "local file path is not a regular file".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+async fn read_bounded_bytes(
+    mut res: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (ErrorCode, String)> {
+    if let Some(len) = res.content_length() {
+        if len > max_bytes as u64 {
+            return Err((
+                ErrorCode::Unavailable,
+                format!("response exceeds maximum allowed size of {max_bytes} bytes"),
+            ));
+        }
+    }
+    let initial_cap = res
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|err| (ErrorCode::Offline, format!("stream read failed: {err}")))?
+    {
+        let next_len = out.len().checked_add(chunk.len());
+        match next_len {
+            Some(total) if total <= max_bytes => out.extend_from_slice(&chunk),
+            _ => {
+                return Err((
+                    ErrorCode::Unavailable,
+                    format!("response exceeds maximum allowed size of {max_bytes} bytes"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn fetch_and_parse_hls(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<HlsPlaylist, (ErrorCode, String)> {
-    let text = http
-        .get(url)
+    let validated = validate_remote_audio_url(url)
+        .map_err(|msg| (ErrorCode::Unavailable, format!("blocked HLS URL: {msg}")))?;
+    let res = http
+        .get(validated.clone())
         .send()
         .await
         .map_err(|err| (ErrorCode::Offline, format!("HLS fetch failed: {err}")))?
         .error_for_status()
-        .map_err(|err| (ErrorCode::Unavailable, format!("HLS HTTP error: {err}")))?
-        .text()
-        .await
-        .map_err(|err| (ErrorCode::Offline, format!("HLS read failed: {err}")))?;
+        .map_err(|err| (ErrorCode::Unavailable, format!("HLS HTTP error: {err}")))?;
+    let bytes = read_bounded_bytes(res, MAX_PLAYLIST_BYTES).await?;
+    let text = String::from_utf8(bytes).map_err(|err| {
+        (
+            ErrorCode::ApiChanged,
+            format!("HLS playlist is not UTF-8: {err}"),
+        )
+    })?;
 
-    parse_playlist(&text, url).map_err(|err| (ErrorCode::ApiChanged, err.to_string()))
+    let playlist = parse_playlist(&text, validated.as_str())
+        .map_err(|err| (ErrorCode::ApiChanged, err.to_string()))?;
+    validate_playlist_urls(&playlist)
+        .map_err(|msg| (ErrorCode::Unavailable, format!("blocked HLS URI: {msg}")))?;
+    Ok(playlist)
 }
 
-async fn fetch_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, (ErrorCode, String)> {
-    let bytes = http
-        .get(url)
+async fn fetch_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let validated = validate_remote_audio_url(url)
+        .map_err(|msg| (ErrorCode::Unavailable, format!("blocked stream URL: {msg}")))?;
+    let res = http
+        .get(validated)
         .send()
         .await
         .map_err(|err| (ErrorCode::Offline, format!("stream fetch failed: {err}")))?
         .error_for_status()
-        .map_err(|err| (ErrorCode::Unavailable, format!("stream HTTP error: {err}")))?
-        .bytes()
-        .await
-        .map_err(|err| (ErrorCode::Offline, format!("stream read failed: {err}")))?;
-    Ok(bytes.to_vec())
+        .map_err(|err| (ErrorCode::Unavailable, format!("stream HTTP error: {err}")))?;
+    read_bounded_bytes(res, max_bytes).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -539,7 +764,7 @@ async fn stream_hls(
     }
 
     let init_bytes = match &media.init_segment {
-        Some(init) => fetch_bytes(&http, &init.uri).await?,
+        Some(init) => fetch_bytes(&http, &init.uri, MAX_SEGMENT_BYTES).await?,
         None => Vec::new(),
     };
     if !is_current(&generation, target_generation) {
@@ -556,7 +781,7 @@ async fn stream_hls(
 
         let segment_bytes = match prefetched_next.take() {
             Some(result) => result?,
-            None => fetch_bytes(&http, &media.segments[idx].uri).await?,
+            None => fetch_bytes(&http, &media.segments[idx].uri, MAX_SEGMENT_BYTES).await?,
         };
         if !is_current(&generation, target_generation) {
             return Ok(());
@@ -566,7 +791,7 @@ async fn stream_hls(
             let next_http = http.clone();
             let next_uri = media.segments[idx + 1].uri.clone();
             Some(tokio::spawn(async move {
-                fetch_bytes(&next_http, &next_uri).await
+                fetch_bytes(&next_http, &next_uri, MAX_SEGMENT_BYTES).await
             }))
         } else {
             None
@@ -631,16 +856,12 @@ async fn stream_progressive(
     event_tx: broadcast::Sender<AudioEvent>,
 ) -> Result<(), (ErrorCode, String)> {
     let ext = url_extension(&loaded.url);
-    let source: Box<dyn MediaSource> = if loaded.url.starts_with("file://") {
-        let parsed = Url::parse(&loaded.url)
-            .map_err(|err| (ErrorCode::NotFound, format!("invalid file URL: {err}")))?;
-        let path = parsed.to_file_path().map_err(|_| {
-            (
-                ErrorCode::NotFound,
-                "file URL is not a valid local path".into(),
-            )
-        })?;
-        let file = File::open(&path).map_err(|err| {
+    let is_file_url = Url::parse(&loaded.url)
+        .ok()
+        .is_some_and(|parsed| parsed.scheme() == "file");
+    let source: Box<dyn MediaSource> = if is_file_url {
+        let canonical = validate_local_audio_path(&loaded.url)?;
+        let file = File::open(&canonical).map_err(|err| {
             (
                 ErrorCode::NotFound,
                 format!("cannot open local file: {err}"),
@@ -648,7 +869,7 @@ async fn stream_progressive(
         })?;
         Box::new(file)
     } else {
-        let bytes = fetch_bytes(&http, &loaded.url).await?;
+        let bytes = fetch_bytes(&http, &loaded.url, MAX_PROGRESSIVE_BYTES).await?;
         if !is_current(&generation, target_generation) {
             return Ok(());
         }
@@ -1036,5 +1257,39 @@ where
             };
             *slot = T::from_sample(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_remote_audio_urls_against_ssrf() {
+        assert!(validate_remote_audio_url("https://cf-hls-media.sndcdn.com/track.m3u8").is_ok());
+        assert!(validate_remote_audio_url("http://cf-hls-media.sndcdn.com/track.m3u8").is_err());
+        assert!(validate_remote_audio_url("file:///etc/passwd").is_err());
+        assert!(validate_remote_audio_url("https://localhost/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://localhost./audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://printer.local/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://service.internal/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://127.0.0.1/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://10.0.0.1/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://172.16.5.4/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://192.168.1.10/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_remote_audio_url("https://0.0.0.0/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://224.0.0.1/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://[::1]/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://[::ffff:127.0.0.1]/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://[fc00::1]/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://[fe80::1]/audio.mp3").is_err());
+        assert!(validate_remote_audio_url("https://[ff02::1]/audio.mp3").is_err());
+    }
+
+    #[test]
+    fn rejects_non_audio_and_traversal_file_urls() {
+        assert!(validate_local_audio_path("file:///etc/passwd").is_err());
+        assert!(validate_local_audio_path("file:///tmp/../tmp/song.mp3").is_err());
     }
 }

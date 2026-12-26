@@ -3,7 +3,7 @@
 //! Mirrors `src/main/local-tracks.ts`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -52,6 +52,9 @@ pub struct LocalTrackEntry {
     pub cover: bool,
     /// Timestamp (ms since epoch) when the track was added.
     pub added: u64,
+    /// `true` only when the audio file was copied into `imports_dir` by [`LocalTracksStore::add_from_bytes`].
+    #[serde(default)]
+    pub imported: bool,
 }
 
 /// Audio file payload imported from raw bytes (e.g., Android `MediaStore` or SAF content URIs).
@@ -247,7 +250,7 @@ impl LocalTracksStore {
             let covers_dir = self.covers_dir.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
-                read_entry_from_path(id, path, covers_dir, None, None, None, None).await
+                read_entry_from_path(id, path, covers_dir, None, None, None, None, false).await
             }));
         }
 
@@ -318,6 +321,7 @@ impl LocalTracksStore {
                 item.title,
                 item.artist,
                 item.duration_ms,
+                true,
             )
             .await;
             entry.added = now_ms();
@@ -378,9 +382,21 @@ impl LocalTracksStore {
         let cover = self.covers_dir.join(format!("{id}.jpg"));
         let _ = tokio::fs::remove_file(&cover).await;
 
-        let audio = Path::new(&entry.path);
-        if audio.starts_with(&self.imports_dir) {
-            let _ = tokio::fs::remove_file(audio).await;
+        if entry.imported {
+            let audio = Path::new(&entry.path);
+            let has_parent_dir = audio
+                .components()
+                .any(|component| matches!(component, Component::ParentDir));
+            if !has_parent_dir {
+                if let (Ok(canon_audio), Ok(canon_imports)) = (
+                    tokio::fs::canonicalize(audio).await,
+                    tokio::fs::canonicalize(&self.imports_dir).await,
+                ) {
+                    if canon_audio.starts_with(&canon_imports) {
+                        let _ = tokio::fs::remove_file(&canon_audio).await;
+                    }
+                }
+            }
         }
 
         self.file.update(|state| {
@@ -470,6 +486,10 @@ struct ParsedTags {
     cover_bytes: Option<Vec<u8>>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal metadata probing helper"
+)]
 async fn read_entry_from_path(
     id: u64,
     path: PathBuf,
@@ -478,6 +498,7 @@ async fn read_entry_from_path(
     title_hint: Option<String>,
     artist_hint: Option<String>,
     duration_hint_ms: Option<u64>,
+    imported: bool,
 ) -> LocalTrackEntry {
     let stem = fallback_stem.unwrap_or_else(|| {
         path.file_stem()
@@ -564,6 +585,7 @@ async fn read_entry_from_path(
         duration_ms,
         cover,
         added: 0,
+        imported,
     }
 }
 
@@ -862,5 +884,64 @@ impl<P: MusicProvider> MusicProvider for WithLocalTracks<P> {
         } else {
             self.inner.unlike(track_id).await
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn remove_does_not_delete_unimported_or_parent_dir_files() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let imports_dir = data_dir.join("local-imports");
+        std::fs::create_dir_all(&imports_dir).unwrap();
+
+        let outside = data_dir.join("keep.mp3");
+        std::fs::write(&outside, b"not-a-real-mp3").unwrap();
+
+        let traversal_path = imports_dir.join("..").join("keep.mp3");
+        let store = LocalTracksStore::new(&data_dir);
+        let added = store.add_paths(vec![traversal_path]).await.unwrap();
+        assert_eq!(added, 1);
+
+        let entry = store.file.get().files.into_iter().next().unwrap();
+        assert!(!entry.imported);
+        assert!(store.remove(entry.id).await);
+        assert!(
+            outside.exists(),
+            "remove() must not delete non-imported files outside imports_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_only_imported_files_inside_imports_dir() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let store = LocalTracksStore::new(&data_dir);
+
+        let added = store
+            .add_from_bytes(vec![ImportedAudioFile {
+                file_name: "demo.mp3".to_string(),
+                bytes: b"demo-bytes".to_vec(),
+                title: Some("Demo".to_string()),
+                artist: Some("Artist".to_string()),
+                duration_ms: Some(1_000),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(added, 1);
+
+        let entry = store.file.get().files.into_iter().next().unwrap();
+        assert!(entry.imported);
+        let imported_path = PathBuf::from(&entry.path);
+        assert!(imported_path.exists());
+
+        assert!(store.remove(entry.id).await);
+        assert!(!imported_path.exists());
     }
 }

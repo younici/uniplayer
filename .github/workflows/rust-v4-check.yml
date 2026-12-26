@@ -29,6 +29,9 @@ jobs:
         with:
           workspaces: rust -> target
 
+      - name: Install ALSA and pkg-config for desktop-audio
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 
@@ -40,6 +43,9 @@ jobs:
 
       - name: Run workspace tests (desktop features)
         run: cargo test --manifest-path rust/Cargo.toml --workspace --features uniplayer-runtime/desktop-whisper
+
+      - name: Run workspace tests (desktop audio + whisper features)
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --features uniplayer-runtime/desktop-audio,uniplayer-runtime/desktop-whisper
 
       - name: Verify uniplayer-core and uniplayer-runtime isolation (no tauri, no default ort)
         shell: bash

@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.result.ActivityResult
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -28,7 +29,6 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 
 @InvokeArg
 class TrackMetaArg {
@@ -100,6 +100,7 @@ class KeystoreSetArgs {
 class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingCommands = ArrayDeque<() -> Unit>()
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var savedVolume: Float = 1.0f
@@ -175,12 +176,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
         override fun onPlayerError(error: PlaybackException) {
             stopPositionTicker()
-            emitEvent(JSObject().apply {
-                put("error", JSObject().apply {
-                    put("code", "unknown")
-                    put("message", error.message ?: "Playback error (${error.errorCodeName})")
-                })
-            })
+            // UniPlayerMediaService classifies and emits playback errors via errorListener.
         }
     }
 
@@ -210,7 +206,11 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 controller = mediaController
                 mediaController.addListener(playerListener)
                 applyVolume(mediaController)
+                while (pendingCommands.isNotEmpty()) {
+                    pendingCommands.removeFirst().invoke()
+                }
             }.onFailure { err ->
+                pendingCommands.clear()
                 emitEvent(JSObject().apply {
                     put("error", JSObject().apply {
                         put("code", "unavailable")
@@ -218,7 +218,24 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     })
                 })
             }
-        }, MoreExecutors.directExecutor())
+        }, ContextCompat.getMainExecutor(activity))
+    }
+
+    /**
+     * Runs [action] on the main Looper against the active [MediaController], or queues it until
+     * [connectController] completes.
+     */
+    private fun runWithController(action: (MediaController) -> Unit) {
+        mainHandler.post {
+            val active = controller
+            if (active != null) {
+                action(active)
+            } else {
+                pendingCommands.addLast {
+                    controller?.let(action)
+                }
+            }
+        }
     }
 
     private fun startPositionTicker() {
@@ -266,9 +283,23 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         trigger("audioEvent", payload)
     }
 
+    private fun parseTrackMeta(obj: JSObject?): TrackMetaArg? {
+        if (obj == null) return null
+        return TrackMetaArg().apply {
+            id = obj.optLong("id", 0L)
+            title = if (obj.isNull("title")) "" else obj.optString("title", "")
+            artist = if (obj.isNull("artist")) "" else obj.optString("artist", "")
+            artworkUrl = if (obj.isNull("artworkUrl")) {
+                null
+            } else {
+                obj.optString("artworkUrl", "").takeIf { it.isNotBlank() }
+            }
+            durationMs = obj.optLong("durationMs", 0L)
+        }
+    }
+
     private fun executeLoad(url: String, protocol: String, startAtSec: Double, autoplay: Boolean, meta: TrackMetaArg?) {
-        mainHandler.post {
-            val active = controller ?: return@post
+        runWithController { active ->
             pendingDurationMs = -1L
             val item = buildMediaItem(url, protocol, meta)
             active.setMediaItem(item, (startAtSec.coerceAtLeast(0.0) * 1000.0).toLong())
@@ -297,19 +328,20 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject("Invalid load payload")
                     return
                 }
-                val metaObj = loadObj.getJSObject("meta")
-                val meta = metaObj?.let {
-                    TrackMetaArg().apply {
-                        id = it.getLong("id")
-                        title = it.getString("title") ?: ""
-                        artist = it.getString("artist") ?: ""
-                        artworkUrl = it.getString("artworkUrl")
-                        durationMs = it.getLong("durationMs")
-                    }
+                val url = if (loadObj.isNull("url")) "" else loadObj.optString("url", "")
+                if (url.isBlank()) {
+                    invoke.reject("Stream URL cannot be empty")
+                    return
                 }
+                val protocol = if (loadObj.isNull("protocol")) {
+                    "progressive"
+                } else {
+                    loadObj.optString("protocol", "progressive")
+                }
+                val meta = parseTrackMeta(loadObj.getJSObject("meta"))
                 executeLoad(
-                    url = loadObj.getString("url") ?: "",
-                    protocol = loadObj.getString("protocol") ?: "progressive",
+                    url = url,
+                    protocol = protocol,
                     startAtSec = loadObj.optDouble("startAtSec", 0.0),
                     autoplay = loadObj.optBoolean("autoplay", true),
                     meta = meta,
@@ -318,56 +350,52 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             cmd.has("seek") -> {
                 val seekObj = cmd.getJSObject("seek")
                 val posMs = ((seekObj?.optDouble("positionSec", 0.0) ?: 0.0).coerceAtLeast(0.0) * 1000.0).toLong()
-                mainHandler.post { controller?.seekTo(posMs) }
+                runWithController { it.seekTo(posMs) }
             }
             cmd.has("setVolume") -> {
                 val volObj = cmd.getJSObject("setVolume")
-                savedVolume = (volObj?.optDouble("volume", 1.0) ?: 1.0).toFloat().coerceIn(0.0f, 1.0f)
-                mainHandler.post { controller?.let { applyVolume(it) } }
+                val volume = (volObj?.optDouble("volume", 1.0) ?: 1.0).toFloat().coerceIn(0.0f, 1.0f)
+                runWithController { active ->
+                    savedVolume = volume
+                    applyVolume(active)
+                }
             }
             cmd.has("setMuted") -> {
                 val muteObj = cmd.getJSObject("setMuted")
-                isMuted = muteObj?.optBoolean("muted", false) ?: false
-                mainHandler.post { controller?.let { applyVolume(it) } }
+                val muted = muteObj?.optBoolean("muted", false) ?: false
+                runWithController { active ->
+                    isMuted = muted
+                    applyVolume(active)
+                }
             }
             cmd.has("updateMetadata") -> {
-                val metaObj = cmd.getJSObject("updateMetadata")
-                val meta = metaObj?.let {
-                    TrackMetaArg().apply {
-                        id = it.getLong("id")
-                        title = it.getString("title") ?: ""
-                        artist = it.getString("artist") ?: ""
-                        artworkUrl = it.getString("artworkUrl")
-                        durationMs = it.getLong("durationMs")
-                    }
-                }
-                mainHandler.post {
-                    val active = controller ?: return@post
-                    val current = active.currentMediaItem ?: return@post
+                val meta = parseTrackMeta(cmd.getJSObject("updateMetadata"))
+                runWithController { active ->
+                    val current = active.currentMediaItem ?: return@runWithController
                     val updated = current.buildUpon()
                         .setMediaMetadata(buildMediaMetadata(meta))
                         .build()
                     active.replaceMediaItem(active.currentMediaItemIndex, updated)
                 }
             }
-            cmd.has("play") -> mainHandler.post { controller?.play() }
-            cmd.has("pause") -> mainHandler.post { controller?.pause() }
-            cmd.has("stop") -> mainHandler.post {
+            cmd.has("play") -> runWithController { it.play() }
+            cmd.has("pause") -> runWithController { it.pause() }
+            cmd.has("stop") -> runWithController { active ->
                 stopPositionTicker()
-                controller?.stop()
-                controller?.clearMediaItems()
+                active.stop()
+                active.clearMediaItems()
                 emitEvent("stopped")
             }
             else -> {
                 // Accept unit-variant strings ("play", "pause", "stop") passed as JSON values.
                 val raw = cmd.toString()
                 when {
-                    raw.contains("\"play\"") -> mainHandler.post { controller?.play() }
-                    raw.contains("\"pause\"") -> mainHandler.post { controller?.pause() }
-                    raw.contains("\"stop\"") -> mainHandler.post {
+                    raw.contains("\"play\"") -> runWithController { it.play() }
+                    raw.contains("\"pause\"") -> runWithController { it.pause() }
+                    raw.contains("\"stop\"") -> runWithController { active ->
                         stopPositionTicker()
-                        controller?.stop()
-                        controller?.clearMediaItems()
+                        active.stop()
+                        active.clearMediaItems()
                         emitEvent("stopped")
                     }
                 }
@@ -389,22 +417,22 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun play(invoke: Invoke) {
-        mainHandler.post { controller?.play() }
+        runWithController { it.play() }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
     @Command
     fun pause(invoke: Invoke) {
-        mainHandler.post { controller?.pause() }
+        runWithController { it.pause() }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
     @Command
     fun stop(invoke: Invoke) {
-        mainHandler.post {
+        runWithController { active ->
             stopPositionTicker()
-            controller?.stop()
-            controller?.clearMediaItems()
+            active.stop()
+            active.clearMediaItems()
             emitEvent("stopped")
         }
         invoke.resolve(JSObject().apply { put("ok", true) })
@@ -414,32 +442,37 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun seek(invoke: Invoke) {
         val args = invoke.parseArgs(SeekArgs::class.java)
         val posMs = (args.positionSec.coerceAtLeast(0.0) * 1000.0).toLong()
-        mainHandler.post { controller?.seekTo(posMs) }
+        runWithController { it.seekTo(posMs) }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
     @Command
     fun setVolume(invoke: Invoke) {
         val args = invoke.parseArgs(VolumeArgs::class.java)
-        savedVolume = args.volume.coerceIn(0.0f, 1.0f)
-        mainHandler.post { controller?.let { applyVolume(it) } }
+        val volume = args.volume.coerceIn(0.0f, 1.0f)
+        runWithController { active ->
+            savedVolume = volume
+            applyVolume(active)
+        }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
     @Command
     fun setMuted(invoke: Invoke) {
         val args = invoke.parseArgs(MutedArgs::class.java)
-        isMuted = args.muted
-        mainHandler.post { controller?.let { applyVolume(it) } }
+        val muted = args.muted
+        runWithController { active ->
+            isMuted = muted
+            applyVolume(active)
+        }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
     @Command
     fun updateMetadata(invoke: Invoke) {
         val args = invoke.parseArgs(UpdateMetadataArgs::class.java)
-        mainHandler.post {
-            val active = controller ?: return@post
-            val current = active.currentMediaItem ?: return@post
+        runWithController { active ->
+            val current = active.currentMediaItem ?: return@runWithController
             val updated = current.buildUpon()
                 .setMediaMetadata(buildMediaMetadata(args.meta))
                 .build()
@@ -482,12 +515,28 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun keystoreKeys(invoke: Invoke) {
+        runCatching {
+            val keysArray = JSArray()
+            for (key in encryptedPrefs.all.keys) {
+                keysArray.put(key)
+            }
+            invoke.resolve(JSObject().apply { put("keys", keysArray) })
+        }.onFailure { err ->
+            invoke.reject("Keystore keys listing failed: ${err.message}")
+        }
+    }
+
+    @Command
     fun openCustomTab(invoke: Invoke) {
         val args = invoke.parseArgs(OpenCustomTabArgs::class.java)
         val uri = runCatching { Uri.parse(args.url.trim()) }.getOrNull()
         val scheme = uri?.scheme?.lowercase()
-        if (uri == null || (scheme != "https" && scheme != "http")) {
-            invoke.reject("Refused to open Custom Tab for unsupported URL scheme")
+        val host = uri?.host?.lowercase()
+        val isAllowedLoopback = scheme == "http" && (host == "127.0.0.1" || host == "localhost")
+        val hasUserInfo = !uri?.userInfo.isNullOrEmpty()
+        if (uri == null || hasUserInfo || (scheme != "https" && !isAllowedLoopback)) {
+            invoke.reject("Refused to open Custom Tab for unsupported URL scheme or host")
             return
         }
         mainHandler.post {
@@ -604,6 +653,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onDestroy() {
         stopPositionTicker()
+        pendingCommands.clear()
         UniPlayerMediaService.remoteActionListener = null
         UniPlayerMediaService.errorListener = null
         controller?.removeListener(playerListener)

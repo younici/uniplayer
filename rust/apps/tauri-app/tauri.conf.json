@@ -30,8 +30,9 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/**",
-          "$APPCACHE/**"
+          "$APPCACHE/**",
+          "$APPDATA/covers/**",
+          "$APPDATA/backgrounds/**"
         ]
       }
     }
@@ -67,7 +68,7 @@
           "scheme": [
             "uniplayer"
           ],
-          "host": "oauth"
+          "host": "signin"
         },
         {
           "scheme": [

@@ -1,5 +1,5 @@
 import type { EventMap, InvokeChannel, InvokeMap, Result } from "@shared/ipc";
-import { isTauri } from "@shared/platform";
+import { isAndroid, isTauri } from "@shared/platform";
 import type { ErrorCode } from "@shared/types";
 
 interface TauriInternals {
@@ -103,6 +103,79 @@ export class SkyError extends Error {
   }
 }
 
+/**
+ * Recursively converts binary views (`Uint8Array`, `Float32Array`, `ArrayBuffer`, etc.) into
+ * plain JSON number arrays so `serde_json` receives `[...]` instead of `{"0": ...}`.
+ */
+function serializeTauriArg(val: unknown): unknown {
+  if (val instanceof ArrayBuffer) {
+    return Array.from(new Uint8Array(val));
+  }
+  if (ArrayBuffer.isView(val)) {
+    if (
+      val instanceof Uint8Array ||
+      val instanceof Int8Array ||
+      val instanceof Uint8ClampedArray ||
+      val instanceof Int16Array ||
+      val instanceof Uint16Array ||
+      val instanceof Int32Array ||
+      val instanceof Uint32Array ||
+      val instanceof Float32Array ||
+      val instanceof Float64Array
+    ) {
+      return Array.from(val);
+    }
+    return Array.from(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
+  }
+  if (Array.isArray(val)) {
+    return val.map(serializeTauriArg);
+  }
+  if (val !== null && typeof val === "object") {
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = serializeTauriArg(v);
+      }
+      return out;
+    }
+  }
+  return val;
+}
+
+let androidAudioForwarderStarted = false;
+
+/**
+ * Registers a one-time Android Media3 plugin event forwarder so events emitted by
+ * `UniPlayerMediaPlugin` flow back into Rust via `android_audio_event`.
+ */
+function ensureAndroidAudioForwarder() {
+  if (androidAudioForwarderStarted || !isAndroid() || !isTauri()) return;
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  androidAudioForwarderStarted = true;
+  let seenPrefixed = false;
+  const forward = (payload: unknown) => {
+    const event =
+      payload && typeof payload === "object" && "event" in payload
+        ? (payload as { event: unknown }).event
+        : payload;
+    if (event === undefined || event === null) return;
+    void tauri.invoke("android_audio_event", { event }).catch(() => undefined);
+  };
+  listenTauriEvent<unknown>("plugin:uniplayer-media|audioEvent", (payload) => {
+    seenPrefixed = true;
+    forward(payload);
+  });
+  listenTauriEvent<unknown>("audioEvent", (payload) => {
+    if (!seenPrefixed) forward(payload);
+  });
+}
+
+if (typeof window !== "undefined" && isAndroid() && isTauri()) {
+  ensureAndroidAudioForwarder();
+}
+
 /** Calls main (Electron IPC or Tauri v2 `sky_invoke`); resolves with the data or throws SkyError. */
 export async function call<K extends InvokeChannel>(channel: K, ...args: Parameters<InvokeMap[K]>): Promise<ReturnType<InvokeMap[K]>> {
   if (hasElectronSky()) {
@@ -112,8 +185,9 @@ export async function call<K extends InvokeChannel>(channel: K, ...args: Paramet
   }
   const tauri = getTauriInternals();
   if (tauri) {
+    ensureAndroidAudioForwarder();
     try {
-      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args });
+      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args: args.map(serializeTauriArg) });
       return unwrapResult<ReturnType<InvokeMap[K]>>(res);
     } catch (err) {
       throw toSkyError(err);
@@ -135,8 +209,9 @@ export async function invokeRaw<T>(channel: string, ...args: unknown[]): Promise
   }
   const tauri = getTauriInternals();
   if (tauri) {
+    ensureAndroidAudioForwarder();
     try {
-      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args });
+      const res = await tauri.invoke<unknown>("sky_invoke", { channel, args: args.map(serializeTauriArg) });
       return unwrapResult<T>(res);
     } catch (err) {
       throw toSkyError(err);
@@ -160,12 +235,31 @@ export function on<K extends keyof EventMap>(channel: K, listener: (payload: Eve
   return () => undefined;
 }
 
-/** Subscribes to a raw Tauri event name (such as `"audio:event"`). */
+/**
+ * Subscribes to a raw Tauri event name (such as `"audio:event"`).
+ * For `"audio:event"`, listens to both the direct event and `"sky_event"` envelopes
+ * with a direct-event latch so both emission styles work without duplicates.
+ */
 export function onRaw<T = unknown>(eventName: string, listener: (payload: T) => void): () => void {
-  if (isTauri()) {
+  if (!isTauri()) return () => undefined;
+  ensureAndroidAudioForwarder();
+  if (eventName !== "audio:event") {
     return listenTauriEvent<T>(eventName, listener);
   }
-  return () => undefined;
+  let seenDirect = false;
+  const offDirect = listenTauriEvent<T>(eventName, (payload) => {
+    seenDirect = true;
+    listener(payload);
+  });
+  const offWrapped = listenTauriEvent<SkyEventPayload>("sky_event", (evt) => {
+    if (!seenDirect && evt && evt.channel === eventName) {
+      listener(evt.payload as T);
+    }
+  });
+  return () => {
+    offDirect();
+    offWrapped();
+  };
 }
 
 export const errorCode = (err: unknown): ErrorCode => (err instanceof SkyError ? err.code : "unknown");

@@ -77,11 +77,16 @@ fn likes_from_sync(shape: LikesShape) -> LikesData {
         .playlists
         .into_iter()
         .filter_map(|entry| {
-            let playlist: Playlist = serde_json::from_value(Value::Object(entry.playlist)).ok()?;
-            Some(SavedPlaylistEntry {
-                playlist,
-                at: entry.at,
-            })
+            match serde_json::from_value::<Playlist>(Value::Object(entry.playlist)) {
+                Ok(playlist) => Some(SavedPlaylistEntry {
+                    playlist,
+                    at: entry.at,
+                }),
+                Err(err) => {
+                    tracing::warn!("sync: skipping invalid saved playlist entry: {err}");
+                    None
+                }
+            }
         })
         .collect();
     LikesData {

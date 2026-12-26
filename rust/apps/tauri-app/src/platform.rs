@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_shell::ShellExt;
+use url::Url;
 use uniplayer_core::{
     CoreError, PlatformCapabilities, PlatformHost, PlatformKind, PlatformPaths, WebViewEngine,
 };
@@ -14,32 +15,47 @@ use uniplayer_core::{
 #[cfg(target_os = "android")]
 use crate::android_bridge::AndroidMediaBridge;
 
-/// Validates that an external URL uses an allowed scheme before handing it to the OS handler.
-fn validate_external_url(url: &str) -> Result<(), CoreError> {
+/// Returns `true` only when the parsed URL targets the local loopback interface.
+fn is_loopback_host(url: &Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+}
+
+/// Validates and normalizes an external URL before handing it to the OS handler.
+fn validate_external_url(url: &str) -> Result<String, CoreError> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("uniplayer://")
-    {
-        Ok(())
-    } else {
-        Err(CoreError::Unavailable(format!(
-            "refused to open URL with unsupported scheme: {trimmed}"
-        )))
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        CoreError::Unavailable(format!("refused to open invalid external URL: {err}"))
+    })?;
+    match parsed.scheme() {
+        "https" | "http" | "uniplayer" => Ok(parsed.to_string()),
+        scheme => Err(CoreError::Unavailable(format!(
+            "refused to open URL with unsupported scheme: {scheme}"
+        ))),
     }
 }
 
-/// Validates that an OAuth authorization URL uses HTTP(S) before opening a browser or Custom Tab.
-fn validate_oauth_url(url: &str) -> Result<(), CoreError> {
+/// Validates and normalizes an OAuth authorization URL before opening a browser or Custom Tab.
+///
+/// Requires HTTPS, except for loopback callbacks on `127.0.0.1` or `localhost`.
+fn validate_oauth_url(url: &str) -> Result<String, CoreError> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Ok(())
-    } else {
-        Err(CoreError::Unavailable(format!(
-            "refused to open OAuth URL with unsupported scheme: {trimmed}"
-        )))
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        CoreError::Unavailable(format!("refused to open invalid OAuth URL: {err}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::Unavailable(
+            "refused to open OAuth URL containing embedded credentials".to_string(),
+        ));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed.to_string()),
+        "http" if is_loopback_host(&parsed) => Ok(parsed.to_string()),
+        "http" => Err(CoreError::Unavailable(
+            "refused to open non-loopback OAuth URL over plain HTTP".to_string(),
+        )),
+        scheme => Err(CoreError::Unavailable(format!(
+            "refused to open OAuth URL with unsupported scheme: {scheme}"
+        ))),
     }
 }
 
@@ -128,26 +144,26 @@ impl<R: Runtime + 'static> PlatformHost for TauriPlatformHost<R> {
     }
 
     async fn open_external_url(&self, url: &str) -> Result<(), CoreError> {
-        validate_external_url(url)?;
+        let normalized = validate_external_url(url)?;
         #[allow(deprecated)]
         self.app
             .shell()
-            .open(url, None)
+            .open(&normalized, None)
             .map_err(|err| CoreError::Other(format!("failed to open external URL: {err}")))
     }
 
     async fn open_oauth_url(&self, url: &str) -> Result<(), CoreError> {
-        validate_oauth_url(url)?;
+        let normalized = validate_oauth_url(url)?;
 
         #[cfg(target_os = "android")]
         if let Some(bridge) = &self.android_bridge {
-            return bridge.open_custom_tab(url);
+            return bridge.open_custom_tab(&normalized);
         }
 
         #[allow(deprecated)]
         self.app
             .shell()
-            .open(url, None)
+            .open(&normalized, None)
             .map_err(|err| CoreError::Other(format!("failed to open OAuth URL: {err}")))
     }
 

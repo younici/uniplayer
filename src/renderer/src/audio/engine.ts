@@ -275,6 +275,14 @@ type NativeAudioCommand =
   | { setOutputDevice: { deviceId: string | null } }
   | { prefetch: { url: string; protocol: StreamInfo["protocol"] } };
 
+type NativeRemoteAction =
+  | "playPause"
+  | "play"
+  | "pause"
+  | "next"
+  | "previous"
+  | { seek: { positionSec: number } };
+
 type NativeAudioEvent =
   | "loading"
   | "playing"
@@ -287,7 +295,7 @@ type NativeAudioEvent =
   | { snippetDetected: { trackId: number } }
   | { advanced: { trackId: number } }
   | { fftFrame: { bands: number[] } }
-  | { remoteAction: unknown };
+  | { remoteAction: NativeRemoteAction };
 
 const NATIVE_FFT_SIZE = 1024;
 const NATIVE_FFT_BINS = NATIVE_FFT_SIZE / 2;
@@ -348,6 +356,35 @@ let nativePrefetchSentId = 0;
 
 function sendNativeCommand(cmd: NativeAudioCommand): Promise<void> {
   return invokeRaw<void>("audio:command", cmd).catch(() => undefined);
+}
+
+function handleRemoteAction(action: NativeRemoteAction) {
+  void import("@/state/player").then(({ player }) => {
+    if (typeof action === "string") {
+      switch (action) {
+        case "playPause":
+          player.toggle();
+          break;
+        case "play":
+          player.play();
+          break;
+        case "pause":
+          player.pause();
+          break;
+        case "next":
+          player.next();
+          break;
+        case "previous":
+          player.prev();
+          break;
+      }
+      return;
+    }
+    if (action && typeof action === "object" && "seek" in action) {
+      const pos = action.seek?.positionSec;
+      if (Number.isFinite(pos)) player.seek(pos);
+    }
+  });
 }
 
 function handleNativeEvent(ev: NativeAudioEvent) {
@@ -413,6 +450,10 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   }
   if ("fftFrame" in ev) {
     updateNativeFft(ev.fftFrame.bands);
+    return;
+  }
+  if ("remoteAction" in ev) {
+    handleRemoteAction(ev.remoteAction);
   }
 }
 
