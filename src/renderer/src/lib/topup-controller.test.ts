@@ -326,6 +326,127 @@ test("5. rebuilding queue, starting another track, entering a room, or turning o
   assert.equal(d.pausedCount, 0);
 });
 
+test("2. all candidates filtered out triggers 3-stage fallback while strictly keeping rejectedIds excluded", async () => {
+  const seed = makeTrack(1, "Seed Artist", "Seed Song", 10);
+  const rejected = makeTrack(2, "Bad Artist", "Bad Song", 20);
+  const likedDiscovery = makeTrack(3, "Liked Artist", "Liked Song", 30);
+  const altered = makeTrack(4, "Alt Artist", "Alt Song (Slowed + Reverb)", 40);
+  const secondaryPick = makeTrack(6, "Hop2 Artist", "Hop2 Song", 60);
+  const artistTrack = makeTrack(7, "Seed Artist", "Seed Deep Cut", 10);
+  const likedReserve = makeTrack(8, "Reserve Artist", "Reserve Song", 80);
+
+  // Stage 1: relaxes recentIds / discovery liked filter / anchorAltered, NEVER rejectedIds.
+  const s1 = createHarness(
+    {
+      fetchRelated: async () => [rejected, likedDiscovery, altered],
+    },
+    { queue: [seed], index: 0 },
+    {
+      anchorTrack: seed,
+      history: [likedDiscovery],
+      likedIds: new Set([likedDiscovery.id]),
+      rejectedIds: new Set([rejected.id]),
+      autopilotMode: "discovery",
+    },
+  );
+  const o1 = await s1.controller.topUp(true);
+  assert.deepEqual(o1, { kind: "filled" });
+  const ids1 = s1.state.queue.slice(1).map((t) => t.id);
+  assert.equal(ids1.includes(rejected.id), false, "rejectedIds must NEVER be relaxed");
+  assert.equal(ids1.includes(likedDiscovery.id), true, "stage 1 should relax history/discovery likes");
+
+  // Stage 1 (anchorAltered): only altered + rejected exist.
+  const s1Alt = createHarness(
+    {
+      fetchRelated: async () => [rejected, altered],
+    },
+    { queue: [seed], index: 0 },
+    {
+      anchorTrack: seed,
+      rejectedIds: new Set([rejected.id]),
+    },
+  );
+  const o1Alt = await s1Alt.controller.topUp(true);
+  assert.deepEqual(o1Alt, { kind: "filled" });
+  assert.deepEqual(
+    s1Alt.state.queue.slice(1).map((t) => t.id),
+    [altered.id],
+  );
+
+  // Stage 2: primary seeds empty -> secondary seed (2nd hop) fills queue.
+  const calledRelated: number[] = [];
+  const s2 = createHarness(
+    {
+      fetchRelated: async (id) => {
+        calledRelated.push(id);
+        if (id === 900) return [rejected, secondaryPick];
+        return [];
+      },
+    },
+    { queue: [seed, makeTrack(900, "Hop Seed", "Hop")], index: 0, autoFrom: 1 },
+    {
+      anchorTrack: seed,
+      rejectedIds: new Set([rejected.id]),
+      recentPlayedIds: [seed.id],
+    },
+  );
+  const o2 = await s2.controller.topUp(true);
+  assert.deepEqual(o2, { kind: "filled" });
+  assert.ok(calledRelated.includes(900), "stage 2 should query secondary seed not in primary seeds");
+  assert.equal(
+    s2.state.queue.some((t) => t.id === secondaryPick.id),
+    true,
+  );
+  assert.equal(
+    s2.state.queue.some((t) => t.id === rejected.id),
+    false,
+  );
+
+  // Stage 3a: userTracks emergency reserve (excluding recentIds & rejectedIds).
+  const s3a = createHarness(
+    {
+      fetchRelated: async () => [],
+      fetchUserTracks: async (userId) => {
+        assert.equal(userId, seed.user.id);
+        return { items: [seed, rejected, artistTrack], next: null };
+      },
+    },
+    { queue: [seed], index: 0 },
+    {
+      anchorTrack: seed,
+      recentPlayedIds: [seed.id],
+      rejectedIds: new Set([rejected.id]),
+    },
+  );
+  const o3a = await s3a.controller.topUp(true);
+  assert.deepEqual(o3a, { kind: "filled" });
+  assert.deepEqual(
+    s3a.state.queue.slice(1).map((t) => t.id),
+    [artistTrack.id],
+  );
+
+  // Stage 3b: likes emergency reserve when userTracks also empty.
+  const s3b = createHarness(
+    {
+      fetchRelated: async () => [],
+      fetchUserTracks: async () => emptyPage(),
+      fetchLikes: async () => ({ items: [seed, rejected, likedReserve], next: null }),
+    },
+    { queue: [seed], index: 0 },
+    {
+      anchorTrack: seed,
+      recentPlayedIds: [seed.id],
+      rejectedIds: new Set([rejected.id]),
+    },
+  );
+  const o3b = await s3b.controller.topUp(true);
+  assert.deepEqual(o3b, { kind: "filled" });
+  assert.deepEqual(
+    s3b.state.queue.slice(1).map((t) => t.id),
+    [likedReserve.id],
+  );
+});
+
 test("3. 6+ consecutive empty pending batches keep progressing up to guard 20, and return guardExhausted if hit", async () => {
   const realTracks = [777, 778, 779, 780].map((id) => makeTrack(id, `Real Artist ${id}`, `Real Song ${id}`));
   const pending = [...Array.from({ length: 14 }, (_, i) => 500 + i), ...realTracks.map((t) => t.id)];

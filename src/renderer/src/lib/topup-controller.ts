@@ -184,6 +184,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
       let stage = "init";
       try {
         let idle = 0;
+        let appendedAny = false;
         for (let guard = 0; guard < 20 && deps.getState().queue.length - deps.getState().index <= deps.ahead; guard++) {
           const s = deps.getState();
           const prevPendingLen = s.pending.length;
@@ -198,6 +199,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             deps.setState({ pending: now.pending.slice(take.length) });
             const ordered = now.shuffle ? deps.spaceBatch(tracks, now.queue.slice(-4).map(deps.artistKey), deps.artistKey) : tracks;
             const added = append(ordered);
+            if (added > 0) appendedAny = true;
             if (added === 0 && nextPendingLen >= prevPendingLen) {
               idle++;
               if (idle >= 6) break;
@@ -214,6 +216,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             const have = new Set(deps.getState().queue.map((t) => t.id));
             deps.setState({ source: { ...s.source, cursor: page.next } });
             const added = append(page.items.filter((t) => !have.has(t.id)));
+            if (added > 0) appendedAny = true;
             if (added === 0 && page.next === prevCursor) {
               idle++;
               if (idle >= 6) break;
@@ -297,19 +300,6 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             seedWeights.push(seeds[i]!.weight);
             seedTracks.push(seedTrack);
           }
-          if (!seedLists.length) {
-            if (deps.isDev) {
-              debug("[autopilot]", {
-                seeds: seeds.map((s) => s.id),
-                fulfilled: fulfilledCount,
-                failed: failedCount,
-                empty: emptyCount,
-                poolBefore,
-                chosen: 0,
-              });
-            }
-            return { kind: "failed", reason: fulfilledCount === 0 && failedCount > 0 ? "relatedFailed" : "relatedEmpty" };
-          }
           const recentHistory = sig.history.slice(0, 200);
           const qNow = deps.getState().queue;
           const tail = qNow.slice(-200);
@@ -320,8 +310,7 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
           const tailArtists = qNow.slice(-4).map(deps.primaryArtistKey);
           const familiarArtists = new Set(recentHistory.map(deps.primaryArtistKey).filter(Boolean));
           const anchorForRules = sig.anchorTrack ?? cur;
-          stage = "rank";
-          const picks = deps.rankAutopilotCandidates(seedLists, {
+          const baseRankOpts: RankCandidatesOptions = {
             recentIds,
             recentTitleKeys,
             tailArtists,
@@ -338,11 +327,137 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
             anchorAltered: anchorForRules ? deps.isAlteredVersion(anchorForRules.title) : false,
             preferFullPlayable: true,
             maxPerArtist: 1,
-          });
+          };
+
+          let picks: Track[] = [];
+          let fallbackStage = "primary";
+          if (seedLists.length > 0) {
+            stage = "rank";
+            picks = deps.rankAutopilotCandidates(seedLists, baseRankOpts);
+
+            // Stage 1: relax recent history, discovery likes filter, and altered-version filter.
+            // `rejectedIds` is NEVER relaxed.
+            if (!picks.length) {
+              stage = "fallback1";
+              fallbackStage = "stage1";
+              const relaxedRecentIds = new Set<number>([
+                ...tail.map((t) => t.id),
+                ...sig.recentPlayedIds,
+                ...sig.history.slice(0, 30).map((t) => t.id),
+              ]);
+              const relaxedNoHistoryIds = new Set<number>([...tail.map((t) => t.id), ...sig.recentPlayedIds]);
+              const relaxedHistoryTitleKeys = new Set<string>(
+                tail.map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
+              );
+              const discoveryLikedOverride = sig.autopilotMode === "discovery" ? undefined : sig.likedIds;
+              picks = deps.rankAutopilotCandidates(seedLists, {
+                ...baseRankOpts,
+                recentIds: relaxedRecentIds,
+                likedIds: discoveryLikedOverride,
+              });
+              if (!picks.length) {
+                picks = deps.rankAutopilotCandidates(seedLists, {
+                  ...baseRankOpts,
+                  recentIds: relaxedNoHistoryIds,
+                  recentTitleKeys: relaxedHistoryTitleKeys,
+                  likedIds: discoveryLikedOverride,
+                });
+              }
+              if (!picks.length) {
+                picks = deps.rankAutopilotCandidates(seedLists, {
+                  ...baseRankOpts,
+                  recentIds: relaxedNoHistoryIds,
+                  recentTitleKeys: relaxedHistoryTitleKeys,
+                  likedIds: discoveryLikedOverride,
+                  anchorAltered: true,
+                });
+              }
+            }
+          }
+
+          // Stage 2: expand seeds (2nd hop) using recent autopilot tracks or older completed tracks.
+          if (!picks.length) {
+            const primaryIds = new Set(seeds.map((s) => s.id));
+            const secondary: Track[] = [];
+            const seenSec = new Set<number>();
+            const autoSlice = deps.getState().autoFrom >= 0 ? qNow.slice(deps.getState().autoFrom) : [];
+            for (const candidate of [...autoSlice.slice().reverse(), ...sig.completedTracks.slice().reverse()]) {
+              if (deps.isLocalTrack(candidate.id) || candidate.id <= 0) continue;
+              if (primaryIds.has(candidate.id) || seenSec.has(candidate.id)) continue;
+              seenSec.add(candidate.id);
+              secondary.push(candidate);
+              if (secondary.length >= 2) break;
+            }
+            if (secondary.length > 0) {
+              stage = "fallback2";
+              fallbackStage = "stage2";
+              const secSettled = await Promise.allSettled(secondary.map((sec) => deps.fetchRelated(sec.id)));
+              if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+              const secLists: Track[][] = [];
+              const secWeights: number[] = [];
+              const secTracks: Track[] = [];
+              for (let i = 0; i < secSettled.length; i++) {
+                const res = secSettled[i]!;
+                if (res.status !== "fulfilled") continue;
+                const list = res.value.filter(deps.playable);
+                if (!list.length) continue;
+                secLists.push(list);
+                secWeights.push(0.85);
+                secTracks.push(secondary[i]!);
+              }
+              if (secLists.length > 0) {
+                const relaxedSecRecentIds = new Set<number>([...tail.map((t) => t.id), ...sig.recentPlayedIds]);
+                const relaxedSecTitleKeys = new Set<string>(
+                  tail.map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
+                );
+                picks = deps.rankAutopilotCandidates(secLists, {
+                  ...baseRankOpts,
+                  recentIds: relaxedSecRecentIds,
+                  recentTitleKeys: relaxedSecTitleKeys,
+                  seedWeights: secWeights,
+                  seedTracks: secTracks,
+                  likedIds: sig.autopilotMode === "discovery" ? undefined : sig.likedIds,
+                  anchorAltered: true,
+                });
+              }
+            }
+          }
+
+          // Stage 3: emergency reserve (seed artist tracks, then shuffled user likes).
+          if (!picks.length) {
+            stage = "fallback3";
+            fallbackStage = "stage3";
+            const reserveSeed =
+              seedTracks.find((t) => t.user.id > 0) ??
+              (anchorForRules && !deps.isLocalTrack(anchorForRules.id) && anchorForRules.user.id > 0 ? anchorForRules : null);
+            const filterReserve = (items: Track[]) =>
+              items.filter((t) => deps.playable(t) && !recentIds.has(t.id) && !sig.rejectedIds.has(t.id));
+            if (reserveSeed) {
+              try {
+                const artistPage = await deps.fetchUserTracks(reserveSeed.user.id, null);
+                if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+                picks = filterReserve(artistPage.items).slice(0, 8);
+              } catch (err) {
+                warn("[topUp]", "fallback3:userTracks", err);
+              }
+            }
+            if (!picks.length) {
+              try {
+                const likesPage = await deps.fetchLikes(null);
+                if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+                picks = deps.shuffled(filterReserve(likesPage.items)).slice(0, 8);
+              } catch (err) {
+                warn("[topUp]", "fallback3:likes", err);
+              }
+            }
+          }
+
           const from = deps.getState().queue.length;
           const added = append(picks);
+          if (added > 0) appendedAny = true;
           if (deps.isDev) {
             debug("[autopilot]", {
+              stage: fallbackStage,
               seeds: seeds.map((s) => s.id),
               fulfilled: fulfilledCount,
               failed: failedCount,
@@ -352,7 +467,13 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
               chosen: added,
             });
           }
-          if (!added) return { kind: "failed", reason: "allFiltered" };
+          if (!added) {
+            if (appendedAny) return { kind: "filled" };
+            if (!seedLists.length) {
+              return { kind: "failed", reason: fulfilledCount === 0 && failedCount > 0 ? "relatedFailed" : "relatedEmpty" };
+            }
+            return { kind: "failed", reason: "allFiltered" };
+          }
           if (deps.getState().autoFrom < 0) deps.setState({ autoFrom: from });
           idle = 0;
         }
