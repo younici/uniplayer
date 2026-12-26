@@ -16,14 +16,20 @@ export function Section({ title, children }: { title: string; children: ReactNod
 /** One setting: label and hint on the left, the control on the right (or, `wide` for many choices, under them). */
 export function Row({ label, hint, children, htmlFor, wide = false }: { label: string; hint?: ReactNode; children: ReactNode; htmlFor?: string; wide?: boolean }) {
   return (
-    <div className={`flex rounded-md px-3 py-2.5 hover:bg-[var(--row-hover)] ${wide ? "flex-col items-start gap-2.5" : "items-center gap-6"}`}>
+    <div
+      className={`flex rounded-md px-3 py-2.5 hover:bg-[var(--row-hover)] ${
+        wide
+          ? "flex-col items-start gap-2.5"
+          : "flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-6"
+      }`}
+    >
       <div className="min-w-0 flex-1">
         <label htmlFor={htmlFor} className="block font-medium text-text">
           {label}
         </label>
         {hint && <div className="mt-0.5 text-sm text-muted">{hint}</div>}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className={`flex min-w-0 max-w-full flex-wrap items-center gap-2 ${wide ? "w-full" : "sm:shrink-0"}`}>{children}</div>
     </div>
   );
 }
@@ -52,7 +58,7 @@ export function Toggle({ on, onChange, label, disabled = false, id }: { on: bool
 /** Pick one of a few: torn paper chips (the active one glows). */
 export function Choice<T extends string>({ value, options, onChange, label, disabled = false }: { value: T; options: [T, string][]; onChange: (v: T) => void; label: string; disabled?: boolean }) {
   return (
-    <div role="radiogroup" aria-label={label} aria-disabled={disabled || undefined} className="flex flex-wrap gap-1.5">
+    <div role="radiogroup" aria-label={label} aria-disabled={disabled || undefined} className="flex max-w-full flex-wrap gap-1.5">
       {options.map(([v, text]) => (
         <button
           key={v}
@@ -61,7 +67,7 @@ export function Choice<T extends string>({ value, options, onChange, label, disa
           aria-checked={value === v}
           disabled={disabled}
           onClick={() => onChange(v)}
-          className={`torn px-3 py-1 text-sm transition-colors disabled:cursor-not-allowed ${value === v ? "marker-fill font-semibold" : "paper-fill text-muted hover:text-text"}`}
+          className={`torn max-w-full px-3 py-1 text-sm transition-colors disabled:cursor-not-allowed ${value === v ? "marker-fill font-semibold" : "paper-fill text-muted hover:text-text"}`}
         >
           {text}
         </button>

@@ -44,14 +44,14 @@ export default function Equalizer() {
             if (gains) setPref("eq", { ...eq, preset, gains: [...gains] });
           }}
         />
-        <div className="mt-4 flex items-end justify-between gap-1 px-1">
+        <div className="mt-4 grid min-w-0 grid-cols-10 items-end gap-0.5 sm:gap-2 sm:px-1">
           {EQ_BANDS.map((hz, i) => {
             const v = eq.gains[i] ?? 0;
             return (
-              <label key={hz} className="flex flex-col items-center gap-1.5">
-                <span className="w-8 text-center font-type text-[0.7rem] tabular-nums text-muted">{v > 0 ? `+${v}` : v}</span>
+              <label key={hz} className="flex min-w-0 flex-col items-center gap-1.5">
+                <span className="w-full text-center font-type text-[0.65rem] tabular-nums text-muted sm:text-[0.7rem]">{v > 0 ? `+${v}` : v}</span>
                 {/* a regular slider turned upright: drags and keys behave as on any slider */}
-                <span className="relative block h-28 w-6">
+                <span className="relative block h-28 w-5 sm:w-6">
                   <input
                     type="range"
                     min={-12}
@@ -69,7 +69,7 @@ export default function Equalizer() {
                     style={{ "--fill": `${((v + 12) / 24) * 100}%`, transform: "translate(-50%, -50%) rotate(-90deg)" } as CSSProperties}
                   />
                 </span>
-                <span className="font-type text-[0.7rem] text-muted">{label(hz)}</span>
+                <span className="font-type text-[0.65rem] text-muted sm:text-[0.7rem]">{label(hz)}</span>
               </label>
             );
           })}

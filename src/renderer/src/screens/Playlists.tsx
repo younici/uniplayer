@@ -90,7 +90,7 @@ export default function Playlists() {
     <Screen label={t.playlists}>
       <div className="mb-2 flex flex-wrap items-center gap-3">
         <ScreenTitle>{t.playlists}</ScreenTitle>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="flex max-w-full flex-wrap items-center gap-2 sm:ml-auto">
           {status.mode === "session" && status.user && (
             <PaperButton title={t.moveFromSoundCloudHint} disabled={!!moving} onClick={() => void moveMine()}>
               {moving ? t.movingPlaylists(moving.done, moving.all) : t.moveFromSoundCloud}

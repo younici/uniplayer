@@ -319,7 +319,7 @@ html[data-auto-lite="true"] .studio-media video {
   align-items: stretch;
   border-radius: var(--r, 12px);
   padding: 2px;
-  gap: 2px;
+  gap: 1px;
 }
 
 .m-tab {
@@ -331,7 +331,7 @@ html[data-auto-lite="true"] .studio-media video {
   gap: 3px;
   min-width: 44px;
   min-height: 50px;
-  padding: 6px 2px;
+  padding: 5px 1px;
   border-radius: var(--r2, 8px);
   color: var(--muted);
   background: transparent;
@@ -375,9 +375,11 @@ html[data-auto-lite="true"] .studio-media video {
 }
 
 .m-tab-label {
-  font-size: 10px;
+  font-size: clamp(8.5px, 2.4vw, 10px);
   font-weight: 600;
-  letter-spacing: 0.01em;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  padding: 0 1px;
   max-width: 100%;
   overflow: hidden;
   white-space: nowrap;

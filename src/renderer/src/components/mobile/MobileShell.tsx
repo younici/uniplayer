@@ -121,7 +121,7 @@ function Tab({ active, icon, label, badge, section, route }: TabProps) {
         <Icon name={icon} size={21} filled={active && icon === "home"} />
         {badge ? <span className="m-tab-badge">{badge > 99 ? "99+" : badge}</span> : null}
       </span>
-      <span className="m-tab-label">{label}</span>
+      <span className="m-tab-label leading-tight tracking-tight">{label}</span>
     </button>
   );
 }
@@ -190,6 +190,7 @@ function LibraryPills({ section }: { section: Section }) {
   const pills: { section: Section; route: Route; label: string }[] = [
     { section: "likes", route: { name: "likes" }, label: t.likes },
     { section: "playlists", route: { name: "playlists" }, label: t.playlists },
+    { section: "stations", route: { name: "stations" }, label: t.stations },
     { section: "history", route: { name: "history" }, label: t.history },
     { section: "local", route: { name: "local" }, label: t.localMusic },
   ];

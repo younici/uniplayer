@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Friends, Message } from "@shared/social";
 import { InviteCard } from "@/components/room/Invites";
 import { Avatar, Cover, Eq, when } from "@/components/social/bits";
@@ -36,7 +36,7 @@ function Join() {
     }
   };
   return (
-    <div className="grid h-full place-items-center px-8">
+    <div className="grid h-full place-items-center px-4 sm:px-8">
       <form onSubmit={submit} className="w-[26rem] max-w-full" data-keys-own>
         <LinkedFriend onFriends={() => undefined} />
         <div className="mb-4 grid h-12 w-12 place-items-center rounded-full bg-white/[0.06] text-glow">
@@ -153,7 +153,7 @@ function AddFriend({ onFriends }: { onFriends: (f: Friends) => void }) {
   );
 }
 
-function People() {
+function People({ hiddenOnMobile }: { hiddenOnMobile: boolean }) {
   const t = useT();
   const status = useSocial((s) => s.status);
   const friends = useSocial((s) => s.friends);
@@ -165,7 +165,7 @@ function People() {
   const act = (p: Promise<Friends>) => void p.then(setFriends).catch(() => undefined);
 
   return (
-    <section className="panel flex w-[300px] shrink-0 flex-col overflow-hidden rounded-md">
+    <section className={`panel min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md md:w-[300px] md:flex-none md:shrink-0 ${hiddenOnMobile ? "hidden md:flex" : "flex"}`}>
       <div className="flex items-center justify-between px-4 pb-2 pt-4">
         <h1 className="display-heading text-2xl text-text">{t.inbox.toLowerCase()}</h1>
       </div>
@@ -377,8 +377,15 @@ function Chat({ code }: { code: string }) {
   const fromThem = all?.filter((m) => !m.mine && !m.playlist) ?? [];
 
   return (
-    <section className="panel flex min-w-0 flex-1 flex-col overflow-hidden rounded-md">
+    <section className="panel flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-md">
       <header className="flex items-center gap-3 border-b border-white/[0.06] px-4 py-3">
+        <IconButton
+          icon="back"
+          size={18}
+          label={t.back}
+          onClick={() => openChat(null)}
+          className="!h-10 !w-10 shrink-0 text-text md:hidden"
+        />
         <Avatar name={friend.name} code={friend.code} size={36} live={!!live} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-semibold text-text">{friend.name || friend.code}</div>
@@ -429,6 +436,18 @@ function Chat({ code }: { code: string }) {
   );
 }
 
+const NARROW_QUERY = "(max-width: 767px)";
+
+function subscribeNarrow(listener: () => void): () => void {
+  const mql = window.matchMedia(NARROW_QUERY);
+  mql.addEventListener("change", listener);
+  return () => mql.removeEventListener("change", listener);
+}
+
+function getNarrow(): boolean {
+  return window.matchMedia(NARROW_QUERY).matches;
+}
+
 /** The track messenger: friends on the left, the tracks you sent each other on the right. */
 export default function Inbox() {
   const t = useT();
@@ -436,25 +455,29 @@ export default function Inbox() {
   const open = useSocial((s) => s.open);
   const friends = useSocial((s) => s.friends);
   const openChat = useSocial((s) => s.openChat);
+  const isNarrow = useSyncExternalStore(subscribeNarrow, getNarrow, () => false);
 
   useEffect(() => {
     void call("social:poll").catch(() => undefined);
   }, []);
-  // nothing picked yet: the friend with the newest unread track, or the first one
+  // on desktop, pick the first friend when nothing is open; on phones keep the friends list as the landing view
   useEffect(() => {
-    if (!open && friends?.friends.length) openChat(friends.friends[0]!.code);
-  }, [open, friends, openChat]);
+    if (!isNarrow && !open && friends?.friends.length) openChat(friends.friends[0]!.code);
+  }, [isNarrow, open, friends, openChat]);
 
   if (!status) return null;
   if (!status.available) return <EmptyState caption={t.inboxUnavailable} />;
   if (!status.profile) return <Join />;
+
+  const activeCode = open && friends?.friends.some((f) => f.code === open) ? open : null;
+
   return (
-    <div className="flex h-full min-h-0 gap-3 px-3 pb-3 pt-3">
-      <People />
-      {open && friends?.friends.some((f) => f.code === open) ? (
-        <Chat key={open} code={open} />
+    <div className="flex h-full min-h-0 flex-col gap-3 px-3 pb-3 pt-3 md:flex-row">
+      <People hiddenOnMobile={!!activeCode} />
+      {activeCode ? (
+        <Chat key={activeCode} code={activeCode} />
       ) : (
-        <section className="panel grid flex-1 place-items-center rounded-md px-8 text-center text-sm text-muted">{t.inboxNoChat}</section>
+        <section className="panel hidden min-w-0 flex-1 place-items-center rounded-md px-8 text-center text-sm text-muted md:grid">{t.inboxNoChat}</section>
       )}
     </div>
   );

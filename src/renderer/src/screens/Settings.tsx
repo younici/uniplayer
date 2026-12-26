@@ -378,7 +378,7 @@ export default function Settings() {
     <Screen label={t.settings}>
       <ScreenTitle meta={`${t.version} ${__APP_VERSION__}`}>{t.settings.toLowerCase()}</ScreenTitle>
 
-      <Tabs options={tabs} value={tab} onChange={setTab} label={t.settings} className="mb-6" />
+      <Tabs options={tabs} value={tab} onChange={setTab} label={t.settings} className="mb-6 max-w-full overflow-x-auto" />
 
       {tab === "playback" && (
         <>
@@ -468,7 +468,7 @@ export default function Settings() {
 
           <Section title={t.secSound}>
             <Equalizer />
-            <OutputDevice />
+            {!android && <OutputDevice />}
           </Section>
         </>
       )}
