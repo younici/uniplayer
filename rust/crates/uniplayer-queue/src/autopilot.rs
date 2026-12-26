@@ -720,9 +720,10 @@ fn clamp_seed_multiplier(mult: Option<f64>) -> f64 {
 }
 
 /// Selects prioritized, weighted seed tracks for Autopilot: preserves legacy behavior when only
-/// legacy fields are supplied, and otherwise mixes 1–2 stable context profile seeds (smoothly
-/// decaying the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1)
-/// with 1 fresh signal (session like, source completion, or 0.75× autopilot completion).
+/// legacy fields are supplied, and otherwise mixes stable context profile seeds (smoothly decaying
+/// the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1, plus up to
+/// 2 distinct profile tracks at 0.95 / 0.85 when `max_seeds > 3`) with fresh signals (session like
+/// at 1.35, recent completions at 1.2 / 1.0, or 0.75× autopilot completions).
 pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) -> Vec<WeightedSeed> {
     if opts.max_seeds == 0 {
         return Vec::new();
@@ -766,15 +767,20 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
         }
 
         let mut seen_completed: HashSet<u64> = HashSet::new();
+        let mut extra_completed: Vec<(u64, f64)> = Vec::new();
         for &id in opts.completed_ids.iter().rev() {
-            if seen_completed.len() >= 2 {
-                break;
-            }
             if id == 0 || !seen_completed.insert(id) {
                 continue;
             }
-            let slot_weight = if seen_completed.len() == 1 { 1.2 } else { 1.0 };
-            add_seed(&mut weights, &mut order, Some(id), slot_weight);
+            if seen_completed.len() <= 2 {
+                let slot_weight = if seen_completed.len() == 1 { 1.2 } else { 1.0 };
+                add_seed(&mut weights, &mut order, Some(id), slot_weight);
+            } else if opts.max_seeds > 3 {
+                let w = (1.0 - 0.15 * ((seen_completed.len() - 2) as f64)).max(0.5);
+                extra_completed.push((id, w));
+            } else {
+                break;
+            }
         }
 
         if let Some(anchor) = is_valid_track_id(opts.anchor_id) {
@@ -782,6 +788,13 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
                 let weight = if opts.anchor_stale { 0.65 } else { 1.1 };
                 add_seed(&mut weights, &mut order, Some(anchor), weight);
             }
+        }
+
+        for (id, weight) in extra_completed {
+            if order.len() >= opts.max_seeds {
+                break;
+            }
+            add_seed(&mut weights, &mut order, Some(id), weight);
         }
 
         if order.len() < 2 {
@@ -812,17 +825,31 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
     };
 
     let mut profile_pool: Vec<(u64, f64)> = Vec::new();
+    let mut extra_profile_pool: Vec<(u64, f64)> = Vec::new();
     let mut profile_seen: HashSet<u64> = HashSet::new();
     if let Some(anchor) = anchor_id {
         profile_seen.insert(anchor);
         profile_pool.push((anchor, anchor_weight));
     }
     if let Some(profile_ids) = opts.profile_ids {
+        let mut distinct_profile_idx: usize = 0;
         for &id in profile_ids.iter().rev() {
             if id == 0 || !profile_seen.insert(id) {
                 continue;
             }
-            profile_pool.push((id, 1.0));
+            if opts.max_seeds > 3 {
+                if distinct_profile_idx == 0 {
+                    profile_pool.push((id, 0.95));
+                } else if distinct_profile_idx == 1 {
+                    profile_pool.push((id, 0.85));
+                } else {
+                    let extra_weight = (0.85 - 0.1 * ((distinct_profile_idx - 1) as f64)).max(0.5);
+                    extra_profile_pool.push((id, extra_weight));
+                }
+                distinct_profile_idx += 1;
+            } else {
+                profile_pool.push((id, 1.0));
+            }
         }
     }
 
@@ -934,6 +961,17 @@ pub fn pick_weighted_autopilot_seeds(opts: &WeightedAutopilotSeedOptions<'_>) ->
             break;
         }
         add_selected(&mut weights, &mut order, id, weight);
+    }
+    for &(id, weight) in &extra_profile_pool {
+        if order.len() >= opts.max_seeds {
+            break;
+        }
+        let effective = fresh_weights
+            .get(&id)
+            .copied()
+            .filter(|&w| w > weight)
+            .unwrap_or(weight);
+        add_selected(&mut weights, &mut order, id, effective);
     }
     if order.len() < 2 {
         if let Some(fb) = is_valid_track_id(opts.fallback_id) {
@@ -2983,5 +3021,110 @@ mod tests {
             },
         );
         assert!((capped[0].breakdown.genre_tag - -1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn step26_max_seeds_5_decaying_weights_match_ts_parity() {
+        let full5 = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(5),
+            profile_ids: Some(&[10, 11, 12, 13, 14]),
+            liked_session_ids: &[50],
+            completed_ids: &[30, 31],
+            autopilot_completed_ids: Some(&[40, 41]),
+            max_seeds: 5,
+            ..Default::default()
+        });
+        assert_eq!(
+            full5.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![10, 14, 50, 13, 31]
+        );
+        let expected_full_weights = [0.98, 0.95, 1.35, 0.85, 1.2];
+        for (seed, expected) in full5.iter().zip(expected_full_weights) {
+            assert!((seed.weight - expected).abs() < 1e-9);
+        }
+
+        let station5 = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            is_station: true,
+            tracks_played_since_start: Some(50),
+            profile_ids: Some(&[10, 14]),
+            liked_session_ids: &[50],
+            completed_ids: &[30, 31],
+            autopilot_completed_ids: Some(&[40]),
+            max_seeds: 5,
+            ..Default::default()
+        });
+        assert_eq!(
+            station5,
+            vec![
+                WeightedSeed {
+                    id: 10,
+                    weight: 1.1
+                },
+                WeightedSeed {
+                    id: 14,
+                    weight: 0.95
+                },
+                WeightedSeed {
+                    id: 50,
+                    weight: 1.35
+                },
+                WeightedSeed {
+                    id: 31,
+                    weight: 1.2
+                },
+                WeightedSeed {
+                    id: 30,
+                    weight: 1.0
+                },
+            ]
+        );
+
+        let profile_only5 = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(0),
+            profile_ids: Some(&[10, 11, 12, 13, 14]),
+            max_seeds: 5,
+            ..Default::default()
+        });
+        assert_eq!(
+            profile_only5.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![10, 14, 13, 12, 11]
+        );
+        let expected_profile_weights = [1.1, 0.95, 0.85, 0.75, 0.65];
+        for (seed, expected) in profile_only5.iter().zip(expected_profile_weights) {
+            assert!((seed.weight - expected).abs() < 1e-9);
+        }
+
+        let ap_fresh = pick_weighted_autopilot_seeds(&WeightedAutopilotSeedOptions {
+            anchor_id: Some(10),
+            tracks_played_since_start: Some(0),
+            profile_ids: Some(&[10, 14]),
+            autopilot_completed_ids: Some(&[40, 41]),
+            max_seeds: 5,
+            ..Default::default()
+        });
+        assert_eq!(
+            ap_fresh,
+            vec![
+                WeightedSeed {
+                    id: 10,
+                    weight: 1.1
+                },
+                WeightedSeed {
+                    id: 14,
+                    weight: 0.95
+                },
+                WeightedSeed {
+                    id: 41,
+                    weight: 1.2 * 0.75
+                },
+                WeightedSeed {
+                    id: 40,
+                    weight: 0.75
+                },
+            ]
+        );
     }
 }

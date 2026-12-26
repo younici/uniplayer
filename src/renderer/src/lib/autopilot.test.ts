@@ -657,3 +657,94 @@ test("Step 2.7: getAutopilotTrackDebugSummary formats compact dev tooltip from l
   );
   clearAutopilotTelemetry();
 });
+
+test("Step 2.6: maxSeeds=5 mixes decaying profile and fresh weights with NaN guard and TS-Rust parity", () => {
+  // Golden Vector 1: 5 seeds from decayed anchor (0.98), 2 profile tracks (0.95, 0.85), session like (1.35), completion (1.2).
+  const full5 = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 5,
+    profileIds: [10, 11, 12, 13, 14],
+    likedSessionIds: [50],
+    completedIds: [30, 31],
+    autopilotCompletedIds: [40, 41],
+    fallbackId: null,
+    maxSeeds: 5,
+  });
+  assert.deepEqual(
+    full5.map((s) => s.id),
+    [10, 14, 50, 13, 31],
+  );
+  const expectedFullWeights = [0.98, 0.95, 1.35, 0.85, 1.2];
+  for (let i = 0; i < expectedFullWeights.length; i++) {
+    assert.ok(Math.abs(full5[i]!.weight - expectedFullWeights[i]!) < 1e-9);
+  }
+
+  // Golden Vector 2: station pins anchor at 1.1 and fills up to 5 with profile + like + 2 completions.
+  const station5 = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    isStation: true,
+    tracksPlayedSinceStart: 50,
+    profileIds: [10, 14],
+    likedSessionIds: [50],
+    completedIds: [30, 31],
+    autopilotCompletedIds: [40],
+    fallbackId: null,
+    maxSeeds: 5,
+  });
+  assert.deepEqual(station5, [
+    { id: 10, weight: 1.1 },
+    { id: 14, weight: 0.95 },
+    { id: 50, weight: 1.35 },
+    { id: 31, weight: 1.2 },
+    { id: 30, weight: 1.0 },
+  ]);
+
+  // Golden Vector 3: no fresh signals -> extra profile tracks fill slots 4 & 5 with decaying weights (0.75, 0.65).
+  const profileOnly5 = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 0,
+    profileIds: [10, 11, 12, 13, 14],
+    completedIds: [],
+    fallbackId: null,
+    maxSeeds: 5,
+  });
+  assert.deepEqual(
+    profileOnly5.map((s) => s.id),
+    [10, 14, 13, 12, 11],
+  );
+  const expectedProfileWeights = [1.1, 0.95, 0.85, 0.75, 0.65];
+  for (let i = 0; i < expectedProfileWeights.length; i++) {
+    assert.ok(Math.abs(profileOnly5[i]!.weight - expectedProfileWeights[i]!) < 1e-9);
+  }
+
+  // Golden Vector 4: autopilot completions enter at 0.75x (0.9, 0.75).
+  const apFresh = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: 0,
+    profileIds: [10, 14],
+    completedIds: [],
+    autopilotCompletedIds: [40, 41],
+    fallbackId: null,
+    maxSeeds: 5,
+  });
+  assert.deepEqual(apFresh, [
+    { id: 10, weight: 1.1 },
+    { id: 14, weight: 0.95 },
+    { id: 41, weight: 1.2 * 0.75 },
+    { id: 40, weight: 0.75 },
+  ]);
+
+  // NaN tracksPlayedSinceStart never produces NaN anchorWeight.
+  const nanPlayed = pickWeightedAutopilotSeeds({
+    anchorId: 10,
+    tracksPlayedSinceStart: Number.NaN,
+    anchorStale: true,
+    profileIds: [10, 14],
+    completedIds: [],
+    fallbackId: null,
+    maxSeeds: 5,
+  });
+  assert.equal(nanPlayed[0]?.id, 10);
+  assert.equal(nanPlayed[0]?.weight, 0.65);
+  assert.equal(Number.isFinite(nanPlayed[0]!.weight), true);
+});

@@ -366,12 +366,14 @@ const clampSeedMultiplier = (mult: number | undefined): number =>
 
 /**
  * Selects prioritized, weighted seed tracks for Autopilot: preserves legacy behavior when only
- * legacy fields are supplied, and otherwise mixes 1–2 stable context profile seeds (smoothly
- * decaying the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1)
- * with 1 fresh signal (session like, source completion, or 0.75× autopilot completion).
+ * legacy fields are supplied, and otherwise mixes stable context profile seeds (smoothly decaying
+ * the non-station anchor down to a 0.5 floor, or keeping station seeds pinned at 1.1, plus up to
+ * 2 distinct profile tracks at 0.95 / 0.85 when `maxSeeds > 3`) with fresh signals (session like
+ * at 1.35, recent completions at 1.2 / 1.0, or 0.75× autopilot completions).
  */
 export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): WeightedSeed[] {
-  const maxSeeds = opts.maxSeeds ?? 3;
+  const maxSeeds =
+    opts.maxSeeds !== undefined && Number.isFinite(opts.maxSeeds) ? Math.floor(opts.maxSeeds) : 3;
   if (maxSeeds <= 0) return [];
 
   const enhancedMode =
@@ -407,16 +409,27 @@ export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): 
     }
 
     const seenCompleted = new Set<number>();
-    for (let i = opts.completedIds.length - 1; i >= 0 && seenCompleted.size < 2; i--) {
+    const extraCompleted: { id: number; weight: number }[] = [];
+    for (let i = opts.completedIds.length - 1; i >= 0; i--) {
       const id = opts.completedIds[i];
       if (!isValidTrackId(id) || seenCompleted.has(id)) continue;
-      const slotWeight = seenCompleted.size === 0 ? 1.2 : 1.0;
       seenCompleted.add(id);
-      addSeed(id, slotWeight);
+      if (seenCompleted.size <= 2) {
+        addSeed(id, seenCompleted.size === 1 ? 1.2 : 1.0);
+      } else if (maxSeeds > 3) {
+        extraCompleted.push({ id, weight: Math.max(0.5, 1.0 - 0.15 * (seenCompleted.size - 2)) });
+      } else {
+        break;
+      }
     }
 
     if (isValidTrackId(opts.anchorId) && !(opts.anchorStale && order.length >= 2)) {
       addSeed(opts.anchorId, opts.anchorStale ? 0.65 : 1.1);
+    }
+
+    for (const item of extraCompleted) {
+      if (order.length >= maxSeeds) break;
+      addSeed(item.id, item.weight);
     }
 
     if (order.length < 2) {
@@ -429,7 +442,7 @@ export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): 
   const anchorId = isValidTrackId(opts.anchorId) ? opts.anchorId : null;
   let anchorWeight = 1.1;
   if (!opts.isStation) {
-    if (opts.tracksPlayedSinceStart !== undefined) {
+    if (opts.tracksPlayedSinceStart !== undefined && Number.isFinite(opts.tracksPlayedSinceStart)) {
       const played = Math.max(0, opts.tracksPlayedSinceStart);
       anchorWeight = Math.max(0.5, 1.1 - 0.04 * Math.max(0, played - 2));
     } else if (opts.anchorStale) {
@@ -438,17 +451,31 @@ export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): 
   }
 
   const profilePool: { id: number; weight: number }[] = [];
+  const extraProfilePool: { id: number; weight: number }[] = [];
   const profileSeen = new Set<number>();
   if (anchorId !== null) {
     profileSeen.add(anchorId);
     profilePool.push({ id: anchorId, weight: anchorWeight });
   }
   const profileIds = opts.profileIds ?? [];
+  let distinctProfileIdx = 0;
   for (let i = profileIds.length - 1; i >= 0; i--) {
     const id = profileIds[i];
     if (!isValidTrackId(id) || profileSeen.has(id)) continue;
     profileSeen.add(id);
-    profilePool.push({ id, weight: 1.0 });
+    if (maxSeeds > 3) {
+      if (distinctProfileIdx === 0) {
+        profilePool.push({ id, weight: 0.95 });
+      } else if (distinctProfileIdx === 1) {
+        profilePool.push({ id, weight: 0.85 });
+      } else {
+        const extraWeight = Math.max(0.5, 0.85 - 0.1 * (distinctProfileIdx - 1));
+        extraProfilePool.push({ id, weight: extraWeight });
+      }
+      distinctProfileIdx++;
+    } else {
+      profilePool.push({ id, weight: 1.0 });
+    }
   }
 
   const freshPool: { id: number; weight: number }[] = [];
@@ -533,6 +560,11 @@ export function pickWeightedAutopilotSeeds(opts: WeightedAutopilotSeedOptions): 
   for (const f of freshPool) {
     if (order.length >= maxSeeds) break;
     addSelected(f.id, f.weight);
+  }
+  for (const p of extraProfilePool) {
+    if (order.length >= maxSeeds) break;
+    const freshBoost = freshWeights.get(p.id);
+    addSelected(p.id, freshBoost !== undefined && freshBoost > p.weight ? freshBoost : p.weight);
   }
   if (order.length < 2 && isValidTrackId(opts.fallbackId)) {
     addSelected(opts.fallbackId, 0.9);
