@@ -78,13 +78,16 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "Using SDK=$SDK NDK=$NDK BUILD_TOOLS=$BUILD_TOOLS"
 
-      - name: Generate Tauri icons and initialize Android project
+      - name: Initialize Android project and generate Tauri icons
         working-directory: rust/apps/tauri-app
         shell: bash
         run: |
           set -euo pipefail
-          tauri icon ../../../build/icon.png
+          # Initialize Android BEFORE `tauri icon` so Tauri populates `gen/android/app/src/main/res/mipmap-*`
+          # with UniPlayer's real icon instead of leaving Tauri's default placeholder icon.
           tauri android init --ci
+          tauri icon ../../../assets/app-icon.png
+          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
 
       - name: Build Android arm64 APK (signed release when keystore secrets are set, otherwise debug)
         working-directory: rust/apps/tauri-app
@@ -233,7 +236,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          tauri icon ../../../build/icon.png
+          tauri icon ../../../assets/app-icon.png
           node -e '
             const fs = require("fs");
             const cfg = JSON.parse(fs.readFileSync("tauri.conf.json", "utf8"));
