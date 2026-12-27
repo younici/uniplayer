@@ -194,6 +194,7 @@ struct FactoryState {
     custom_password: Option<String>,
     route: Option<ProxyRoute>,
     active_client: Client,
+    streaming_client: Client,
     last_checked: Option<Instant>,
 }
 
@@ -216,8 +217,9 @@ impl HttpClientFactory {
         let user_agent = DEFAULT_USER_AGENT.to_string();
         let settings = ProxySettings::default();
         let route = builtin.as_ref().map(|_| ProxyRoute::Own);
-        let active_client = build_client(&settings, None, builtin.as_ref(), route, &user_agent)
-            .unwrap_or_else(|_| Client::new());
+        let (active_client, streaming_client) =
+            build_client_pair(&settings, None, builtin.as_ref(), route, &user_agent)
+                .unwrap_or_else(|_| (Client::new(), Client::new()));
 
         Self {
             builtin,
@@ -227,6 +229,7 @@ impl HttpClientFactory {
                 custom_password: None,
                 route,
                 active_client,
+                streaming_client,
                 last_checked: None,
             }),
             probe_lock: tokio::sync::Mutex::new(()),
@@ -245,14 +248,16 @@ impl HttpClientFactory {
                 guard.route,
             )
         };
-        if let Ok(rebuilt) = build_client(
+        if let Ok((rebuilt, rebuilt_streaming)) = build_client_pair(
             &settings,
             custom_password.as_deref(),
             self.builtin.as_ref(),
             route,
             &self.user_agent,
         ) {
-            write_unpoison(&self.state).active_client = rebuilt;
+            let mut guard = write_unpoison(&self.state);
+            guard.active_client = rebuilt;
+            guard.streaming_client = rebuilt_streaming;
         }
         self
     }
@@ -311,7 +316,7 @@ impl HttpClientFactory {
         } else {
             None
         };
-        let rebuilt = build_client(
+        let (rebuilt, rebuilt_streaming) = build_client_pair(
             &settings,
             custom_password.as_deref(),
             self.builtin.as_ref(),
@@ -323,6 +328,7 @@ impl HttpClientFactory {
         guard.custom_password = custom_password;
         guard.route = next_route;
         guard.active_client = rebuilt;
+        guard.streaming_client = rebuilt_streaming;
         Ok(())
     }
 
@@ -344,7 +350,7 @@ impl HttpClientFactory {
         if prev_route == Some(next) {
             return Ok(false);
         }
-        let rebuilt = build_client(
+        let (rebuilt, rebuilt_streaming) = build_client_pair(
             &settings,
             custom_password.as_deref(),
             self.builtin.as_ref(),
@@ -358,6 +364,7 @@ impl HttpClientFactory {
         let changed = guard.route != Some(next);
         guard.route = Some(next);
         guard.active_client = rebuilt;
+        guard.streaming_client = rebuilt_streaming;
         if changed {
             tracing::info!(
                 route = ?next,
@@ -370,6 +377,12 @@ impl HttpClientFactory {
     /// Returns a cloned handle to the currently active `reqwest::Client`.
     pub fn client(&self) -> Result<Client, NetError> {
         Ok(read_unpoison(&self.state).active_client.clone())
+    }
+
+    /// Returns a cloned handle to the long-lived streaming `reqwest::Client` without a total
+    /// request timeout, suitable for SSE connections.
+    pub fn streaming_client(&self) -> Result<Client, NetError> {
+        Ok(read_unpoison(&self.state).streaming_client.clone())
     }
 
     /// Builds a fresh client that bypasses all proxies.
@@ -457,15 +470,33 @@ impl HttpClientFactory {
     }
 }
 
-fn base_builder(user_agent: &str) -> Result<ClientBuilder, NetError> {
+fn base_builder_with_options(
+    user_agent: &str,
+    request_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
+) -> Result<ClientBuilder, NetError> {
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(user_agent) {
         headers.insert(USER_AGENT, val);
     }
-    Ok(Client::builder()
+    let mut builder = Client::builder()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30)))
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if let Some(keepalive) = tcp_keepalive {
+        builder = builder.tcp_keepalive(keepalive);
+    }
+    Ok(builder)
+}
+
+fn base_builder(user_agent: &str) -> Result<ClientBuilder, NetError> {
+    base_builder_with_options(user_agent, Some(Duration::from_secs(30)), None)
+}
+
+fn streaming_base_builder(user_agent: &str) -> Result<ClientBuilder, NetError> {
+    base_builder_with_options(user_agent, None, Some(Duration::from_secs(30)))
 }
 
 fn build_builtin_proxy(cfg: &BuiltinProxyConfig) -> Result<Proxy, NetError> {
@@ -502,14 +533,13 @@ fn build_custom_proxy(
     Ok(proxy)
 }
 
-fn build_client(
+fn configure_proxy(
+    builder: ClientBuilder,
     settings: &ProxySettings,
     custom_password: Option<&str>,
     builtin: Option<&BuiltinProxyConfig>,
     route: Option<ProxyRoute>,
-    user_agent: &str,
 ) -> Result<Client, NetError> {
-    let builder = base_builder(user_agent)?;
     let builder = match settings.mode {
         ProxyMode::Direct => builder.no_proxy(),
         ProxyMode::System => builder,
@@ -533,6 +563,30 @@ fn build_client(
         },
     };
     builder.build().map_err(NetError::ClientBuild)
+}
+
+fn build_client_pair(
+    settings: &ProxySettings,
+    custom_password: Option<&str>,
+    builtin: Option<&BuiltinProxyConfig>,
+    route: Option<ProxyRoute>,
+    user_agent: &str,
+) -> Result<(Client, Client), NetError> {
+    let active = configure_proxy(
+        base_builder(user_agent)?,
+        settings,
+        custom_password,
+        builtin,
+        route,
+    )?;
+    let streaming = configure_proxy(
+        streaming_base_builder(user_agent)?,
+        settings,
+        custom_password,
+        builtin,
+        route,
+    )?;
+    Ok((active, streaming))
 }
 
 async fn probe_host(client: &Client, url: &str) -> bool {
@@ -662,6 +716,39 @@ mod tests {
             .unwrap();
         assert_eq!(factory.route(), None);
         assert!(factory.client().is_ok());
+        assert!(factory.streaming_client().is_ok());
         assert!(!factory.set_auto_route(ProxyRoute::Own).unwrap());
+    }
+
+    #[test]
+    fn streaming_client_builds_across_proxy_modes() {
+        let builtin = BuiltinProxyConfig {
+            url: "https://proxy.example.com:443".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+        };
+        let factory = HttpClientFactory::new(Some(builtin)).with_user_agent("uniplayer-test/4.0");
+        assert!(factory.streaming_client().is_ok());
+
+        assert!(factory.set_auto_route(ProxyRoute::Ours).unwrap());
+        assert!(factory.streaming_client().is_ok());
+
+        for mode in [
+            ProxyMode::Direct,
+            ProxyMode::System,
+            ProxyMode::Builtin,
+            ProxyMode::Auto,
+        ] {
+            factory
+                .apply_settings(
+                    ProxySettings {
+                        mode,
+                        ..ProxySettings::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(factory.streaming_client().is_ok());
+        }
     }
 }

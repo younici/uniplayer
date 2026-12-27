@@ -24,6 +24,7 @@ use crate::sse::SseParser;
 
 const CLOCK_SAMPLES: usize = 5;
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const INITIAL_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 10_000;
 
@@ -540,7 +541,7 @@ async fn run_single_room_connection(
     let Some(base) = social.server_base() else {
         return StreamOutcome::RoomClosed;
     };
-    let client = match social.http_client() {
+    let client = match social.streaming_client() {
         Ok(c) => c,
         Err(err) => {
             tracing::debug!("room stream client error: {err}");
@@ -599,7 +600,16 @@ async fn run_single_room_connection(
 
     let url = format!("{base}/v1/rooms/{}/events", encode_path_segment(room_id));
     let send_res = tokio::select! {
-        res = client.get(&url).headers(headers).send() => res,
+        timed = tokio::time::timeout(STREAM_IDLE_TIMEOUT, client.get(&url).headers(headers).send()) => match timed {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::debug!(
+                    "room stream header timeout ({}s), reconnecting",
+                    STREAM_IDLE_TIMEOUT.as_secs()
+                );
+                return StreamOutcome::Retry;
+            }
+        },
         _ = cancel_rx.changed() => {
             if *cancel_rx.borrow() != generation {
                 return StreamOutcome::Cancelled;
@@ -641,7 +651,16 @@ async fn run_single_room_connection(
     let mut stream = res.bytes_stream();
     loop {
         let next_chunk = tokio::select! {
-            item = stream.next() => item,
+            timed = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => match timed {
+                Ok(item) => item,
+                Err(_) => {
+                    tracing::debug!(
+                        "room stream idle timeout ({}s), reconnecting",
+                        STREAM_IDLE_TIMEOUT.as_secs()
+                    );
+                    break;
+                }
+            },
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() != generation {
                     return StreamOutcome::Cancelled;

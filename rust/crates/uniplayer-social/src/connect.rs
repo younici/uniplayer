@@ -27,6 +27,7 @@ use crate::sse::{SseEvent, SseParser};
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 const INITIAL_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 30_000;
@@ -211,12 +212,14 @@ impl ConnectManager {
             .await
     }
 
-    /// Transfers active playback to `target_device`, or to this device when `None` (`connect:transfer`).
-    pub async fn transfer(&self, target_device: Option<u64>) -> Result<(), CoreError> {
-        let body = match target_device {
-            Some(target) => serde_json::json!({ "targetDevice": target }),
-            None => serde_json::json!({}),
-        };
+    /// Transfers active playback to `target_device` (or this device when `None`), optionally
+    /// supplying a fresh [`ConnectPlayback`] snapshot (`connect:transfer`).
+    pub async fn transfer(
+        &self,
+        target_device: Option<u64>,
+        playback: Option<ConnectPlayback>,
+    ) -> Result<(), CoreError> {
+        let body = build_transfer_body(target_device, playback.as_ref());
         self.request(Method::POST, "/v1/connect/transfer", body, false)
             .await
     }
@@ -468,10 +471,36 @@ async fn run_connect_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectOutcome {
     StopForSession,
     Cancelled,
     RetryWithPoll,
+}
+
+fn build_transfer_body(target_device: Option<u64>, playback: Option<&ConnectPlayback>) -> Value {
+    let mut map = Map::new();
+    if let Some(target) = target_device {
+        map.insert("targetDevice".to_string(), serde_json::json!(target));
+    }
+    if let Some(pb) = playback {
+        if let Ok(val) = serde_json::to_value(pb) {
+            map.insert("playback".to_string(), val);
+        }
+    }
+    Value::Object(map)
+}
+
+fn outcome_for_http_status(status: StatusCode) -> Option<ConnectOutcome> {
+    if status.is_success() {
+        return None;
+    }
+    // Only 401 invalidates the session; 404/501/5xx can happen transiently during server redeploys.
+    if status == StatusCode::UNAUTHORIZED {
+        return Some(ConnectOutcome::StopForSession);
+    }
+    tracing::debug!("connect events HTTP {}", status.as_u16());
+    Some(ConnectOutcome::RetryWithPoll)
 }
 
 enum PollOutcome {
@@ -536,7 +565,7 @@ async fn run_single_connect_stream(
     let Some(base) = social.server_base() else {
         return ConnectOutcome::StopForSession;
     };
-    let client = match social.http_client() {
+    let client = match social.streaming_client() {
         Ok(c) => c,
         Err(err) => {
             tracing::debug!("connect client build failed: {err}");
@@ -554,7 +583,16 @@ async fn run_single_connect_stream(
 
     let url = format!("{base}/v1/connect/events");
     let send_res = tokio::select! {
-        res = client.get(&url).headers(headers).send() => res,
+        timed = tokio::time::timeout(STREAM_IDLE_TIMEOUT, client.get(&url).headers(headers).send()) => match timed {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::debug!(
+                    "connect stream header timeout ({}s), reconnecting",
+                    STREAM_IDLE_TIMEOUT.as_secs()
+                );
+                return ConnectOutcome::RetryWithPoll;
+            }
+        },
         _ = cancel_rx.changed() => {
             if *cancel_rx.borrow() != generation {
                 return ConnectOutcome::Cancelled;
@@ -569,19 +607,8 @@ async fn run_single_connect_stream(
             return ConnectOutcome::RetryWithPoll;
         }
     };
-    let status = res.status();
-    if matches!(
-        status,
-        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED
-    ) {
-        if status != StatusCode::UNAUTHORIZED {
-            tracing::debug!("connect events unavailable: HTTP {}", status.as_u16());
-        }
-        return ConnectOutcome::StopForSession;
-    }
-    if !status.is_success() {
-        tracing::debug!("connect events HTTP {}", status.as_u16());
-        return ConnectOutcome::RetryWithPoll;
+    if let Some(outcome) = outcome_for_http_status(res.status()) {
+        return outcome;
     }
 
     *wait_ms = INITIAL_BACKOFF_MS;
@@ -589,7 +616,16 @@ async fn run_single_connect_stream(
     let mut stream = res.bytes_stream();
     loop {
         let next_chunk = tokio::select! {
-            item = stream.next() => item,
+            timed = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => match timed {
+                Ok(item) => item,
+                Err(_) => {
+                    tracing::debug!(
+                        "connect stream idle timeout ({}s), reconnecting",
+                        STREAM_IDLE_TIMEOUT.as_secs()
+                    );
+                    break;
+                }
+            },
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() != generation {
                     return ConnectOutcome::Cancelled;
@@ -1051,8 +1087,62 @@ mod tests {
             Err(CoreError::Unavailable(_))
         ));
         assert!(matches!(
-            mgr.transfer(None).await,
+            mgr.transfer(None, None).await,
             Err(CoreError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn http_status_only_stops_session_on_unauthorized() {
+        assert_eq!(outcome_for_http_status(StatusCode::OK), None);
+        assert_eq!(
+            outcome_for_http_status(StatusCode::UNAUTHORIZED),
+            Some(ConnectOutcome::StopForSession)
+        );
+        for transient in [
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                outcome_for_http_status(transient),
+                Some(ConnectOutcome::RetryWithPoll),
+                "status {transient} should retry instead of stopping session"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_body_serializes_optional_target_and_playback() {
+        assert_eq!(build_transfer_body(None, None), serde_json::json!({}));
+        assert_eq!(
+            build_transfer_body(Some(42), None),
+            serde_json::json!({ "targetDevice": 42 })
+        );
+
+        let pb = ConnectPlayback {
+            track: None,
+            queue: Vec::new(),
+            index: -1,
+            position: 12.5,
+            playing: true,
+            volume: 0.75,
+            muted: false,
+            shuffle: true,
+            repeat: RepeatMode::One,
+            at: 1_700_000_000_000,
+        };
+        let with_playback = build_transfer_body(Some(42), Some(&pb));
+        assert_eq!(with_playback["targetDevice"], 42);
+        assert_eq!(with_playback["playback"]["position"], 12.5);
+        assert_eq!(with_playback["playback"]["playing"], true);
+        assert_eq!(with_playback["playback"]["repeat"], "one");
+
+        let self_with_playback = build_transfer_body(None, Some(&pb));
+        assert!(self_with_playback.get("targetDevice").is_none());
+        assert_eq!(self_with_playback["playback"]["volume"], 0.75);
     }
 }

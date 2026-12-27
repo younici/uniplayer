@@ -1223,7 +1223,11 @@ impl UniPlayerRuntime {
             }
             "connect:transfer" => {
                 let target = opt_arg::<u64>(args, 0)?;
-                self.connect.transfer(target).await.map_err(core_err)?;
+                let playback = opt_arg::<ConnectPlayback>(args, 1)?;
+                self.connect
+                    .transfer(target, playback)
+                    .await
+                    .map_err(core_err)?;
                 ok_null()
             }
 

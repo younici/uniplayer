@@ -402,6 +402,12 @@ impl SocialClient {
         self.http.client().map_err(CoreError::from)
     }
 
+    /// Returns a cloned long-lived streaming `reqwest::Client` (no total request timeout)
+    /// from the shared HTTP factory.
+    pub(crate) fn streaming_client(&self) -> Result<Client, CoreError> {
+        self.http.streaming_client().map_err(CoreError::from)
+    }
+
     /// Reads a secret from the underlying [`SecretVault`].
     pub(crate) async fn get_secret(&self, key: &str) -> Result<Option<String>, CoreError> {
         self.vault.get(key).await.map_err(CoreError::from)

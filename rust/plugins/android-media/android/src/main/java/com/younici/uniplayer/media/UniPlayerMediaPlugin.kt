@@ -176,8 +176,12 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 startPositionTicker()
             } else {
                 stopPositionTicker()
-                val state = controller?.playbackState ?: Player.STATE_IDLE
-                if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                val active = controller
+                val state = active?.playbackState ?: Player.STATE_IDLE
+                // Suppress phantom "paused" flicker when ExoPlayer buffers mid-seek/track-switch while playWhenReady is true.
+                if (state == Player.STATE_BUFFERING && active?.playWhenReady == true) {
+                    emitEvent("loading")
+                } else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
                     emitEvent("paused")
                 }
             }

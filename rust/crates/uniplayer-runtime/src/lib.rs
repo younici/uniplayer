@@ -172,6 +172,31 @@ mod tests {
         );
         assert!(sync_res.is_null());
 
+        // connect:transfer accepts both legacy 1-arg and new 2-arg (target + playback) shapes.
+        assert!(matches!(
+            rt.invoke("connect:transfer", vec![json!(null)]).await,
+            IpcResult::Err(_)
+        ));
+        let playback_arg = json!({
+            "track": null,
+            "queue": [],
+            "index": -1,
+            "position": 10.0,
+            "playing": true,
+            "volume": 0.8,
+            "muted": false,
+            "shuffle": false,
+            "repeat": "off",
+            "at": 1700000000000_u64
+        });
+        match rt
+            .invoke("connect:transfer", vec![json!(42), playback_arg])
+            .await
+        {
+            IpcResult::Err(err) => assert_eq!(err.code, uniplayer_types::ErrorCode::Unavailable),
+            IpcResult::Ok(_) => panic!("expected Unavailable without configured server"),
+        }
+
         rt.shutdown().await;
     }
 
