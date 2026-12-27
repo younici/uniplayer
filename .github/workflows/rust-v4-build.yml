@@ -341,6 +341,11 @@ jobs:
               return { sha512: crypto.createHash("sha512").update(buf).digest("base64"), size: buf.length };
             };
 
+            const sha256Hex = (asset) => {
+              const buf = fs.readFileSync(path.join(dir, asset));
+              return crypto.createHash("sha256").update(buf).digest("hex");
+            };
+
             const writeElectronYml = (filename, asset) => {
               if (!asset) return;
               const { sha512, size } = sha512Base64(asset);
@@ -360,11 +365,15 @@ jobs:
             };
 
             let platforms = {};
+            let android = null;
             if (fs.existsSync("existing-latest.json")) {
               try {
                 const prev = JSON.parse(fs.readFileSync("existing-latest.json", "utf8"));
                 if (prev && prev.platforms && typeof prev.platforms === "object") {
                   platforms = { ...prev.platforms };
+                }
+                if (prev && prev.android && typeof prev.android === "object") {
+                  android = prev.android;
                 }
               } catch {}
             }
@@ -381,17 +390,29 @@ jobs:
             addPlatform("windows-x86_64", /setup\.exe$/i);
             addPlatform("linux-x86_64", /\.AppImage$/i);
 
-            if (Object.keys(platforms).length > 0) {
+            const androidApk = files.find((f) => /^UniPlayer-.*-android-arm64\.apk$/i.test(f));
+            if (androidApk) {
+              android = {
+                url: `${baseUrl}/${encodeURIComponent(androidApk)}`,
+                sha256: sha256Hex(androidApk),
+              };
+            }
+
+            if (Object.keys(platforms).length > 0 || android) {
               const manifest = {
                 version: semver,
                 notes: `UniPlayer ${tag}`,
                 pub_date: nowIso,
                 platforms,
+                ...(android ? { android } : {}),
               };
               fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n");
-              console.log("Generated latest.json for platforms:", Object.keys(platforms).join(", "));
+              console.log(
+                "Generated latest.json for platforms:",
+                [...Object.keys(platforms), ...(android ? ["android-arm64"] : [])].join(", "),
+              );
             } else {
-              console.log("No .sig files found; skipping latest.json generation");
+              console.log("No .sig or Android APK files found; skipping latest.json generation");
             }
 
             // Legacy electron-updater bridge feeds so existing v3.x users see and upgrade to v4 cleanly.

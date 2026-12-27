@@ -4,18 +4,22 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.View
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -107,6 +111,11 @@ class KeystoreSetArgs {
     var value: String = ""
 }
 
+@InvokeArg
+class InstallApkArgs {
+    var path: String = ""
+}
+
 /**
  * Tauri v2 Android plugin bridging `uniplayer-core` to:
  * 1. AndroidX Media3 / ExoPlayer (`UniPlayerMediaService`) via `MediaController`,
@@ -129,6 +138,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private var layoutChangeListener: View.OnLayoutChangeListener? = null
     private var lastWindowInsets: WindowInsetsCompat? = null
     private val safeAreaReapplyRunnables = mutableListOf<Runnable>()
+    private var pendingApkInstallPath: String? = null
 
     private val encryptedPrefs by lazy {
         val masterKey = MasterKey.Builder(activity)
@@ -902,11 +912,81 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         lastWindowInsets = null
     }
 
+    private fun resolveVerifiedUpdateApk(rawPath: String): File? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || !trimmed.endsWith(".apk", ignoreCase = true)) return null
+        val updatesRoot = File(activity.cacheDir, "updates").canonicalFile
+        val target = File(trimmed).canonicalFile
+        val rootPrefix = updatesRoot.path + File.separator
+        if (!target.path.startsWith(rootPrefix) || !target.isFile) return null
+        return target
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val authority = "${activity.packageName}.uniplayer.updater.fileprovider"
+        val contentUri = FileProvider.getUriForFile(activity, authority, apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+        }
+        activity.startActivity(intent)
+    }
+
+    /**
+     * Launches Android's system installer for a verified APK inside `cacheDir/updates/`.
+     * When "Install unknown apps" permission has not been granted yet, opens the OS toggle screen
+     * and automatically resumes installation on return (`onResume`).
+     */
+    @Command
+    fun installApk(invoke: Invoke) {
+        val args = invoke.parseArgs(InstallApkArgs::class.java)
+        val apkFile = resolveVerifiedUpdateApk(args.path)
+        if (apkFile == null) {
+            invoke.reject("APK file must be a valid .apk inside cacheDir/updates")
+            return
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+                pendingApkInstallPath = apkFile.absolutePath
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${activity.packageName}"),
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(permIntent)
+                invoke.resolve(JSObject().apply {
+                    put("started", false)
+                    put("permissionRequired", true)
+                })
+                return
+            }
+            pendingApkInstallPath = null
+            launchApkInstaller(apkFile)
+            invoke.resolve(JSObject().apply {
+                put("started", true)
+                put("permissionRequired", false)
+            })
+        }.onFailure { err ->
+            invoke.reject("Failed to launch APK installer: ${err.message}")
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         hostWebView?.let { webView ->
             ViewCompat.requestApplyInsets(webView)
             applySafeAreaInsets(webView)
+        }
+        val queuedApk = pendingApkInstallPath
+        if (queuedApk != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls())) {
+            pendingApkInstallPath = null
+            resolveVerifiedUpdateApk(queuedApk)?.let { apkFile ->
+                mainHandler.post {
+                    runCatching { launchApkInstaller(apkFile) }
+                }
+            }
         }
         mainHandler.post {
             controller?.let { syncControllerState(it) }

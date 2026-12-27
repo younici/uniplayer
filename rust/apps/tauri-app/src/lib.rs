@@ -537,7 +537,13 @@ pub fn run() {
                 prev_hook(info);
             }));
 
-            let updater_host = Arc::new(TauriUpdaterHost::new(app_handle.clone()));
+            let updater_host = Arc::new(TauriUpdaterHost::new(
+                app_handle.clone(),
+                #[cfg(target_os = "android")]
+                platform_host.paths().cache_dir.clone(),
+                #[cfg(target_os = "android")]
+                android_bridge.clone(),
+            ));
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let audio_backend: Arc<dyn AudioBackend> = match DesktopAudioBackend::new() {
@@ -682,6 +688,20 @@ pub fn run() {
 
                 let _sync_task = rt_startup.sync.start_background_loop(visible_startup);
                 rt_startup.connect.start().await;
+
+                // Automatic periodic update checks (Desktop + Android) for packaged builds when enabled.
+                if !cfg!(debug_assertions) {
+                    let rt_updates = Arc::clone(&rt_startup);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        loop {
+                            if rt_updates.settings.get().prefs.check_updates {
+                                let _ = rt_updates.updater.check().await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                        }
+                    });
+                }
             });
 
             spawn_event_forwarder(app_handle.clone(), Arc::clone(&runtime));

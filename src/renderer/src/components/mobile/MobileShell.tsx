@@ -3,6 +3,7 @@ import { artwork } from "@shared/types";
 import { errorText, useT } from "@/i18n";
 import { looksLikeLink, openLink } from "@/lib/links";
 import { errorCode } from "@/lib/sky";
+import { useSystem } from "@/lib/system";
 import { useConnectBar } from "@/lib/useConnectBar";
 import { useNav, type Route, type Section } from "@/state/nav";
 import { useCurrentTrack, usePlayer, usePosition } from "@/state/player";
@@ -153,11 +154,12 @@ interface TabProps {
   icon: IconName;
   label: string;
   badge?: number;
+  dot?: boolean;
   section: Section;
   route: Route;
 }
 
-function Tab({ active, icon, label, badge, section, route }: TabProps) {
+function Tab({ active, icon, label, badge, dot, section, route }: TabProps) {
   const open = useNav((s) => s.open);
   return (
     <button
@@ -168,7 +170,14 @@ function Tab({ active, icon, label, badge, section, route }: TabProps) {
     >
       <span className="m-tab-icon">
         <Icon name={icon} size={21} filled={active && icon === "home"} />
-        {badge ? <span className="m-tab-badge">{badge > 99 ? "99+" : badge}</span> : null}
+        {badge ? (
+          <span className="m-tab-badge">{badge > 99 ? "99+" : badge}</span>
+        ) : dot ? (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]"
+          />
+        ) : null}
       </span>
       <span className="m-tab-label leading-tight tracking-tight">{label}</span>
     </button>
@@ -301,6 +310,9 @@ export default function MobileShell({ children }: { children: ReactNode }) {
   const section = useNav((s) => s.section);
   const fullOpen = useUi((s) => s.fullOpen);
   const unread = useSocial((s) => unreadTotal(s.unread) + (s.friends?.incoming.length ?? 0));
+  const hasUpdate = useSystem(
+    (s) => s.update.state === "available" || s.update.state === "ready" || s.update.state === "downloading",
+  );
 
   return (
     <div className={`m-shell relative z-10${fullOpen ? " full-open" : ""}`}>
@@ -342,6 +354,7 @@ export default function MobileShell({ children }: { children: ReactNode }) {
             active={section === "settings"}
             icon="settings"
             label={t.settings}
+            dot={hasUpdate}
             section="settings"
             route={{ name: "settings" }}
           />
