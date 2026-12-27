@@ -268,6 +268,28 @@ impl OfflineStore {
         ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
     }
 
+    /// Returns deduplicated metadata for every track that currently has a valid audio file on disk.
+    ///
+    /// Used by Autopilot's offline fallback so non-stop playback continues using guaranteed-playable
+    /// downloaded tracks when SoundCloud is unreachable.
+    #[must_use]
+    pub fn all_downloaded_tracks(&self) -> Vec<Track> {
+        let idx = self.index.get();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut out = Vec::new();
+        for pl in idx.playlists.values() {
+            for track in &pl.tracks {
+                if !seen.insert(track.id) {
+                    continue;
+                }
+                if is_track_present_on_disk(&self.tracks_dir, &idx.tracks, track.id) {
+                    out.push(track.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Stores a playlist snapshot at download start, counting already-cached and local tracks as
     /// completed, and returns the updated [`OfflineOverview`].
     #[must_use]

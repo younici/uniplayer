@@ -8,7 +8,7 @@ export type TopUpSource = QueueSource;
 /** Structured result of a `topUp()` pass so `advance()` can distinguish stops from retryable failures. */
 export type TopUpOutcome =
   | { kind: "filled" }
-  | { kind: "stopped"; reason: "remote" | "repeatAllInOrder" | "autopilotOff" | "noSeeds" | "rebuilt" }
+  | { kind: "stopped"; reason: "remote" | "repeatAllInOrder" | "autopilotOff" | "noSeeds" | "rebuilt" | "offlineEmpty" }
   | {
       kind: "failed";
       reason: "error" | "relatedFailed" | "relatedEmpty" | "allFiltered" | "guardExhausted";
@@ -117,6 +117,7 @@ export interface TopUpDeps {
   fetchTrackStation?: (trackId: number) => Promise<Track[]>;
   fetchUserTracks: (userId: number, cursor: string | null) => Promise<Page<Track>>;
   fetchLikes: (cursor: string | null) => Promise<Page<Track>>;
+  fetchOfflineTracks?: () => Promise<Track[]>;
   resolveLocalSeed: (track: Track) => Promise<Track | null>;
   shuffled: <T>(list: T[]) => T[];
   spaceBatch: <T>(batch: T[], tailKeys: string[], keyOf: (item: T) => string) => T[];
@@ -474,7 +475,49 @@ export function createTopUpController(deps: TopUpDeps): TopUpController {
 
           let detailedPicks: RankedAutopilotCandidate[] = [];
           let fallbackStage = "primary";
-          if (seedLists.length > 0) {
+
+          // When every remote related lookup fails (offline), prefer guaranteed-playable downloaded tracks
+          // on disk instead of injecting un-downloaded online likes or spinning on doomed retries.
+          const remoteOffline = fulfilledCount === 0 && failedCount > 0 && seedLists.length === 0;
+          if (remoteOffline && deps.fetchOfflineTracks) {
+            const offlinePool = (await deps.fetchOfflineTracks().catch(() => [] as Track[])).filter(deps.playable);
+            if (gen !== deps.getRebuildGen()) return { kind: "stopped", reason: "rebuilt" };
+            if (offlinePool.length > 0) {
+              stage = "fallbackOffline";
+              fallbackStage = "offline";
+              const offlineSeedTracks = seeds
+                .map((seed) => trackById.get(seed.id))
+                .filter((t): t is Track => !!t);
+              const shuffledOffline = deps.shuffled(offlinePool);
+              const offlineOpts: RankCandidatesOptions = {
+                ...baseRankOpts,
+                seedIds: offlineSeedTracks.map((t) => t.id),
+                seedTracks: offlineSeedTracks,
+                // Zero RRF rank weight so arbitrary storage order never biases offline vibe ranking.
+                seedWeights: [0],
+                limit: 4,
+              };
+              detailedPicks = runRank([shuffledOffline], offlineOpts);
+              if (!detailedPicks.length) {
+                const queueOnlyIds = new Set<number>([...tail.map((t) => t.id), ...sig.recentPlayedIds]);
+                const queueOnlyTitleKeys = new Set<string>(
+                  tail.map((t) => deps.normalizeTrackKey(t.artist, t.title)).filter(Boolean),
+                );
+                detailedPicks = runRank([shuffledOffline], {
+                  ...offlineOpts,
+                  recentIds: queueOnlyIds,
+                  recentTitleKeys: queueOnlyTitleKeys,
+                  likedIds: sig.autopilotMode === "discovery" ? undefined : sig.likedIds,
+                  anchorAltered: true,
+                });
+              }
+              if (!detailedPicks.length) {
+                return appendedAny ? { kind: "filled" } : { kind: "stopped", reason: "offlineEmpty" };
+              }
+            }
+          }
+
+          if (!detailedPicks.length && seedLists.length > 0) {
             stage = "rank";
             detailedPicks = runRank(seedLists, baseRankOpts);
 

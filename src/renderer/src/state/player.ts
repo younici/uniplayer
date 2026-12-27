@@ -612,6 +612,7 @@ const topUpController = createTopUpController({
   fetchTrackStation: (trackId) => call("data:trackStation", trackId),
   fetchUserTracks: (userId, cursor) => call("data:userTracks", userId, cursor),
   fetchLikes: (cursor) => call("data:likes", cursor),
+  fetchOfflineTracks: () => call("offline:tracks"),
   resolveLocalSeed,
   shuffled,
   spaceBatch,

@@ -794,6 +794,7 @@ impl UniPlayerRuntime {
     async fn dispatch_offline(&self, channel: &str, args: &[Value]) -> Result<Value, AppErrorInfo> {
         match channel {
             "offline:list" => ok_json(self.offline_downloads.overview()),
+            "offline:tracks" => ok_json(self.offline.all_downloaded_tracks()),
             "offline:downloadPlaylist" => {
                 let playlist_id: String = arg(args, 0)?;
                 let overview = self

@@ -557,6 +557,7 @@ export interface InvokeMap {
   "connect:transfer": (targetDevice?: number, playback?: ConnectPlayback | null) => void;
   /** offline playlist downloading and local track cache */
   "offline:list": () => OfflineOverview;
+  "offline:tracks": () => Track[];
   "offline:downloadPlaylist": (playlistId: string) => OfflineOverview;
   "offline:cancelPlaylist": (playlistId: string) => OfflineOverview;
   "offline:removePlaylist": (playlistId: string) => OfflineOverview;
@@ -762,6 +763,7 @@ export const INVOKE_CHANNELS = [
   "connect:command",
   "connect:transfer",
   "offline:list",
+  "offline:tracks",
   "offline:downloadPlaylist",
   "offline:cancelPlaylist",
   "offline:removePlaylist",

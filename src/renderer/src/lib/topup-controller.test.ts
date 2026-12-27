@@ -808,3 +808,50 @@ test("Step 2.6: topUp requests up to 5 seeds, blends track-station into RRF, and
   assert.deepEqual(saveOut, { kind: "filled" });
   assert.equal(stationSaves.state.queue.some((t) => t.id === 980), true);
 });
+
+test("Offline autopilot uses downloaded tracks matching vibe and never injects un-downloaded likes", async () => {
+  const seed = { ...makeTrack(501, "Fortuna812", "Ночь"), genre: "Hyperpop", tags: ["hyperpop", "indie"], plays: 50_000 };
+  const vibeDownloaded = { ...makeTrack(502, "Юпи", "Зеркала"), genre: "Pop", tags: ["hyperpop", "indie"], plays: 45_000 };
+  const offVibeDownloaded = { ...makeTrack(503, "madk1d", "Бро"), genre: "Hip-hop & Rap", tags: ["rap", "trap"], plays: 5_000_000 };
+  const onlineOnlyLike = makeTrack(504, "Online Only", "Not Cached");
+
+  let likesCalled = false;
+  const offlineContinue = createHarness(
+    {
+      fetchRelated: async () => {
+        throw new Error("offline");
+      },
+      fetchLikes: async () => {
+        likesCalled = true;
+        return { items: [onlineOnlyLike], next: null };
+      },
+      fetchOfflineTracks: async () => [seed, offVibeDownloaded, vibeDownloaded],
+    },
+    { queue: [seed], index: 0, source: { kind: "playlist", playlistId: "pl-offline", cursor: null } },
+    { anchorTrack: seed, recentPlayedIds: [seed.id] },
+  );
+
+  const out = await offlineContinue.controller.topUp(true);
+  assert.deepEqual(out, { kind: "filled" });
+  assert.equal(likesCalled, false, "offline fallback must not inject un-downloaded online likes");
+  assert.equal(offlineContinue.state.queue[1]?.id, vibeDownloaded.id, "vibe-matched downloaded track should rank ahead of off-vibe rap");
+
+  // When all downloaded tracks on disk are already played, stop cleanly instead of spinning retries.
+  const exhausted = createHarness(
+    {
+      fetchRelated: async () => {
+        throw new Error("offline");
+      },
+      fetchLikes: async () => {
+        likesCalled = true;
+        return { items: [onlineOnlyLike], next: null };
+      },
+      fetchOfflineTracks: async () => [seed],
+    },
+    { queue: [seed], index: 0, source: { kind: "playlist", playlistId: "pl-offline", cursor: null } },
+    { anchorTrack: seed, recentPlayedIds: [seed.id] },
+  );
+  const stopOut = await exhausted.controller.topUp(true);
+  assert.deepEqual(stopOut, { kind: "stopped", reason: "offlineEmpty" });
+  assert.equal(likesCalled, false);
+});
