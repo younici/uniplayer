@@ -40,17 +40,9 @@ html[data-auto-lite="true"] .skip-notice {
   background: rgba(17, 17, 21, 0.96);
 }
 
-html[data-auto-lite="true"] .studio-field,
-html[data-auto-lite="true"] .s-eq i,
-html[data-auto-lite="true"] .social-eq i,
-html[data-auto-lite="true"] .np-skel {
-  animation: none !important;
-}
-
 html[data-auto-lite="true"] .studio-media img,
 html[data-auto-lite="true"] .studio-media video {
   filter: none;
-  transform: none;
 }
 
 /* ── Mobile shell layout ── */

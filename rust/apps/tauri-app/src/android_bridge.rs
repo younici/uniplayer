@@ -106,6 +106,14 @@ struct NormalizationArgs {
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct EqArgs {
+    enabled: bool,
+    gains: Vec<f32>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateMetadataArgs<'a> {
     meta: &'a AudioTrackMeta,
 }
@@ -222,9 +230,19 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                 )
                 .map(|_| ())
                 .map_err(map_err),
-            // EQ, crossfade, device routing, and prefetch are desktop DSP features not handled by Media3.
-            AudioCommand::SetEq { .. }
-            | AudioCommand::SetCrossfade { .. }
+            AudioCommand::SetEq { enabled, gains } => self
+                .plugin
+                .run_mobile_plugin::<serde_json::Value>(
+                    "setEq",
+                    EqArgs {
+                        enabled,
+                        gains: gains.to_vec(),
+                    },
+                )
+                .map(|_| ())
+                .map_err(map_err),
+            // Crossfade, device routing, and prefetch are desktop DSP features not handled by Media3.
+            AudioCommand::SetCrossfade { .. }
             | AudioCommand::SetOutputDevice { .. }
             | AudioCommand::Prefetch { .. } => Ok(()),
         }
@@ -294,7 +312,7 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                         handle.emit_event(envelope.event);
                     }
                     Err(err) => {
-                        tracing::debug!(error = %err, "ignored unparseable Android audioEvent payload");
+                        tracing::warn!(error = %err, "ignored unparseable Android audioEvent payload");
                     }
                 }
             }

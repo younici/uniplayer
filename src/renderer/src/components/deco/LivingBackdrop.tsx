@@ -310,7 +310,7 @@ function LiquidField({ react, reduced, onReady }: { react: number; reduced: bool
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
 
-    // run at ~30 fps via vsync while it moves (music playing, window in front), while a new palette fades in, or
+    // run at ~60 fps via vsync while it moves (music playing, window in front), while a new palette fades in, or
     // while it eases into a pause or out of one
     let raf = 0;
     let lastDraw = 0;
@@ -321,7 +321,7 @@ function LiquidField({ react, reduced, onReady }: { react: number; reduced: bool
     };
     const frame = (now: number) => {
       if (!raf) return;
-      if (now - lastDraw >= 32) {
+      if (now - lastDraw >= 15) {
         lastDraw = now;
         tick();
       }

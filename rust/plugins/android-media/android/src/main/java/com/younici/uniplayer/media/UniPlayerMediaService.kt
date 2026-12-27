@@ -1,9 +1,12 @@
 package com.younici.uniplayer.media
 
 import android.content.Intent
+import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Handler
 import android.os.Looper
+import kotlin.math.ln
+import kotlin.math.roundToInt
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -29,6 +32,7 @@ class UniPlayerMediaService : MediaSessionService() {
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var equalizer: Equalizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -58,11 +62,11 @@ class UniPlayerMediaService : MediaSessionService() {
                 eventTime: AnalyticsListener.EventTime,
                 audioSessionId: Int,
             ) {
-                attachLoudnessEnhancer(audioSessionId)
+                attachAudioEffects(audioSessionId)
             }
         })
 
-        attachLoudnessEnhancer(exoPlayer.audioSessionId)
+        attachAudioEffects(exoPlayer.audioSessionId)
 
         // Route hardware/lockscreen skip buttons back to Rust's queue controller rather than
         // letting ExoPlayer attempt to advance inside a single-item playlist.
@@ -152,7 +156,7 @@ class UniPlayerMediaService : MediaSessionService() {
         if (activeService === this) {
             activeService = null
         }
-        releaseLoudnessEnhancer()
+        releaseAudioEffects()
         mediaSession?.run {
             player.release()
             release()
@@ -163,11 +167,12 @@ class UniPlayerMediaService : MediaSessionService() {
     }
 
     /**
-     * Attaches a [LoudnessEnhancer] to the active ExoPlayer audio session and reapplies
-     * the saved normalization settings.
+     * Attaches [LoudnessEnhancer] and [Equalizer] to the active ExoPlayer audio session and
+     * reapplies saved normalization and EQ settings. Each effect is isolated so a missing
+     * platform effect does not disable the other.
      */
-    private fun attachLoudnessEnhancer(audioSessionId: Int) {
-        releaseLoudnessEnhancer()
+    private fun attachAudioEffects(audioSessionId: Int) {
+        releaseAudioEffects()
         if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) {
             return
         }
@@ -175,13 +180,84 @@ class UniPlayerMediaService : MediaSessionService() {
             loudnessEnhancer = LoudnessEnhancer(audioSessionId)
             applyNormalization(normalizationEnabled, normalizationLevel)
         }
+        runCatching {
+            equalizer = Equalizer(0, audioSessionId)
+            applyEq(eqEnabled, eqGains)
+        }
     }
 
-    private fun releaseLoudnessEnhancer() {
+    private fun releaseAudioEffects() {
         runCatching {
             loudnessEnhancer?.release()
         }
         loudnessEnhancer = null
+        runCatching {
+            equalizer?.release()
+        }
+        equalizer = null
+    }
+
+    /**
+     * Applies the 10-band equalizer curve to the device hardware [Equalizer] on the main
+     * Looper, interpolating dB gains in log-frequency space across hardware band center
+     * frequencies.
+     */
+    fun applyEq(enabled: Boolean, gains: FloatArray) {
+        val copy = gains.copyOf()
+        eqEnabled = enabled
+        eqGains = copy
+        val applyEffect = {
+            runCatching {
+                equalizer?.let { eq ->
+                    val bandCount = eq.numberOfBands.toInt()
+                    val range = eq.bandLevelRange
+                    val rawMinMb = if (range != null && range.size >= 2) range[0].toInt() else -1500
+                    val rawMaxMb = if (range != null && range.size >= 2) range[1].toInt() else 1500
+                    val minMb = minOf(rawMinMb, rawMaxMb)
+                    val maxMb = maxOf(rawMinMb, rawMaxMb)
+                    for (b in 0 until bandCount) {
+                        val mb = if (!enabled) {
+                            0.coerceIn(minMb, maxMb)
+                        } else {
+                            val centerHz = (eq.getCenterFreq(b.toShort()).toDouble() / 1000.0)
+                                .coerceAtLeast(1.0)
+                            val db = interpolateEqGainDb(centerHz, copy)
+                            val safeDb = if (db.isFinite()) db else 0.0
+                            (safeDb * 100.0).roundToInt().coerceIn(minMb, maxMb)
+                        }
+                        eq.setBandLevel(b.toShort(), mb.toShort())
+                    }
+                    eq.enabled = enabled
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyEffect()
+        } else {
+            mainHandler.post { applyEffect() }
+        }
+    }
+
+    private fun interpolateEqGainDb(centerHz: Double, gains: FloatArray): Double {
+        val count = minOf(gains.size, EQ_BAND_HZ.size)
+        if (count == 0) return 0.0
+        if (count == 1 || centerHz <= EQ_BAND_HZ[0]) return gains[0].toDouble()
+        if (centerHz >= EQ_BAND_HZ[count - 1]) return gains[count - 1].toDouble()
+
+        val logCenter = ln(centerHz)
+        for (i in 0 until count - 1) {
+            val f0 = EQ_BAND_HZ[i]
+            val f1 = EQ_BAND_HZ[i + 1]
+            if (centerHz <= f1) {
+                val log0 = ln(f0)
+                val log1 = ln(f1)
+                val t = if (log1 > log0) (logCenter - log0) / (log1 - log0) else 0.0
+                val g0 = gains[i].toDouble()
+                val g1 = gains[i + 1].toDouble()
+                return g0 + t * (g1 - g0)
+            }
+        }
+        return gains[count - 1].toDouble()
     }
 
     /**
@@ -248,6 +324,10 @@ class UniPlayerMediaService : MediaSessionService() {
     }
 
     companion object {
+        private val EQ_BAND_HZ = doubleArrayOf(
+            32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+        )
+
         @Volatile
         private var activeService: UniPlayerMediaService? = null
 
@@ -256,6 +336,12 @@ class UniPlayerMediaService : MediaSessionService() {
 
         @Volatile
         var normalizationLevel: String = "normal"
+
+        @Volatile
+        var eqEnabled: Boolean = false
+
+        @Volatile
+        var eqGains: FloatArray = FloatArray(EQ_BAND_HZ.size)
 
         @Volatile
         var remoteActionListener: ((String) -> Unit)? = null
@@ -299,6 +385,17 @@ class UniPlayerMediaService : MediaSessionService() {
                 normalizationScaleListener?.invoke(scale)
                 scale
             }
+        }
+
+        /**
+         * Stores the requested equalizer config and updates the running service's [Equalizer]
+         * if bound.
+         */
+        fun updateEq(enabled: Boolean, gains: FloatArray) {
+            val copy = gains.copyOf()
+            eqEnabled = enabled
+            eqGains = copy
+            activeService?.applyEq(enabled, copy)
         }
     }
 }

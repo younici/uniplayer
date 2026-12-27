@@ -478,8 +478,10 @@ let nativeTrack: Track | null = null;
 let nativeStreamId = 0;
 let nativeGen = 0;
 let nativeTime = 0;
+let nativeTimeAt = 0;
 let nativeDuration = 0;
 let nativePaused = true;
+let nativePlaying = false;
 let nativeLoadAutoplay = false;
 let nativeOffEvent: (() => void) | null = null;
 let nativePrefetchSentId = 0;
@@ -521,21 +523,29 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   if (typeof ev === "string") {
     switch (ev) {
       case "loading":
-        events?.loading();
+        nativePlaying = false;
+        if (!nativePaused || nativeLoadAutoplay) events?.loading();
         break;
       case "playing":
         nativePaused = false;
+        nativePlaying = true;
+        nativeTimeAt = performance.now();
         events?.playing();
         break;
       case "paused":
+        nativeTime = currentTime();
+        nativePlaying = false;
         nativePaused = true;
+        nativeTimeAt = performance.now();
         events?.paused();
         break;
       case "stopped":
+        nativePlaying = false;
         nativePaused = true;
         nativeFftBins.fill(0);
         break;
       case "ended":
+        nativePlaying = false;
         nativePaused = true;
         events?.ended();
         break;
@@ -545,6 +555,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   if ("time" in ev) {
     if (Number.isFinite(ev.time.positionSec)) {
       nativeTime = ev.time.positionSec;
+      nativeTimeAt = performance.now();
       events?.time(nativeTime);
       maybeNativePrefetch();
     }
@@ -573,6 +584,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
       nativeTrack = next.track;
       nativeStreamId = next.streamId;
       nativeTime = 0;
+      nativeTimeAt = performance.now();
       nativePrefetchSentId = 0;
       events?.advanced(next.track);
     }
@@ -742,7 +754,12 @@ function maybeCrossfade() {
 
 // ---- public -------------------------------------------------------------------------------------------------------
 
-export const currentTime = () => (isTauri() ? nativeTime : active.audio.currentTime);
+export const currentTime = () => {
+  if (!isTauri()) return active.audio.currentTime;
+  if (!nativePlaying || nativePaused) return nativeTime;
+  const estimated = nativeTime + Math.min(Math.max(0, (performance.now() - nativeTimeAt) / 1000), 1.0);
+  return nativeDuration > 0 ? Math.min(nativeDuration, estimated) : estimated;
+};
 /** whose stream the current deck plays (the track's own id, or a substitute upload's) */
 export const activeStreamId = () => (isTauri() ? nativeStreamId : active.streamId);
 
@@ -759,8 +776,10 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
     nativeTrack = track;
     nativeStreamId = targetStreamId;
     nativeTime = Math.max(0, opts.startAt ?? 0);
+    nativeTimeAt = performance.now();
     nativeDuration = Number.isFinite(track.durationMs) ? track.durationMs / 1000 : 0;
     nativeLoadAutoplay = opts.autoplay;
+    nativePlaying = false;
     nativePaused = !opts.autoplay;
     nativePrefetchSentId = 0;
     if (prefetched?.streamId !== targetStreamId && prefetchingId !== targetStreamId) clearPrefetch();
@@ -822,6 +841,7 @@ export function stop() {
     nativeTime = 0;
     nativeDuration = 0;
     nativeLoadAutoplay = false;
+    nativePlaying = false;
     nativePaused = true;
     nativePrefetchSentId = 0;
     nativeFftBins.fill(0);
@@ -850,7 +870,10 @@ export function play() {
 
 export function pause() {
   if (isTauri()) {
+    nativeTime = currentTime();
+    nativeTimeAt = performance.now();
     nativeLoadAutoplay = false;
+    nativePlaying = false;
     nativePaused = true;
     void sendNativeCommand("pause");
     events?.paused();
@@ -868,6 +891,7 @@ export function seek(seconds: number) {
   if (!Number.isFinite(seconds)) return;
   if (isTauri()) {
     nativeTime = Math.max(0, seconds);
+    nativeTimeAt = performance.now();
     void sendNativeCommand({ seek: { positionSec: nativeTime } });
     return;
   }

@@ -1,4 +1,5 @@
 import { Fragment, useState, type KeyboardEvent } from "react";
+import { isMobile } from "@shared/platform";
 import type { AutopilotMode, Playlist, QueueSource, Track } from "@shared/types";
 import { artwork } from "@shared/types";
 import { queryClient } from "@/api/queries";
@@ -64,6 +65,7 @@ function Cover({ url, size, onPlay, playLabel }: { url: string | null; size: num
 
 function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Track; index: number; alt: boolean; isAuto: boolean; dragging: boolean; over: boolean; drag: { start: () => void; over: () => void; drop: () => void; end: () => void } }) {
   const t = useT();
+  const touch = isMobile();
   const onKey = (e: KeyboardEvent) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter") player.jumpTo(index);
@@ -90,10 +92,11 @@ function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Trac
         drag.drop();
       }}
       onDragEnd={drag.end}
-      onDoubleClick={() => player.jumpTo(index)}
+      onClick={() => touch && player.jumpTo(index)}
+      onDoubleClick={() => !touch && player.jumpTo(index)}
       onKeyDown={onKey}
       title={import.meta.env.DEV && isAuto ? (getAutopilotTrackDebugSummary(track.id) ?? undefined) : undefined}
-      className={`s-qi group relative cursor-default ${dragging ? "opacity-40" : ""}`}
+      className={`s-qi group relative ${touch ? "cursor-pointer" : "cursor-default"} ${dragging ? "opacity-40" : ""}`}
     >
       {over && <span aria-hidden="true" className="absolute inset-x-2 -top-px h-0.5 rounded bg-[var(--accent)]" />}
       <Cover url={track.artworkUrl} size={28} onPlay={() => player.jumpTo(index)} playLabel={`${t.play}: ${track.title}`} />
@@ -104,14 +107,32 @@ function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Trac
         </span>
         <span className="s block">{track.artist}</span>
       </span>
-      <span className="d group-hover:hidden group-focus-within:hidden">{duration(track.durationMs)}</span>
-      <span className="ml-auto hidden items-center gap-0.5 group-focus-within:flex group-hover:flex">
+      <span className="d max-md:hidden group-hover:hidden group-focus-within:hidden">{duration(track.durationMs)}</span>
+      <span className="ml-auto hidden shrink-0 items-center gap-0.5 max-md:flex group-focus-within:flex group-hover:flex">
         {isAuto && (
-          <button type="button" aria-label={`${t.autopilotDislike}: ${track.title}`} title={t.autopilotDislike} onClick={() => player.dislikeAutopilotTrack(index)} className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text">
+          <button
+            type="button"
+            aria-label={`${t.autopilotDislike}: ${track.title}`}
+            title={t.autopilotDislike}
+            onClick={(e) => {
+              e.stopPropagation();
+              player.dislikeAutopilotTrack(index);
+            }}
+            className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text max-md:h-8 max-md:w-8"
+          >
             <Icon name="block" size={12} />
           </button>
         )}
-        <button type="button" aria-label={`${t.remove}: ${track.title}`} title={t.remove} onClick={() => player.removeAt(index)} className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text">
+        <button
+          type="button"
+          aria-label={`${t.remove}: ${track.title}`}
+          title={t.remove}
+          onClick={(e) => {
+            e.stopPropagation();
+            player.removeAt(index);
+          }}
+          className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text max-md:h-8 max-md:w-8"
+        >
           <Icon name="close" size={12} />
         </button>
       </span>
@@ -194,8 +215,97 @@ function RemoteQueueList() {
   );
 }
 
+/** Clear-queue (with Undo toast) and Save-as-playlist buttons when upcoming tracks exist. */
+export function QueueClearSaveActions({ className = "ml-3" }: { className?: string }) {
+  const t = useT();
+  const hasUpcoming = usePlayer((s) => s.queue.length > s.index + 1);
+  const inRoom = useRoom((s) => !!s.room);
+  const isRemote = useConnect(
+    (s) => s.state.connected && s.state.activeDevice !== null && s.state.selfId !== null && s.state.activeDevice !== s.state.selfId,
+  ) && !inRoom;
+  const toast = useUi((s) => s.showToast);
+
+  if (isRemote || inRoom || !hasUpcoming) return null;
+
+  const clearQueue = () => {
+    const { queue, index, pending, source, autoFrom } = usePlayer.getState();
+    const upcoming = queue.slice(index + 1);
+    const snapPending = [...pending];
+    player.clearUpcoming();
+    toast(t.queueCleared, {
+      label: t.undo,
+      onClick: () => player.restoreUpcoming(upcoming, snapPending, source, autoFrom),
+    });
+  };
+  // what plays now and what comes after it, as a playlist of your own
+  const saveQueue = async () => {
+    const { queue, index } = usePlayer.getState();
+    const date = new Date().toLocaleDateString(dateLocale(), { day: "numeric", month: "short" });
+    try {
+      const p = await createPlaylist(t.queuePlaylistTitle(date), queue.slice(index).map((x) => x.id).slice(0, 500));
+      toast(t.savedQueue(p.title));
+    } catch {
+      toast(t.playlistFailed);
+    }
+  };
+
+  return (
+    <>
+      <button type="button" onClick={clearQueue} className={`${className} text-[11px] text-[var(--s-dim)] hover:text-text`}>
+        {t.clearQueue}
+      </button>
+      <button type="button" onClick={() => void saveQueue()} title={t.saveQueueHint} className={`${className} text-[11px] text-[var(--s-dim)] hover:text-text`}>
+        {t.saveQueue}
+      </button>
+    </>
+  );
+}
+
+/** Autopilot on/off switch and recommendation mode selector (Similar / Discovery / Familiar). */
+export function AutopilotControls() {
+  const t = useT();
+  const autopilot = useSettings((s) => s.prefs.autopilot);
+  const autopilotMode = useSettings((s) => s.prefs.autopilotMode);
+  const setPref = useSettings((s) => s.setPref);
+
+  return (
+    <>
+      <button type="button" role="switch" aria-checked={autopilot} onClick={() => setPref("autopilot", !autopilot)} className="s-row mt-2 w-full text-left">
+        <Icon name="radio" size={17} className="text-muted" />
+        <span>
+          <span className="t block">{t.autopilot}</span>
+          <span className="s block">{t.autopilotShort}</span>
+        </span>
+        <span className={`s-sw ${autopilot ? "on" : ""}`} />
+      </button>
+      {autopilot && (
+        <div className="s-seg mt-1.5 flex w-full" role="radiogroup" aria-label={t.autopilotMode}>
+          {(
+            [
+              ["similar", t.autopilotModeSimilar],
+              ["discovery", t.autopilotModeDiscovery],
+              ["familiar", t.autopilotModeFamiliar],
+            ] as const satisfies readonly (readonly [AutopilotMode, string])[]
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={autopilotMode === mode}
+              className={`flex-1 whitespace-nowrap !px-1.5 ${autopilotMode === mode ? "on" : ""}`}
+              onClick={() => setPref("autopilotMode", mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
 /** What is playing and what comes next; drag to reorder (or Alt+↑/↓), Delete removes, double-click plays. */
-export function QueueList() {
+export function QueueList({ showActions = false }: { showActions?: boolean }) {
   const t = useT();
   const inRoom = useRoom((s) => !!s.room);
   const isRemote = useConnect(
@@ -238,8 +348,9 @@ export function QueueList() {
           </div>
         </div>
       )}
-      <div className="s-lbl mx-1.5 mb-1 mt-4 flex">
-        {t.upNext}
+      <div className="s-lbl mx-1.5 mb-1 mt-4 flex items-center gap-2">
+        <span>{t.upNext}</span>
+        {showActions && <QueueClearSaveActions className="ml-1 font-normal normal-case tracking-normal" />}
         {more > 0 && <span className="ml-auto normal-case tracking-normal text-[11px]">{t.moreCount(more)}</span>}
       </div>
       {upcoming.length ? (
@@ -318,36 +429,10 @@ function History() {
 export default function StudioQueue() {
   const t = useT();
   const [tab, setTab] = useState<"next" | "history">("next");
-  const autopilot = useSettings((s) => s.prefs.autopilot);
-  const autopilotMode = useSettings((s) => s.prefs.autopilotMode);
-  const setPref = useSettings((s) => s.setPref);
-  const hasUpcoming = usePlayer((s) => s.queue.length > s.index + 1);
   const inRoom = useRoom((s) => !!s.room);
   const isRemote = useConnect(
     (s) => s.state.connected && s.state.activeDevice !== null && s.state.selfId !== null && s.state.activeDevice !== s.state.selfId,
   ) && !inRoom;
-  const toast = useUi((s) => s.showToast);
-  const clearQueue = () => {
-    const { queue, index, pending, source, autoFrom } = usePlayer.getState();
-    const upcoming = queue.slice(index + 1);
-    const snapPending = [...pending];
-    player.clearUpcoming();
-    toast(t.queueCleared, {
-      label: t.undo,
-      onClick: () => player.restoreUpcoming(upcoming, snapPending, source, autoFrom),
-    });
-  };
-  // what plays now and what comes after it, as a playlist of your own
-  const saveQueue = async () => {
-    const { queue, index } = usePlayer.getState();
-    const date = new Date().toLocaleDateString(dateLocale(), { day: "numeric", month: "short" });
-    try {
-      const p = await createPlaylist(t.queuePlaylistTitle(date), queue.slice(index).map((x) => x.id).slice(0, 500));
-      toast(t.savedQueue(p.title));
-    } catch {
-      toast(t.playlistFailed);
-    }
-  };
 
   // in a listening room its panel takes the queue's place (the room's queue is in it)
   if (inRoom)
@@ -361,16 +446,7 @@ export default function StudioQueue() {
     <aside aria-label={t.queue} className="s-queue s-glass">
       <div className="mx-1 mb-2.5 flex items-center">
         <b className="text-[13px] font-semibold text-text">{t.queue}</b>
-        {!isRemote && tab === "next" && hasUpcoming && (
-          <button type="button" onClick={clearQueue} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
-            {t.clearQueue}
-          </button>
-        )}
-        {!isRemote && tab === "next" && hasUpcoming && (
-          <button type="button" onClick={() => void saveQueue()} title={t.saveQueueHint} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
-            {t.saveQueue}
-          </button>
-        )}
+        {tab === "next" && <QueueClearSaveActions />}
         <div className="s-seg ml-auto" role="tablist">
           <button type="button" role="tab" aria-selected={tab === "next"} className={tab === "next" ? "on" : ""} onClick={() => setTab("next")}>
             {t.next}
@@ -381,40 +457,7 @@ export default function StudioQueue() {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">{tab === "next" ? <QueueList /> : <History />}</div>
-      {!isRemote && (
-        <>
-          <button type="button" role="switch" aria-checked={autopilot} onClick={() => setPref("autopilot", !autopilot)} className="s-row mt-2 w-full text-left">
-            <Icon name="radio" size={17} className="text-muted" />
-            <span>
-              <span className="t block">{t.autopilot}</span>
-              <span className="s block">{t.autopilotShort}</span>
-            </span>
-            <span className={`s-sw ${autopilot ? "on" : ""}`} />
-          </button>
-          {autopilot && (
-            <div className="s-seg mt-1.5 flex w-full" role="radiogroup" aria-label={t.autopilotMode}>
-              {(
-                [
-                  ["similar", t.autopilotModeSimilar],
-                  ["discovery", t.autopilotModeDiscovery],
-                  ["familiar", t.autopilotModeFamiliar],
-                ] as const satisfies readonly (readonly [AutopilotMode, string])[]
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={autopilotMode === mode}
-                  className={`flex-1 whitespace-nowrap !px-1.5 ${autopilotMode === mode ? "on" : ""}`}
-                  onClick={() => setPref("autopilotMode", mode)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-        </>
-      )}
+      {!isRemote && <AutopilotControls />}
     </aside>
   );
 }

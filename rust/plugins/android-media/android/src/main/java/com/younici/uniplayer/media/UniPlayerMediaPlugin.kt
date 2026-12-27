@@ -76,6 +76,12 @@ class NormalizationArgs {
 }
 
 @InvokeArg
+class EqArgs {
+    var enabled: Boolean = false
+    var gains: DoubleArray = DoubleArray(0)
+}
+
+@InvokeArg
 class UpdateMetadataArgs {
     var meta: TrackMetaArg? = null
 }
@@ -160,14 +166,29 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
-                Player.STATE_BUFFERING -> emitEvent("loading")
+                Player.STATE_BUFFERING -> {
+                    if (controller?.playWhenReady == true) {
+                        emitEvent("loading")
+                    } else {
+                        stopPositionTicker()
+                        emitEvent("paused")
+                    }
+                }
                 Player.STATE_READY -> {
-                    val durMs = controller?.duration ?: -1L
+                    val active = controller
+                    val durMs = active?.duration ?: -1L
                     if (durMs > 0L && durMs != pendingDurationMs) {
                         pendingDurationMs = durMs
                         emitEvent(JSObject().apply {
                             put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
                         })
+                    }
+                    if (active?.isPlaying == true) {
+                        emitEvent("playing")
+                        startPositionTicker()
+                    } else if (active?.playWhenReady == false) {
+                        stopPositionTicker()
+                        emitEvent("paused")
                     }
                 }
                 Player.STATE_ENDED -> {
@@ -180,6 +201,14 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
+                controller?.let { active ->
+                    if (active.mediaItemCount > 0) {
+                        val posSec = active.currentPosition.coerceAtLeast(0L) / 1000.0
+                        emitEvent(JSObject().apply {
+                            put("time", JSObject().apply { put("positionSec", posSec) })
+                        })
+                    }
+                }
                 emitEvent("playing")
                 startPositionTicker()
             } else {
@@ -190,6 +219,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 if (state == Player.STATE_BUFFERING && active?.playWhenReady == true) {
                     emitEvent("loading")
                 } else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                    emitEvent("paused")
+                }
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) {
+                stopPositionTicker()
+                val state = controller?.playbackState ?: Player.STATE_IDLE
+                if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
                     emitEvent("paused")
                 }
             }
@@ -257,6 +296,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 while (pendingCommands.isNotEmpty()) {
                     pendingCommands.removeFirst().invoke()
                 }
+                syncControllerState(mediaController)
             }.onFailure { err ->
                 pendingCommands.clear()
                 emitEvent(JSObject().apply {
@@ -286,6 +326,48 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Pushes the controller's current duration, timeline position, and playback state to Rust
+     * so reattaching to a running foreground service or resuming from background stays in sync.
+     */
+    private fun syncControllerState(active: MediaController) {
+        val sync = {
+            val durMs = active.duration
+            if (durMs > 0L && durMs != pendingDurationMs) {
+                pendingDurationMs = durMs
+                emitEvent(JSObject().apply {
+                    put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
+                })
+            }
+            if (active.mediaItemCount > 0) {
+                val posSec = active.currentPosition.coerceAtLeast(0L) / 1000.0
+                emitEvent(JSObject().apply {
+                    put("time", JSObject().apply { put("positionSec", posSec) })
+                })
+            }
+            when {
+                active.isPlaying -> {
+                    emitEvent("playing")
+                    startPositionTicker()
+                }
+                active.playbackState == Player.STATE_BUFFERING && active.playWhenReady -> {
+                    stopPositionTicker()
+                    emitEvent("loading")
+                }
+                active.playbackState == Player.STATE_READY || active.playbackState == Player.STATE_BUFFERING -> {
+                    stopPositionTicker()
+                    emitEvent("paused")
+                }
+                else -> stopPositionTicker()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sync()
+        } else {
+            mainHandler.post { sync() }
+        }
+    }
+
     private fun startPositionTicker() {
         mainHandler.removeCallbacks(positionTicker)
         mainHandler.post(positionTicker)
@@ -304,6 +386,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         // `updateNormalization` updates LoudnessEnhancer and notifies `normalizationScaleListener`,
         // which updates `normalizationScale` and calls `applyVolume` on the main Looper.
         UniPlayerMediaService.updateNormalization(enabled, level)
+    }
+
+    private fun executeSeek(positionSec: Double) {
+        val posMs = (positionSec.coerceAtLeast(0.0) * 1000.0).toLong()
+        runWithController { active ->
+            active.seekTo(posMs)
+            emitEvent(JSObject().apply {
+                put("time", JSObject().apply { put("positionSec", posMs / 1000.0) })
+            })
+        }
     }
 
     private fun buildMediaMetadata(meta: TrackMetaArg?): MediaMetadata {
@@ -358,8 +450,8 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             pendingDurationMs = -1L
             val item = buildMediaItem(url, protocol, meta)
             active.setMediaItem(item, (startAtSec.coerceAtLeast(0.0) * 1000.0).toLong())
-            active.prepare()
             active.playWhenReady = autoplay
+            active.prepare()
             applyVolume(active)
         }
     }
@@ -404,8 +496,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             }
             cmd.has("seek") -> {
                 val seekObj = cmd.getJSObject("seek")
-                val posMs = ((seekObj?.optDouble("positionSec", 0.0) ?: 0.0).coerceAtLeast(0.0) * 1000.0).toLong()
-                runWithController { it.seekTo(posMs) }
+                executeSeek(seekObj?.optDouble("positionSec", 0.0) ?: 0.0)
             }
             cmd.has("setVolume") -> {
                 val volObj = cmd.getJSObject("setVolume")
@@ -432,6 +523,20 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     normObj.optString("level", "normal")
                 }
                 executeSetNormalization(enabled, level)
+            }
+            cmd.has("setEq") -> {
+                val eqObj = cmd.getJSObject("setEq")
+                val enabled = eqObj?.optBoolean("enabled", false) ?: false
+                val gainsArr = eqObj?.optJSONArray("gains")
+                val gains = if (gainsArr != null) {
+                    FloatArray(gainsArr.length()) { idx ->
+                        val v = gainsArr.optDouble(idx, 0.0)
+                        if (v.isFinite()) v.toFloat() else 0.0f
+                    }
+                } else {
+                    FloatArray(0)
+                }
+                UniPlayerMediaService.updateEq(enabled, gains)
             }
             cmd.has("updateMetadata") -> {
                 val meta = parseTrackMeta(cmd.getJSObject("updateMetadata"))
@@ -506,8 +611,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun seek(invoke: Invoke) {
         val args = invoke.parseArgs(SeekArgs::class.java)
-        val posMs = (args.positionSec.coerceAtLeast(0.0) * 1000.0).toLong()
-        runWithController { it.seekTo(posMs) }
+        executeSeek(args.positionSec)
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -537,6 +641,14 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun setNormalization(invoke: Invoke) {
         val args = invoke.parseArgs(NormalizationArgs::class.java)
         executeSetNormalization(args.enabled, args.level)
+        invoke.resolve(JSObject().apply { put("ok", true) })
+    }
+
+    @Command
+    fun setEq(invoke: Invoke) {
+        val args = invoke.parseArgs(EqArgs::class.java)
+        val gains = FloatArray(args.gains.size) { args.gains[it].toFloat() }
+        UniPlayerMediaService.updateEq(args.enabled, gains)
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -788,6 +900,17 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         layoutChangeListener = null
         hostWebView = null
         lastWindowInsets = null
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hostWebView?.let { webView ->
+            ViewCompat.requestApplyInsets(webView)
+            applySafeAreaInsets(webView)
+        }
+        mainHandler.post {
+            controller?.let { syncControllerState(it) }
+        }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {

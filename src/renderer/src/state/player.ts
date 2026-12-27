@@ -762,8 +762,14 @@ engine.bindEngine({
   },
 });
 
+let lastActivity = getActivity();
 subscribeActivity(() => {
-  if (getActivity() !== "hidden" && trackLoadedInEngine) usePosition.setState({ position: engine.currentTime() });
+  const next = getActivity();
+  const resumedFromHidden = lastActivity === "hidden" && next !== "hidden";
+  lastActivity = next;
+  if (resumedFromHidden && get().index >= 0 && trackLoadedInEngine) {
+    usePosition.setState({ position: engine.currentTime() });
+  }
 });
 
 function clearUpcomingAutopilotTail() {

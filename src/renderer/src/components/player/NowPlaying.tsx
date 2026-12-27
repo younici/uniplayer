@@ -21,7 +21,7 @@ import { Avatar } from "../social/bits";
 import { IconButton } from "../ui/Buttons";
 import Icon from "../ui/Icon";
 import { WindowButtons } from "../chrome/TitleBar";
-import { QueueList, useSourceLabel } from "../studio/Queue";
+import { AutopilotControls, QueueList, useSourceLabel } from "../studio/Queue";
 import { outlinePoints, spectrum } from "./CoverRing";
 import { LyricsSource, ManualSearch, SuggestLink, useShownLyrics } from "./LyricsPanel";
 import { BottomSpectrum, SpectrumPopover } from "./Spectrum";
@@ -809,10 +809,10 @@ function StudioFull() {
     return (
       <motion.section
         aria-label={t.nowPlaying}
-        initial={{ opacity: 0, scale: 0.985 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.985 }}
-        transition={{ duration: 0.24, ease: "easeOut" }}
+        initial={{ opacity: 0, y: 24 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: 24 }}
+        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
         className="now-playing m-np absolute inset-0 z-40 flex flex-col overflow-hidden"
       >
         <div className="pointer-events-none absolute inset-0 bg-[rgba(4,4,7,0.22)]" aria-hidden="true" />
@@ -911,7 +911,14 @@ function StudioFull() {
                 </button>
               </div>
               {mobileView === "queue" ? (
-                <div className="s-fullq flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-2">{listeners ? <RoomPanel /> : <QueueList />}</div>
+                <>
+                  <div className="s-fullq flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-2">{listeners ? <RoomPanel /> : <QueueList showActions />}</div>
+                  {!listeners && !showRemote && (
+                    <div className="mx-3 mt-1 shrink-0">
+                      <AutopilotControls />
+                    </div>
+                  )}
+                </>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col">
                   {searching ? (
@@ -1143,7 +1150,20 @@ function StudioFull() {
           bottom={bottomBand ? spec.height + 72 : 56}
         >
           {tab === "queue" ? (
-            <div className="s-fullq flex min-h-0 w-full max-w-[460px] flex-col overflow-y-auto">{listeners ? <RoomPanel /> : <QueueList />}</div>
+            <div className="s-fullq flex min-h-0 w-full max-w-[460px] flex-col overflow-y-auto">
+              {listeners ? (
+                <RoomPanel />
+              ) : (
+                <>
+                  <QueueList showActions />
+                  {!showRemote && (
+                    <div className="mt-3 shrink-0">
+                      <AutopilotControls />
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           ) : searching ? (
             <div className="w-full max-w-[560px] overflow-y-auto pt-[12vh]" data-keys-own>
               <ManualSearch track={track} onDone={() => setSearchFor(null)} />

@@ -1,4 +1,5 @@
 import type { QualityPref } from "@shared/ipc";
+import { isMobile } from "@shared/platform";
 import { getActivity, subscribeActivity } from "./activity";
 
 /**
@@ -34,6 +35,11 @@ export function applyQuality(pref: QualityPref) {
   stopGovernor = null;
   if (pref !== "auto") {
     setLevel(Number(pref));
+    return;
+  }
+  // Mobile scroll/cover decode hitches permanently latched desktop quality downgrades; keep auto at full quality on mobile.
+  if (isMobile()) {
+    setLevel(0);
     return;
   }
   let remembered = 0;
