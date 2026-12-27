@@ -1,4 +1,5 @@
-import type { AutopilotMode, Page, QueueSource, RepeatMode, Track } from "@shared/types";
+import type { RepeatMode } from "@shared/ipc";
+import type { AutopilotMode, Page, QueueSource, Track } from "@shared/types";
 import type { AutopilotScoreBreakdown, AutopilotScoringVersion } from "./autopilot-telemetry";
 
 /** Queue source shape supported by the top-up controller. */

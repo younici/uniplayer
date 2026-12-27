@@ -101,18 +101,14 @@ function Updates({ info }: { info: AppInfo | null }) {
   const setPref = useSettings((s) => s.setPref);
   const toast = useUi((s) => s.showToast);
   const [installing, setInstalling] = useState(false);
-  useEffect(() => {
-    if (update.state === "downloading" || update.state === "error" || update.state === "none") {
-      setInstalling(false);
-    }
-  }, [update.state]);
   const installNow = () => {
     if (installing) return;
     setInstalling(true);
-    void call("update:installNow").catch((err) => {
-      setInstalling(false);
-      toast(err instanceof Error ? err.message : t.upError);
-    });
+    void call("update:installNow")
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : t.upError);
+      })
+      .finally(() => setInstalling(false));
   };
   let line: string;
   switch (update.state) {
