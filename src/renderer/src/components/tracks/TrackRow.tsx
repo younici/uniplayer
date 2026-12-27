@@ -1,4 +1,5 @@
 import { memo, type KeyboardEvent } from "react";
+import { isMobile } from "@shared/platform";
 import { artwork, type Track } from "@shared/types";
 import { useT } from "@/i18n";
 import { duration } from "@/lib/format";
@@ -76,14 +77,14 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
         openMenu(e.clientX, e.clientY, track);
       }}
       onKeyDown={onKey}
-      className={`group relative grid h-full grid-cols-[2.25rem_2.75rem_minmax(0,1fr)_auto_3.5rem] items-center gap-3 rounded-md pl-2 pr-2 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px] ${current ? "bg-[var(--s-sel)]" : "hover:bg-[var(--row-hover)]"} ${unplayable ? "opacity-45" : ""}`}
+      className={`group relative grid h-full grid-cols-[2.5rem_minmax(0,1fr)_auto_2.5rem] items-center gap-2.5 rounded-md pl-2 pr-2 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px] sm:grid-cols-[2.25rem_2.75rem_minmax(0,1fr)_auto_3.5rem] sm:gap-3 ${current ? "bg-[var(--s-sel)]" : "hover:bg-[var(--row-hover)]"} ${unplayable ? "opacity-45" : ""}`}
     >
       <button
         type="button"
         tabIndex={-1}
         aria-label={playLabel}
         onClick={() => onPlay(index)}
-        className="grid h-8 w-8 place-items-center rounded-md font-type text-xs text-muted hover:text-text"
+        className="hidden h-8 w-8 place-items-center rounded-md font-type text-xs text-muted hover:text-text sm:grid"
       >
         {current ? (
           <>
@@ -99,6 +100,11 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
       </button>
       <div className="relative h-10 w-10 overflow-hidden rounded-sm bg-[var(--paper)]">
         {track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" draggable={false} />}
+        {current && (
+          <span aria-hidden="true" className="pointer-events-none absolute inset-0 grid place-items-center bg-black/55 text-[var(--accent)] sm:hidden">
+            <Icon name={playing ? "wave" : "play"} size={16} />
+          </span>
+        )}
         <button
           type="button"
           tabIndex={-1}
@@ -112,7 +118,7 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
       <div className="min-w-0">
         <button
           type="button"
-          onClick={() => go({ name: "track", id: track.id })}
+          onClick={() => (isMobile() ? onPlay(index) : go({ name: "track", id: track.id }))}
           className={`block max-w-full truncate rounded-sm text-left text-[0.95rem] font-medium hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 ${current ? "text-[var(--accent)]" : "text-text"}`}
         >
           {track.title}
@@ -128,7 +134,7 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
           {badge && <span className={`shrink-0 rounded-sm border border-current px-1 font-type text-[0.65rem] uppercase leading-4 ${alt ? "text-[var(--accent)]" : ""}`}>{badge}</span>}
         </div>
       </div>
-      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+      <div className="hidden items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 sm:flex">
         {unplayable && (
           <button
             type="button"
@@ -160,6 +166,17 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
         </button>
       </div>
       <div className="text-right font-type text-xs text-muted tabular-nums">{duration(track.durationMs)}</div>
+      <button
+        type="button"
+        aria-label={track.title}
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          openMenu(rect.right, rect.bottom, track);
+        }}
+        className="grid h-9 w-9 place-items-center rounded-full text-muted active:bg-[var(--row-hover)] sm:hidden"
+      >
+        <Icon name="more" size={18} />
+      </button>
     </div>
   );
 }

@@ -14,7 +14,7 @@ export default function SkipNotice() {
   const track = useUi((s) => s.skipped);
   const clear = useUi((s) => s.clearSkipped);
   return (
-    <div aria-live="polite" className="pointer-events-none fixed bottom-[104px] right-4 z-50">
+    <div aria-live="polite" className="pointer-events-none fixed bottom-[104px] right-4 z-50 max-md:bottom-[calc(138px+var(--sab,env(safe-area-inset-bottom,0px)))] max-md:left-3 max-md:right-3">
       <AnimatePresence>
         {track && (
           <motion.div
@@ -23,7 +23,7 @@ export default function SkipNotice() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 6 }}
             transition={{ duration: 0.18 }}
-            className="skip-notice pointer-events-auto flex w-[340px] items-center gap-3 rounded-[var(--r,10px)] p-2.5 pr-2 shadow-[0_18px_40px_rgba(0,0,0,0.45)]"
+            className="skip-notice pointer-events-auto flex w-[340px] items-center gap-3 rounded-[var(--r,10px)] p-2.5 pr-2 shadow-[0_18px_40px_rgba(0,0,0,0.45)] max-md:w-full"
           >
             <span className="h-10 w-10 shrink-0 overflow-hidden rounded-[5px] bg-white/[0.06]">
               {track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}

@@ -107,17 +107,17 @@ export default function Playlist({ id }: { id: string }) {
       {meta.isError && !p ? (
         <ErrorState error={meta.error} onRetry={() => void meta.refetch()} />
       ) : (
-        <header className="mb-6 flex items-end gap-6">
-          <div className="h-44 w-44 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)]">
+        <header className="mb-6 flex flex-col items-start gap-4 sm:flex-row sm:items-end sm:gap-6">
+          <div className="h-36 w-36 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)] sm:h-44 sm:w-44">
             {p?.artworkUrl && <img src={artwork(p.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
           </div>
-          <div className="min-w-0 pb-1">
+          <div className="min-w-0 max-w-full pb-1">
             <div className="text-xs uppercase tracking-wider text-muted">
               {p?.isAlbum ? t.album : t.playlist}
               {p?.isAlbum && p.releaseDate && <span> · {new Date(p.releaseDate).getFullYear()}</span>}
               {p?.genre && <span> · {p.genre}</span>}
             </div>
-            <h1 className="my-1 line-clamp-2 min-h-[2.5rem] text-3xl font-semibold leading-tight tracking-[-0.02em] text-text">{p?.title}</h1>
+            <h1 className="my-1 line-clamp-2 min-h-[2.5rem] text-2xl font-semibold leading-tight tracking-[-0.02em] text-text sm:text-3xl">{p?.title}</h1>
             {p && (
               <div className="flex flex-wrap items-center gap-x-2 font-type text-sm text-muted">
                 {local ? (
@@ -137,7 +137,7 @@ export default function Playlist({ id }: { id: string }) {
                 )}
               </div>
             )}
-            <div className="mt-4 flex flex-wrap gap-3">
+            <div className="mt-4 flex flex-wrap gap-2 sm:gap-3">
               <MarkerButton disabled={!f.tracks.length} onClick={() => player.playFrom(f.tracks, firstPlayable, f.source)}>
                 <Icon name="play" size={18} /> {t.playAll}
               </MarkerButton>

@@ -7,6 +7,7 @@ import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { duration } from "@/lib/format";
 import { useConnectBar } from "@/lib/useConnectBar";
+import { useIsMobile } from "@/lib/useMobile";
 import type { RepeatMode } from "@shared/ipc";
 import { player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
 import { useNav } from "@/state/nav";
@@ -15,7 +16,7 @@ import { useSettings } from "@/state/settings";
 import { useSocial } from "@/state/social";
 import { useUi, type FullTab } from "@/state/ui";
 import RoomPanel from "../room/RoomPanel";
-import { ReviewBar } from "../settings/LyricsReview";
+import { ReviewBar, useReviewing } from "../settings/LyricsReview";
 import { Avatar } from "../social/bits";
 import { IconButton } from "../ui/Buttons";
 import Icon from "../ui/Icon";
@@ -160,7 +161,7 @@ function Elapsed({ override }: { override?: number }) {
 }
 
 /** Studio, full screen: the volume under the transport. */
-function FullVolume({ width, volume, muted, onSetVolume, onToggleMute }: { width: number; volume: number; muted: boolean; onSetVolume: (next: number) => void; onToggleMute: () => void }) {
+function FullVolume({ width, volume, muted, onSetVolume, onToggleMute }: { width: number | string; volume: number; muted: boolean; onSetVolume: (next: number) => void; onToggleMute: () => void }) {
   const t = useT();
   const shown = muted ? 0 : volume;
   return (
@@ -214,6 +215,119 @@ interface StageProps {
   onRemoteSeek: (pos: number) => void;
   onSetVolume: (next: number) => void;
   onToggleMute: () => void;
+}
+
+/** Touch-first mobile full-screen player stage with compact halo spacing and fluid controls. */
+function MobileStage({
+  track,
+  sound,
+  showRemote,
+  remotePos,
+  durationS,
+  active,
+  repeat,
+  shuffle,
+  volume,
+  muted,
+  inRoom,
+  roomMember,
+  onToggle,
+  onPrev,
+  onNext,
+  onShuffle,
+  onRepeat,
+  onRemoteSeek,
+  onSetVolume,
+  onToggleMute,
+}: StageProps) {
+  const t = useT();
+  const go = useNav((s) => s.go);
+  const close = useUi((s) => s.closeFull);
+  const white = useSettings((s) => s.prefs.spectrum.color === "white");
+  const look = useSettings((s) => s.prefs.spectrum);
+  const rays = look.place === "cover" || look.place === "both";
+  const box = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState(240);
+
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const fit = () => {
+      const { width, height } = el.getBoundingClientRect();
+      setSize(Math.round(Math.max(170, Math.min(340, width - 48, height - 255))));
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const repeatLabel = repeat === "off" ? t.repeatOff : repeat === "all" ? t.repeatAll : t.repeatOne;
+  const haloMarginY = Math.round(size * (rays ? 0.14 : 0.06));
+
+  return (
+    <div ref={box} className="flex h-full min-h-0 w-full flex-col items-center justify-center px-5 pb-2">
+      <div style={{ margin: `${haloMarginY}px 0` }}>
+        <Halo track={track} size={size} />
+      </div>
+      <div className="np-ui flex w-full max-w-[400px] items-end gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="np-title truncate text-[20px] font-semibold leading-tight tracking-[-0.015em] text-text" title={track.title}>
+            {track.title}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              go({ name: "profile", userId: track.user.id });
+            }}
+            className="mt-1 block max-w-full truncate text-sm text-muted hover:text-text hover:underline"
+          >
+            {track.artist}
+          </button>
+        </div>
+        <LikeButton track={track} white={white} />
+        <AddToPlaylistButton track={track} />
+      </div>
+      <div className="np-ui mt-3 w-full max-w-[400px]">
+        {showRemote ? (
+          <div className="flex h-[34px] items-center">
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, durationS)}
+              step={0.5}
+              value={Math.min(remotePos, Math.max(1, durationS))}
+              aria-label={t.seek}
+              onChange={(e) => onRemoteSeek(Number(e.target.value))}
+              className="s-vol !w-full"
+              style={{ "--fill": `${durationS > 0 ? Math.min(100, (remotePos / durationS) * 100) : 0}%` } as CSSProperties}
+            />
+          </div>
+        ) : sound ? (
+          <Waveform key={sound.id} track={sound} height={34} white={white} />
+        ) : (
+          <div className="h-[34px]" />
+        )}
+        <div className="mt-1 flex justify-between">
+          <Elapsed override={showRemote ? remotePos : undefined} />
+          <span className="font-type text-xs tabular-nums text-muted">{duration((durationS || 0) * 1000)}</span>
+        </div>
+      </div>
+      <div className="np-ui mt-2 flex w-full max-w-[400px] items-center justify-between">
+        <IconButton icon="shuffle" label={t.shuffle} on={shuffle && !inRoom} aria-pressed={shuffle && !inRoom} disabled={inRoom} onClick={onShuffle} className="h-10 w-10" />
+        <IconButton icon="prev" label={t.previous} disabled={roomMember} onClick={onPrev} className="h-11 w-11" />
+        <button type="button" onClick={onToggle} aria-label={active ? t.pause : t.play} title={active ? t.pause : t.play} className="s-pp h-[56px] w-[56px]">
+          <Icon name={active ? "pause" : "play"} size={24} />
+        </button>
+        <IconButton icon="next" label={t.next} disabled={roomMember} onClick={onNext} className="h-11 w-11" />
+        <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off" && !inRoom} disabled={inRoom} onClick={onRepeat} className="h-10 w-10" />
+      </div>
+      <div className="np-ui w-full max-w-[400px]">
+        <FullVolume width="100%" volume={volume} muted={muted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
+      </div>
+    </div>
+  );
 }
 
 /** Cover, title, waveform and transport, sized to the space they have. */
@@ -345,7 +459,7 @@ function sweep(words: string[], start: number, next: number, now: number) {
  * times only), the lines around it soften with distance. It follows the song unless you scrolled in the last 4 s; a
  * click on a line jumps there.
  */
-function SweepLines({ lines, remotePos, onSeek }: { lines: NonNullable<Lyrics["synced"]>; remotePos?: number; onSeek?: (seconds: number) => void }) {
+function SweepLines({ lines, remotePos, onSeek, mobile = false }: { lines: NonNullable<Lyrics["synced"]>; remotePos?: number; onSeek?: (seconds: number) => void; mobile?: boolean }) {
   const t = useT();
   const box = useRef<HTMLDivElement>(null);
   const userScroll = useRef(0);
@@ -439,7 +553,7 @@ function SweepLines({ lines, remotePos, onSeek }: { lines: NonNullable<Lyrics["s
   }, [at, fast]);
 
   return (
-    <div ref={box} onWheel={() => (userScroll.current = Date.now())} className={`np-lines relative h-full overflow-y-auto pr-10${fast ? " fast" : ""}`} data-keys-own>
+    <div ref={box} onWheel={() => (userScroll.current = Date.now())} className={`np-lines relative h-full overflow-y-auto ${mobile ? "pr-0" : "pr-10"}${fast ? " fast" : ""}`} data-keys-own>
       <div className="h-[40%]" />
       {lines.map((l, i) => {
         const d = Math.abs(i - at);
@@ -480,15 +594,15 @@ function SweepLines({ lines, remotePos, onSeek }: { lines: NonNullable<Lyrics["s
 }
 
 /** The right side: synced words, plain words (until they are synced, when Auto-sync is on), or nothing. */
-function Words({ track, remotePos, onSeek }: { track: Track; remotePos?: number; onSeek?: (seconds: number) => void }) {
+function Words({ track, remotePos, onSeek, mobile = false }: { track: Track; remotePos?: number; onSeek?: (seconds: number) => void; mobile?: boolean }) {
   const q = useShownLyrics(track);
   const l = q.data;
   if (q.isPending) return <LyricsSkeleton />;
-  if (l?.synced?.length) return <SweepLines key={l.aligned ? "aligned" : "source"} lines={l.synced} remotePos={remotePos} onSeek={onSeek} />;
+  if (l?.synced?.length) return <SweepLines key={l.aligned ? "aligned" : "source"} lines={l.synced} remotePos={remotePos} onSeek={onSeek} mobile={mobile} />;
   if (l?.plain)
     return (
-      <div className="np-lines h-full overflow-y-auto pr-10" data-keys-own>
-        <p className="whitespace-pre-line py-[18vh] text-[1.35rem] font-medium leading-relaxed text-text/80">{l.plain}</p>
+      <div className={`np-lines h-full overflow-y-auto ${mobile ? "pr-0" : "pr-10"}`} data-keys-own>
+        <p className={`whitespace-pre-line font-medium leading-relaxed text-text/80 ${mobile ? "py-[10vh] text-[1.1rem]" : "py-[18vh] text-[1.35rem]"}`}>{l.plain}</p>
       </div>
     );
   return null;
@@ -591,11 +705,13 @@ function useResting(on: boolean) {
 
 function StudioFull() {
   const t = useT();
+  const mobile = useIsMobile();
   const close = useUi((s) => s.closeFull);
   const tab = useUi((s) => s.fullTab);
   const setTab = useUi((s) => s.setFullTab);
   const appearance = useUi((s) => s.appearance);
   const setAppearance = useUi((s) => s.setAppearance);
+  const [mobileView, setMobileView] = useState<"player" | "lyrics" | "queue">(() => (useReviewing.getState().item ? "lyrics" : "player"));
   const localTrack = useCurrentTrack();
   const localSound = useStreamTrack(localTrack);
   const localStatus = usePlayer((s) => s.status);
@@ -662,7 +778,281 @@ function StudioFull() {
   const listeners = useRoom((s) => s.room?.members ?? null);
   // nothing to read here (the visualizer, a track without words) and nobody touching: the buttons fade back
   const restingOn = useSettings((s) => s.prefs.restingPlayer);
-  const resting = useResting(restingOn && !!track && !specOpen && (tab === "visualizer" || (tab === "lyrics" && !hasLyrics && !searching)));
+  const resting = useResting(!mobile && restingOn && !!track && !specOpen && (tab === "visualizer" || (tab === "lyrics" && !hasLyrics && !searching)));
+
+  const stageProps: StageProps | null = track
+    ? {
+        track,
+        sound,
+        showRemote,
+        remotePos,
+        durationS,
+        active,
+        repeat,
+        shuffle,
+        volume: remoteVolume,
+        muted: remoteMuted,
+        inRoom,
+        roomMember,
+        onToggle,
+        onPrev,
+        onNext,
+        onShuffle,
+        onRepeat,
+        onRemoteSeek,
+        onSetVolume,
+        onToggleMute,
+      }
+    : null;
+
+  if (mobile) {
+    return (
+      <motion.section
+        aria-label={t.nowPlaying}
+        initial={{ opacity: 0, scale: 0.985 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={{ opacity: 0, scale: 0.985 }}
+        transition={{ duration: 0.24, ease: "easeOut" }}
+        className="now-playing m-np absolute inset-0 z-40 flex flex-col overflow-hidden"
+      >
+        <div className="pointer-events-none absolute inset-0 bg-[rgba(4,4,7,0.22)]" aria-hidden="true" />
+        <header className="m-np-top">
+          <button
+            type="button"
+            className="s-ib s-glass !h-10 !w-10 shrink-0"
+            onClick={close}
+            aria-label={t.fullPlayerClose}
+            title={t.fullPlayerClose}
+          >
+            <Icon name="back" size={20} className="-rotate-90" />
+          </button>
+          <div className="flex min-w-0 flex-1 justify-center">
+            {showRemote && remoteDevice ? (
+              <button type="button" onClick={() => setConnectOpen(true)} className="s-from s-glass max-w-full text-[var(--accent)] hover:underline">
+                <span className={`inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--accent)] ${shownRemote?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
+                <b className="truncate">{t.connectPlayingOn(remoteDevice.name)}</b>
+              </button>
+            ) : (
+              track &&
+              from && (
+                <div className="s-from s-glass max-w-full">
+                  <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[3px] bg-white/10">
+                    {track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
+                  </span>
+                  <span className="truncate">
+                    {t.playingFrom} <b className="truncate">{from}</b>
+                  </span>
+                </div>
+              )
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {listeners && (
+              <button
+                type="button"
+                className="s-btn s-glass !h-10 shrink-0 !px-2.5"
+                onClick={() => {
+                  setMobileView("queue");
+                  setTab("queue");
+                }}
+                aria-label={t.roomListeners(listeners.length)}
+                title={t.listenTogether}
+              >
+                <Icon name="users" size={15} />
+                <span className="text-xs font-semibold tabular-nums">{listeners.length}</span>
+              </button>
+            )}
+            {canSend && track && !isLocalTrack(track.id) && (
+              <button
+                type="button"
+                className="s-ib s-glass !h-10 !w-10 shrink-0"
+                onClick={() => openSend(track)}
+                aria-label={t.sendToFriends}
+                title={t.sendToFriends}
+              >
+                <Icon name="send" size={16} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`s-ib s-glass relative !h-10 !w-10 shrink-0 ${remoteActive || connectOpen ? "on" : ""}`}
+              onClick={() => setConnectOpen(true)}
+              aria-label={t.connectDevices}
+              title={t.connectDevices}
+            >
+              <Icon name="device" size={16} />
+              {remoteActive && <span aria-hidden="true" className="pointer-events-none absolute right-2 top-2 h-[5px] w-[5px] rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />}
+            </button>
+          </div>
+        </header>
+        <div className="m-np-body">
+          {!track || !stageProps ? (
+            <p className="relative grid flex-1 place-items-center text-sm text-muted">{t.nothingPlaying}</p>
+          ) : mobileView === "player" ? (
+            <MobileStage {...stageProps} />
+          ) : (
+            <>
+              <div className="mx-3 mb-2 flex shrink-0 items-center gap-2.5 rounded-[var(--r2,10px)] bg-white/[0.06] px-2.5 py-2">
+                <span className="h-10 w-10 shrink-0 overflow-hidden rounded-[6px] bg-white/10">
+                  {track.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-semibold text-text">{track.title}</span>
+                  <span className="block truncate text-[11.5px] text-muted">{track.artist}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onToggle}
+                  aria-label={active ? t.pause : t.play}
+                  title={active ? t.pause : t.play}
+                  className="s-pp h-10 w-10 shrink-0"
+                >
+                  <Icon name={active ? "pause" : "play"} size={18} />
+                </button>
+              </div>
+              {mobileView === "queue" ? (
+                <div className="s-fullq flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-2">{listeners ? <RoomPanel /> : <QueueList />}</div>
+              ) : (
+                <div className="flex min-h-0 flex-1 flex-col">
+                  {searching ? (
+                    <div className="min-h-0 flex-1 overflow-y-auto px-1 pt-2" data-keys-own>
+                      <ManualSearch track={track} onDone={() => setSearchFor(null)} />
+                    </div>
+                  ) : hasLyrics ? (
+                    <div className="flex min-h-0 flex-1 flex-col px-4">
+                      <Words key={track.id} track={track} remotePos={showRemote ? remotePos : undefined} onSeek={showRemote ? onRemoteSeek : undefined} mobile />
+                    </div>
+                  ) : words.isError ? (
+                    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+                      <Icon name="lyrics" size={28} className="text-muted/60" />
+                      <p className="text-sm text-muted">{t.lyricsOffline}</p>
+                      <button type="button" className="s-btn s-glass" onClick={() => void words.refetch()}>
+                        {t.tryAgain}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+                      <Icon name="lyrics" size={28} className="text-muted/60" />
+                      <p className="text-sm text-muted">{t.noLyricsShort}</p>
+                      <button type="button" className="s-btn s-glass" onClick={() => setSearchFor(track.id)}>
+                        {t.lyricsSearch}
+                      </button>
+                    </div>
+                  )}
+                  {!words.isPending && (
+                    <p className="np-ui flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-4 py-2 text-[11px] text-[var(--s-dim)]">
+                      <Icon name="lyrics" size={14} />
+                      {searching ? (
+                        <button type="button" className="hover:text-text" onClick={() => setSearchFor(null)}>
+                          {t.cancel}
+                        </button>
+                      ) : hasWords(words.data) ? (
+                        <>
+                          <LyricsSource lyrics={words.data} syncing={words.syncing} />
+                          <SuggestLink track={track} lyrics={words.data} /> ·
+                          <button type="button" className="hover:text-text" onClick={() => setSearchFor(track.id)}>
+                            {t.lyricsWrong}
+                          </button>
+                        </>
+                      ) : words.isError ? (
+                        <>
+                          {t.lyricsOffline}
+                          <button type="button" className="text-muted hover:text-text" onClick={() => void words.refetch()}>
+                            {t.tryAgain}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {t.noLyricsShort} ·
+                          <button type="button" className="text-muted hover:text-text" onClick={() => setSearchFor(track.id)}>
+                            {t.lyricsSearch}
+                          </button>
+                        </>
+                      )}
+                    </p>
+                  )}
+                  <ReviewBar track={track} />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        {track && !showRemote && bottomBand && mobileView === "player" && <BottomSpectrum look={spec} />}
+        <SpectrumPopover open={specOpen} onClose={() => setSpecOpen(false)} />
+        <div className="m-np-dock s-glass">
+          <div className="flex min-w-0 flex-1 gap-0.5" role="tablist" aria-label={t.nowPlaying}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileView === "player"}
+              className={`m-np-tab ${mobileView === "player" ? "on" : ""}`}
+              onClick={() => setMobileView("player")}
+            >
+              <Icon name="disc" size={17} />
+              <span>{t.nowPlaying}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileView === "lyrics"}
+              className={`m-np-tab ${mobileView === "lyrics" ? "on" : ""}`}
+              onClick={() => {
+                setMobileView("lyrics");
+                setTab("lyrics");
+              }}
+            >
+              <Icon name="lyrics" size={17} />
+              <span>{t.lyrics}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileView === "queue"}
+              className={`m-np-tab ${mobileView === "queue" ? "on" : ""}`}
+              onClick={() => {
+                setMobileView("queue");
+                setTab("queue");
+              }}
+            >
+              <Icon name="queue" size={17} />
+              <span>{t.queue}</span>
+            </button>
+          </div>
+          <span aria-hidden="true" className="mx-1 my-1 w-px self-stretch bg-white/[0.12]" />
+          <div className="flex shrink-0 gap-0.5">
+            <button
+              type="button"
+              className={`m-np-icon ${specOpen ? "on" : ""}`}
+              onClick={() => {
+                setAppearance(null);
+                setSpecOpen((o) => !o);
+              }}
+              aria-expanded={specOpen}
+              aria-label={t.spectrum}
+              title={t.spectrum}
+              data-spectrum-toggle
+            >
+              <Icon name="sparkle" size={18} />
+            </button>
+            <button
+              type="button"
+              className={`m-np-icon ${appearance === "full" ? "on" : ""}`}
+              onClick={() => {
+                setSpecOpen(false);
+                setAppearance(appearance === "full" ? null : "full");
+              }}
+              aria-expanded={appearance === "full"}
+              aria-label={t.background}
+              title={t.background}
+              data-appearance-toggle
+            >
+              <Icon name="image" size={18} />
+            </button>
+          </div>
+        </div>
+      </motion.section>
+    );
+  }
 
   return (
     <motion.section

@@ -395,9 +395,9 @@ export default function StudioHome() {
 
   return (
     <Screen label={t.home}>
-      <div className="mb-4 mt-2.5 flex items-end gap-3">
-        <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-text">{greeting(t, status?.user?.username)}</h1>
-        <div className="s-seg ml-auto" role="tablist">
+      <div className="mb-4 mt-2.5 flex flex-col items-stretch gap-2.5 sm:flex-row sm:items-end sm:gap-3">
+        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-text sm:text-[24px]">{greeting(t, status?.user?.username)}</h1>
+        <div className="s-seg max-w-full overflow-x-auto sm:ml-auto" role="tablist">
           {filters.map(([k, label]) => (
             <button key={k} type="button" role="tab" aria-selected={filter === k} className={filter === k ? "on" : ""} onClick={() => setFilter(k)}>
               {label}

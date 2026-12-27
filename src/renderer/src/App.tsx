@@ -1,6 +1,7 @@
-import { Suspense, lazy, useEffect, useSyncExternalStore } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { MotionConfig, motion } from "framer-motion";
-import { isMobile, shouldAutoLite } from "@shared/platform";
+import { shouldAutoLite } from "@shared/platform";
+import { useIsMobile } from "@/lib/useMobile";
 import LivingBackdrop from "@/components/deco/LivingBackdrop";
 import MobileShell from "@/components/mobile/MobileShell";
 import NowPlaying from "@/components/player/NowPlaying";
@@ -105,18 +106,6 @@ function Page() {
   );
 }
 
-const MOBILE_QUERY = "(max-width: 768px)";
-
-function subscribeMobileViewport(listener: () => void): () => void {
-  const mql = window.matchMedia(MOBILE_QUERY);
-  mql.addEventListener("change", listener);
-  return () => mql.removeEventListener("change", listener);
-}
-
-function getMobileViewport(): boolean {
-  return isMobile() || window.matchMedia(MOBILE_QUERY).matches;
-}
-
 /**
  * The window: title bar with search, sidebar, the page, the queue on the right, the player, over the living
  * background. On mobile viewports (or Android/iOS), switches to the touch-first bottom-tab shell.
@@ -127,7 +116,7 @@ export default function App() {
   const full = useUi((s) => s.fullOpen);
   const sideQueue = useUi((s) => s.sideQueue);
   const posing = useUi((s) => s.posing);
-  const mobile = useSyncExternalStore(subscribeMobileViewport, getMobileViewport, () => false);
+  const mobile = useIsMobile();
 
   useEffect(() => {
     if (!shouldAutoLite()) return;

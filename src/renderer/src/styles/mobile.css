@@ -3,6 +3,17 @@
  * Desktop Studio styles stay untouched above 768px and when data-auto-lite is absent.
  */
 
+:root {
+  --safe-top: 0px;
+  --safe-right: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
+  --sat: max(env(safe-area-inset-top, 0px), var(--safe-top, 0px));
+  --sar: max(env(safe-area-inset-right, 0px), var(--safe-right, 0px));
+  --sab: max(env(safe-area-inset-bottom, 0px), var(--safe-bottom, 0px));
+  --sal: max(env(safe-area-inset-left, 0px), var(--safe-left, 0px));
+}
+
 /* ── Auto-lite mode (Android WebView & Linux WebKitGTK) ── */
 html[data-auto-lite="true"] .s-glass,
 html[data-auto-lite="true"] .m-mini,
@@ -50,7 +61,9 @@ html[data-auto-lite="true"] .studio-media video {
   width: 100%;
   min-height: 0;
   overflow: hidden;
-  padding-top: env(safe-area-inset-top, 0px);
+  padding-top: var(--sat);
+  padding-left: var(--sal);
+  padding-right: var(--sar);
 }
 
 .m-shell > :not(.now-playing) {
@@ -195,7 +208,7 @@ html[data-auto-lite="true"] .studio-media video {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  padding: 6px 8px calc(6px + var(--sab));
 }
 
 .m-mini {
@@ -385,3 +398,102 @@ html[data-auto-lite="true"] .studio-media video {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+/* ── Mobile full-screen NowPlaying player ── */
+.m-np-top {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(var(--sat) + 6px) calc(12px + var(--sar)) 6px calc(12px + var(--sal));
+}
+
+.m-np-body {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+html[data-design="studio"] .m-np-body .np-line,
+.m-np-body .np-line {
+  font-size: clamp(19px, 5.2vw, 25px);
+  padding: 8px 0;
+}
+
+.m-np .s-pop:not([role="dialog"]) {
+  position: static;
+  margin: 4px 12px 6px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.m-np-dock {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  margin: 4px calc(12px + var(--sar)) calc(10px + var(--sab)) calc(12px + var(--sal));
+  border-radius: var(--r, 12px);
+}
+
+.m-np-tab {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 40px;
+  padding: 3px 4px;
+  border-radius: var(--r2, 8px);
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.m-np-tab.on {
+  color: var(--text);
+  background: var(--s-sel, rgba(255, 255, 255, 0.08));
+}
+
+.m-np-tab span {
+  max-width: 100%;
+  font-size: clamp(9.5px, 2.5vw, 10.5px);
+  font-weight: 600;
+  line-height: 1.15;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.m-np-icon {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r2, 8px);
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.m-np-icon.on {
+  color: var(--text);
+  background: var(--s-sel, rgba(255, 255, 255, 0.08));
+}
+

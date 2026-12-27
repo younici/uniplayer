@@ -58,12 +58,12 @@ export default function Profile({ userId }: { userId: number }) {
       {user.isError && !u ? (
         <ErrorState error={user.error} onRetry={() => void user.refetch()} />
       ) : (
-        <header className="mb-5 flex items-center gap-5">
-          <div className="sketch sketch-round h-24 w-24 shrink-0 rounded-full bg-[var(--paper)]">
+        <header className="mb-5 flex flex-wrap items-center gap-3.5 sm:flex-nowrap sm:gap-5">
+          <div className="sketch sketch-round h-16 w-16 shrink-0 rounded-full bg-[var(--paper)] sm:h-24 sm:w-24">
             {u?.avatarUrl && <img src={artwork(u.avatarUrl, "t300x300") ?? undefined} alt="" className="h-full w-full rounded-full object-cover" draggable={false} />}
           </div>
-          <div className="min-w-0">
-            <h1 className="display-heading min-h-[3rem] truncate text-5xl leading-tight text-text">{u?.username}</h1>
+          <div className="min-w-0 flex-1 sm:flex-initial">
+            <h1 className="display-heading min-h-0 truncate text-2xl leading-tight text-text sm:min-h-[3rem] sm:text-5xl">{u?.username}</h1>
             {u && (
               <div className="flex flex-wrap gap-x-3 font-type text-sm text-muted">
                 {u.city && <span>{u.city}</span>}
@@ -71,7 +71,7 @@ export default function Profile({ userId }: { userId: number }) {
               </div>
             )}
           </div>
-          <div className="ml-auto flex shrink-0 gap-2">
+          <div className="flex w-full shrink-0 flex-wrap gap-2 sm:ml-auto sm:w-auto sm:flex-nowrap">
             {u && (
               <PaperButton onClick={() => (saved ? unsaveProfile(userId) : saveProfile(u))} aria-pressed={saved}>
                 <Icon name={saved ? "close" : "plus"} size={16} /> {saved ? t.removeProfile : t.addProfile}

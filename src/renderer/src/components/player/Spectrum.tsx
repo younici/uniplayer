@@ -94,7 +94,7 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
   }, [look.style, look.color, look.mirror, look.height, reducedMotion]);
 
   return (
-    <div aria-hidden="true" className="pointer-events-none absolute inset-x-6 bottom-[60px]" style={{ height: look.height }}>
+    <div aria-hidden="true" className="pointer-events-none absolute inset-x-6 bottom-[60px] max-md:inset-x-3 max-md:bottom-[calc(72px+var(--sab,env(safe-area-inset-bottom,0px)))]" style={{ height: look.height }}>
       {!reducedMotion && <SpectrumTicker tick={() => draw(false)} idle={() => draw(true)} look={look} />}
       <canvas ref={canvas} className="block h-full w-full" />
     </div>
@@ -145,7 +145,7 @@ export function SpectrumPopover({ open, onClose }: { open: boolean; onClose: () 
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 6, transition: { duration: 0.1 } }}
           transition={{ duration: 0.16, ease: "easeOut" }}
-          className="s-pop s-glass w-[312px]"
+          className="s-pop s-glass w-[312px] max-md:!left-3 max-md:!right-3 max-md:!bottom-[calc(78px+var(--sab,env(safe-area-inset-bottom,0px)))] max-md:mx-auto max-md:max-h-[calc(100dvh-150px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] max-md:w-auto max-md:max-w-[360px] max-md:overflow-y-auto"
           style={{ right: 14, bottom: 58 }}
           data-keys-own
         >

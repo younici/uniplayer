@@ -44,22 +44,22 @@ export default function Track({ id }: { id: number }) {
 
   return (
     <Screen label={tr.title}>
-      <header className="mb-6 flex items-end gap-6">
-        <div className="h-52 w-52 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)]">
+      <header className="mb-6 flex flex-col items-start gap-4 sm:flex-row sm:items-end sm:gap-6">
+        <div className="h-40 w-40 shrink-0 overflow-hidden rounded-lg bg-[var(--sky)] shadow-[0_12px_32px_rgba(0,0,0,0.4)] sm:h-52 sm:w-52">
           {tr.artworkUrl && <img src={artwork(tr.artworkUrl, "t500x500") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
         </div>
-        <div className="min-w-0 pb-1">
+        <div className="min-w-0 max-w-full pb-1">
           <div className="text-xs uppercase tracking-wider text-muted">
             {t.track}
             {tr.playability !== "ok" && <span className="ml-2 rounded-sm border border-current px-1">{t[tr.playability]}</span>}
           </div>
-          <h1 className={`my-1 line-clamp-2 text-3xl font-semibold leading-tight tracking-[-0.02em] ${current ? "text-[var(--accent)]" : "text-text"}`}>{tr.title}</h1>
+          <h1 className={`my-1 line-clamp-2 text-2xl font-semibold leading-tight tracking-[-0.02em] sm:text-3xl ${current ? "text-[var(--accent)]" : "text-text"}`}>{tr.title}</h1>
           <button type="button" className="text-lg text-muted hover:text-text hover:underline" onClick={() => go({ name: "profile", userId: tr.user.id })}>
             {tr.artist}
           </button>
           {meta && <div className="mt-1 font-type text-sm text-muted">{meta}</div>}
           {stats.length > 0 && <div className="mt-1 font-type text-xs text-muted">{stats.join(" · ")}</div>}
-          <div className="mt-4 flex flex-wrap gap-3">
+          <div className="mt-4 flex flex-wrap gap-2 sm:gap-3">
             <MarkerButton disabled={unplayable} onClick={() => (current ? player.toggle() : player.playFrom([tr], 0, STATIC))}>
               <Icon name={playing ? "pause" : "play"} size={18} /> {playing ? t.pause : t.play}
             </MarkerButton>

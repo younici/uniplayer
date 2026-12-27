@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { isMac } from "@shared/platform";
+import { isMac, isMobile } from "@shared/platform";
 import { useT } from "@/i18n";
 import { call, on } from "@/lib/sky";
 import Icon, { type IconName } from "../ui/Icon";
@@ -15,7 +15,7 @@ export function WindowButtons() {
   const overlay = !!(navigator as Navigator & { windowControlsOverlay?: { visible: boolean } }).windowControlsOverlay?.visible;
   useEffect(() => on("win:maximized", setMaximized), []);
 
-  if (isMac()) return null;
+  if (isMac() || isMobile()) return null;
 
   const buttons: { icon: IconName; label: string; action: () => void; danger?: boolean }[] = [
     { icon: "minimize", label: t.minimize, action: () => void call("win:minimize") },

@@ -96,7 +96,7 @@ export default function AppearancePopover() {
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 6, transition: { duration: 0.1 } }}
           transition={{ duration: 0.16, ease: "easeOut" }}
-          className="s-pop s-glass w-[312px]"
+          className="s-pop s-glass w-[312px] max-md:!left-3 max-md:!right-3 max-md:!bottom-[calc(78px+var(--sab,env(safe-area-inset-bottom,0px)))] max-md:mx-auto max-md:max-h-[calc(100dvh-150px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] max-md:w-auto max-md:max-w-[360px] max-md:overflow-y-auto"
           style={where === "side" ? { left: 252, bottom: 100 } : { right: 14, bottom: 58 }}
           data-keys-own
         >

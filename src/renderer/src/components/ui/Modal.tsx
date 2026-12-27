@@ -95,7 +95,7 @@ export function Modal({
     <AnimatePresence>
       {open && (
         <motion.div
-          className={`fixed inset-0 ${zClass} grid place-items-center bg-black/55 backdrop-blur-[2px]`}
+          className={`fixed inset-0 ${zClass} grid place-items-center bg-black/55 px-3 pt-[calc(12px+var(--sat,env(safe-area-inset-top,0px)))] pb-[calc(12px+var(--sab,env(safe-area-inset-bottom,0px)))] backdrop-blur-[2px]`}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -114,7 +114,7 @@ export function Modal({
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.96 }}
             transition={{ duration: 0.12, ease: "easeOut" }}
-            className={`s-pop rounded-lg shadow-[0_24px_60px_rgba(0,0,0,0.55)] outline-none ${className}`}
+            className={`s-pop max-h-[calc(100dvh-24px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] overflow-y-auto rounded-lg shadow-[0_24px_60px_rgba(0,0,0,0.55)] outline-none ${className}`}
           >
             {children}
           </motion.div>

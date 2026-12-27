@@ -8,11 +8,14 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.View
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -31,6 +34,7 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.common.util.concurrent.ListenableFuture
+import kotlin.math.ceil
 
 @InvokeArg
 class TrackMetaArg {
@@ -115,6 +119,10 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private var normalizationScale: Float = 1.0f
     private var isMuted: Boolean = false
     private var pendingDurationMs: Long = -1L
+    private var hostWebView: WebView? = null
+    private var layoutChangeListener: View.OnLayoutChangeListener? = null
+    private var lastWindowInsets: WindowInsetsCompat? = null
+    private val safeAreaReapplyRunnables = mutableListOf<Runnable>()
 
     private val encryptedPrefs by lazy {
         val masterKey = MasterKey.Builder(activity)
@@ -195,6 +203,23 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun load(webView: WebView) {
         super.load(webView)
+        clearSafeAreaHooks()
+        hostWebView = webView
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
+            lastWindowInsets = insets
+            applySafeAreaInsets(webView, insets)
+            insets
+        }
+        val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applySafeAreaInsets(webView)
+        }
+        layoutChangeListener = listener
+        webView.addOnLayoutChangeListener(listener)
+        ViewCompat.requestApplyInsets(webView)
+        scheduleSafeAreaReapply(webView, 400L)
+        scheduleSafeAreaReapply(webView, 1500L)
+        scheduleSafeAreaReapply(webView, 3500L)
+
         UniPlayerMediaService.remoteActionListener = { action ->
             emitEvent(JSObject().apply { put("remoteAction", action) })
         }
@@ -698,7 +723,67 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun scheduleSafeAreaReapply(webView: WebView, delayMs: Long) {
+        val task = Runnable {
+            if (hostWebView === webView) {
+                applySafeAreaInsets(webView)
+            }
+        }
+        safeAreaReapplyRunnables.add(task)
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun applySafeAreaInsets(webView: WebView, insets: WindowInsetsCompat? = null) {
+        val resolved = insets ?: ViewCompat.getRootWindowInsets(webView) ?: lastWindowInsets ?: return
+        val bars = resolved.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val loc = IntArray(2)
+        webView.getLocationInWindow(loc)
+        val decor = activity.window?.decorView
+        val topOverlapPx = (bars.top - loc[1]).coerceAtLeast(0)
+        val bottomOverlapPx = if (decor != null && decor.height > 0 && webView.height > 0) {
+            ((loc[1] + webView.height) - (decor.height - bars.bottom)).coerceAtLeast(0)
+        } else {
+            bars.bottom
+        }
+        val leftOverlapPx = (bars.left - loc[0]).coerceAtLeast(0)
+        val rightOverlapPx = if (decor != null && decor.width > 0 && webView.width > 0) {
+            ((loc[0] + webView.width) - (decor.width - bars.right)).coerceAtLeast(0)
+        } else {
+            bars.right
+        }
+        val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+        val top = ceil(topOverlapPx / density).toInt()
+        val right = ceil(rightOverlapPx / density).toInt()
+        val bottom = ceil(bottomOverlapPx / density).toInt()
+        val left = ceil(leftOverlapPx / density).toInt()
+        val js = "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;" +
+            "s.setProperty('--safe-top','${top}px');" +
+            "s.setProperty('--safe-right','${right}px');" +
+            "s.setProperty('--safe-bottom','${bottom}px');" +
+            "s.setProperty('--safe-left','${left}px');})();"
+        mainHandler.post {
+            if (hostWebView === webView) {
+                runCatching { webView.evaluateJavascript(js, null) }
+            }
+        }
+    }
+
+    private fun clearSafeAreaHooks() {
+        for (task in safeAreaReapplyRunnables) {
+            mainHandler.removeCallbacks(task)
+        }
+        safeAreaReapplyRunnables.clear()
+        hostWebView?.let { webView ->
+            layoutChangeListener?.let { webView.removeOnLayoutChangeListener(it) }
+            ViewCompat.setOnApplyWindowInsetsListener(webView, null)
+        }
+        layoutChangeListener = null
+        hostWebView = null
+        lastWindowInsets = null
+    }
+
     override fun onDestroy(activity: AppCompatActivity) {
+        clearSafeAreaHooks()
         stopPositionTicker()
         pendingCommands.clear()
         UniPlayerMediaService.remoteActionListener = null
