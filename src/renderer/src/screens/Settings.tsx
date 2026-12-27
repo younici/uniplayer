@@ -630,7 +630,7 @@ export default function Settings() {
       {tab === "account" && (
         <>
           <Section title={t.secAccount}>
-            <Row label={status?.user ? t.signedInAs(status.user.username) : t.notSignedIn}>
+            <Row label={status?.user ? t.signedInAs(status.user.username) : status?.mode === "session" ? t.connected : t.notSignedIn}>
               {status?.mode === "session" ? <PaperButton onClick={() => void logout()}>{t.logout}</PaperButton> : <PaperButton onClick={() => useNav.getState().open("signin", { name: "signin" })}>{t.signIn}</PaperButton>}
             </Row>
           </Section>

@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
+use tokio::sync::broadcast;
 use uniplayer_library::{
     FollowShape as LibFollowShape, FollowUser as LibFollowUser, LikedTrackEntry, LikesData,
     LocalFollowsStore, LocalHistoryStore, LocalLikesStore, LocalPlaylist, LocalPlaylistItem,
@@ -20,6 +21,8 @@ use uniplayer_sync::{
 };
 use uniplayer_types::{ListeningHistory, Playlist, RendererState};
 
+use crate::events::{RuntimeEvent, channels};
+
 /// Concrete [`SyncStore`] wired to the runtime's local stores and credential holders.
 pub(crate) struct RuntimeSyncStore {
     pub(crate) likes: LocalLikesStore,
@@ -31,6 +34,7 @@ pub(crate) struct RuntimeSyncStore {
     pub(crate) cached_social_secret: Arc<RwLock<Option<String>>>,
     pub(crate) auth: Arc<AuthManager>,
     pub(crate) settings: JsonFile<RendererState>,
+    pub(crate) events_tx: broadcast::Sender<RuntimeEvent>,
 }
 
 fn likes_to_sync(data: LikesData) -> LikesShape {
@@ -292,8 +296,16 @@ impl SyncStore for RuntimeSyncStore {
     }
 
     async fn adopt_sc_token(&self, token: String) {
-        if let Err(err) = self.auth.set_token(&token).await {
-            tracing::warn!("sync: failed to adopt SoundCloud token: {err}");
+        match self.auth.set_token(&token).await {
+            Ok(status) => {
+                let _ = self.events_tx.send(RuntimeEvent::from_serializable(
+                    channels::AUTH_CHANGED,
+                    &status,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!("sync: failed to adopt SoundCloud token: {err}");
+            }
         }
     }
 }

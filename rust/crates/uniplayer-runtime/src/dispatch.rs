@@ -749,7 +749,10 @@ impl UniPlayerRuntime {
         args: &[Value],
     ) -> Result<Value, AppErrorInfo> {
         match channel {
-            "sync:status" => ok_json(self.sync.status()),
+            "sync:status" => {
+                self.sync.ensure_status_hydrated().await;
+                ok_json(self.sync.status())
+            }
             "sync:now" => {
                 self.sync.sync_now().await;
                 ok_json(self.sync.status())

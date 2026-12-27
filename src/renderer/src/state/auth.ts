@@ -25,10 +25,28 @@ const said = (status: AuthStatus) => {
 };
 
 export const useAuth = create<AuthStore>((set) => {
+  let needsRetry = false;
+  let retryTimer: number | null = null;
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
   const applyAuth = (status: AuthStatus) => {
+    needsRetry = false;
+    clearRetryTimer();
     set((s) => ({ status, browser: status.mode === "session" ? "idle" : s.browser }));
     return status;
   };
+  const refreshStatus = () =>
+    call("auth:status")
+      .then((status) => {
+        needsRetry = false;
+        clearRetryTimer();
+        set({ status: said(status) });
+      })
+      .catch(() => undefined);
   return {
     status: null,
     browser: "idle",
@@ -44,15 +62,22 @@ export const useAuth = create<AuthStore>((set) => {
       // for again every 15 s until it comes; the sign-in itself is kept, the page just showed no account meanwhile
       window.setInterval(() => {
         const st = useAuth.getState().status;
-        if (st?.mode !== "session" || st.user) return;
-        void call("auth:status")
-          .then((status) => set({ status: said(status) }))
-          .catch(() => undefined);
+        if (!needsRetry && (st?.mode !== "session" || st.user)) return;
+        void refreshStatus();
       }, 15_000);
       try {
-        set({ status: said(await call("auth:status")) });
+        const status = await call("auth:status");
+        needsRetry = false;
+        clearRetryTimer();
+        set({ status: said(status) });
       } catch {
+        needsRetry = true;
         set({ status: { mode: "public", user: null } });
+        clearRetryTimer();
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (needsRetry) void refreshStatus();
+        }, 4_000);
       }
     },
     loginInApp: async () => {
@@ -74,6 +99,8 @@ export const useAuth = create<AuthStore>((set) => {
       set({ browser: "idle" });
     },
     logout: async () => {
+      needsRetry = false;
+      clearRetryTimer();
       set({ status: await call("auth:logout") });
     },
   };

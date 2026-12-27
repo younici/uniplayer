@@ -568,8 +568,12 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun keystoreSet(invoke: Invoke) {
         val args = invoke.parseArgs(KeystoreSetArgs::class.java)
         runCatching {
-            encryptedPrefs.edit().putString(args.key, args.value).apply()
-            invoke.resolve(JSObject().apply { put("ok", true) })
+            val committed = encryptedPrefs.edit().putString(args.key, args.value).commit()
+            if (committed) {
+                invoke.resolve(JSObject().apply { put("ok", true) })
+            } else {
+                invoke.reject("Keystore write failed: commit returned false")
+            }
         }.onFailure { err ->
             invoke.reject("Keystore write failed: ${err.message}")
         }
@@ -579,8 +583,12 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun keystoreDelete(invoke: Invoke) {
         val args = invoke.parseArgs(KeystoreKeyArgs::class.java)
         runCatching {
-            encryptedPrefs.edit().remove(args.key).apply()
-            invoke.resolve(JSObject().apply { put("ok", true) })
+            val committed = encryptedPrefs.edit().remove(args.key).commit()
+            if (committed) {
+                invoke.resolve(JSObject().apply { put("ok", true) })
+            } else {
+                invoke.reject("Keystore delete failed: commit returned false")
+            }
         }.onFailure { err ->
             invoke.reject("Keystore delete failed: ${err.message}")
         }

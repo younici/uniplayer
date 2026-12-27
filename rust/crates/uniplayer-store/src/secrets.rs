@@ -111,14 +111,23 @@ struct FileVaultState {
 }
 
 impl FileVaultState {
-    fn load_map(&mut self) -> BTreeMap<String, String> {
+    fn load_map(&mut self) -> Result<BTreeMap<String, String>, StoreError> {
         let raw = match read_json_object(&self.path) {
             Ok(map) => {
                 self.corrupt_unrecovered = false;
                 map
             }
             Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                return BTreeMap::new();
+                return Ok(BTreeMap::new());
+            }
+            Err(err @ StoreError::Io { .. }) => {
+                // Transient filesystem error (e.g. antivirus lock or permission hiccup): never
+                // quarantine a potentially intact file or return an empty map that looks signed out.
+                (self.on_error)(format!(
+                    "secrets: could not read {} ({err})",
+                    self.path.display()
+                ));
+                return Err(err);
             }
             Err(err) => {
                 let quarantined = quarantine_corrupt_file(&self.path);
@@ -164,18 +173,19 @@ impl FileVaultState {
                             self.path.display(),
                             moved
                         ));
-                        return BTreeMap::new();
+                        return Ok(BTreeMap::new());
                     }
                 }
             }
         };
 
-        raw.into_iter()
+        Ok(raw
+            .into_iter()
             .filter_map(|(k, v)| match v {
                 Value::String(s) => Some((k, s)),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 
     fn save_map(&self, map: &BTreeMap<String, String>) -> Result<(), StoreError> {
@@ -256,9 +266,9 @@ impl SecretVault for FileVault {
         let key_owned = key.to_string();
         let sealed = tokio::task::spawn_blocking(move || {
             let mut guard = state.blocking_lock();
-            guard.load_map().remove(&key_owned)
+            Ok::<_, StoreError>(guard.load_map()?.remove(&key_owned))
         })
-        .await?;
+        .await??;
 
         match sealed {
             Some(s) if !s.is_empty() => Ok(Some(self.cipher.open(&s)?)),
@@ -272,7 +282,7 @@ impl SecretVault for FileVault {
         let key_owned = key.to_string();
         tokio::task::spawn_blocking(move || {
             let mut guard = state.blocking_lock();
-            let mut map = guard.load_map();
+            let mut map = guard.load_map()?;
             map.insert(key_owned, sealed);
             guard.save_map(&map)
         })
@@ -284,7 +294,7 @@ impl SecretVault for FileVault {
         let key_owned = key.to_string();
         tokio::task::spawn_blocking(move || {
             let mut guard = state.blocking_lock();
-            let mut map = guard.load_map();
+            let mut map = guard.load_map()?;
             map.remove(&key_owned);
             guard.save_map(&map)
         })
@@ -295,9 +305,9 @@ impl SecretVault for FileVault {
         let state = self.state.clone();
         let keys = tokio::task::spawn_blocking(move || {
             let mut guard = state.blocking_lock();
-            guard.load_map().into_keys().collect::<Vec<_>>()
+            Ok::<_, StoreError>(guard.load_map()?.into_keys().collect::<Vec<_>>())
         })
-        .await?;
+        .await??;
         Ok(keys)
     }
 }

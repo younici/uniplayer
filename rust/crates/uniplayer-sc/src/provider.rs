@@ -3,6 +3,7 @@
 //! Port of `src/main/soundcloud/web-session-provider.ts` and session token management.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ const KNOWN_LIMIT: usize = 20_000;
 const LIST_TTL: Duration = Duration::from_secs(60);
 const ITEM_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_SUBSTITUTE_TOLERANCE_SEC: f64 = 3.0;
+const REAUTH_RETRY_DELAY: Duration = Duration::from_millis(1200);
 
 /// Secret vault key holding the SoundCloud `oauth_token`.
 pub const SESSION_TOKEN_KEY: &str = "sessionToken";
@@ -1407,17 +1409,32 @@ pub struct AuthManager {
     vault: Arc<dyn SecretVault>,
     token: Arc<RwLock<Option<String>>>,
     provider: RwLock<Option<Arc<WebSessionProvider>>>,
+    restored: AtomicBool,
+    restore_lock: Mutex<()>,
+    retry_delay: Duration,
 }
 
 impl AuthManager {
     /// Creates a new `AuthManager` backed by `vault`.
     #[must_use]
     pub fn new(vault: Arc<dyn SecretVault>) -> Self {
+        Self::with_retry_delay(vault, REAUTH_RETRY_DELAY)
+    }
+
+    fn with_retry_delay(vault: Arc<dyn SecretVault>, retry_delay: Duration) -> Self {
         Self {
             vault,
             token: Arc::new(RwLock::new(None)),
             provider: RwLock::new(None),
+            restored: AtomicBool::new(false),
+            restore_lock: Mutex::new(()),
+            retry_delay,
         }
+    }
+
+    #[cfg(test)]
+    fn new_with_retry_delay(vault: Arc<dyn SecretVault>, retry_delay: Duration) -> Self {
+        Self::with_retry_delay(vault, retry_delay)
     }
 
     /// Attaches the [`WebSessionProvider`] whose caches should be reset on sign-in / sign-out.
@@ -1445,55 +1462,165 @@ impl AuthManager {
         read_unpoison(&self.token).clone()
     }
 
+    /// Lazily restores any saved session token from [`SecretVault`] once, so callers such as
+    /// `status()` never observe a pre-restore `Public` state during startup.
+    async fn ensure_restored(&self) -> Result<(), CoreError> {
+        if self.restored.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.restore_lock.lock().await;
+        if self.restored.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.current_token().is_none() {
+            let saved = self.vault.get(SESSION_TOKEN_KEY).await?;
+            if let Some(valid) = saved.filter(|t| is_valid_token(t)) {
+                let mut guard = write_unpoison(&self.token);
+                if guard.is_none() && !self.restored.load(Ordering::Acquire) {
+                    *guard = Some(valid);
+                }
+            }
+        }
+        self.restored.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Loads any saved session token from [`SecretVault`] into memory.
     pub async fn restore(&self) -> Result<bool, CoreError> {
+        let _guard = self.restore_lock.lock().await;
+        if self.current_token().is_some() {
+            self.restored.store(true, Ordering::Release);
+            return Ok(true);
+        }
         let saved = self.vault.get(SESSION_TOKEN_KEY).await?;
         let valid = saved.filter(|t| is_valid_token(t));
-        let found = valid.is_some();
-        *write_unpoison(&self.token) = valid;
+        let found = if let Some(token) = valid {
+            let mut guard = write_unpoison(&self.token);
+            if guard.is_none() && !self.restored.load(Ordering::Acquire) {
+                *guard = Some(token);
+            }
+            guard.is_some()
+        } else {
+            self.current_token().is_some()
+        };
+        self.restored.store(true, Ordering::Release);
         Ok(found)
+    }
+
+    async fn resolve_session_status<F, Fut>(
+        &self,
+        checked_token: &str,
+        provider: &WebSessionProvider,
+        mut fetch_me: F,
+    ) -> AuthStatus
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<User>, CoreError>>,
+    {
+        match fetch_me().await {
+            Ok(Some(user)) => AuthStatus {
+                mode: AuthMode::Session,
+                user: Some(user),
+                ended: None,
+            },
+            Ok(None) => {
+                if self.current_token().is_none() {
+                    AuthStatus {
+                        mode: AuthMode::Public,
+                        user: None,
+                        ended: None,
+                    }
+                } else {
+                    AuthStatus {
+                        mode: AuthMode::Session,
+                        user: None,
+                        ended: None,
+                    }
+                }
+            }
+            Err(CoreError::Unauthorized(_)) => {
+                // Require two consecutive Unauthorized responses after clearing caches so a
+                // transient 401 or stale cache never wipes a valid session token.
+                provider.reset().await;
+                if !self.retry_delay.is_zero() {
+                    tokio::time::sleep(self.retry_delay).await;
+                }
+                match fetch_me().await {
+                    Ok(Some(user)) => AuthStatus {
+                        mode: AuthMode::Session,
+                        user: Some(user),
+                        ended: None,
+                    },
+                    Ok(None) => AuthStatus {
+                        mode: AuthMode::Session,
+                        user: None,
+                        ended: None,
+                    },
+                    Err(CoreError::Unauthorized(_))
+                        if self.current_token().as_deref() == Some(checked_token) =>
+                    {
+                        *write_unpoison(&self.token) = None;
+                        let _ = self.vault.delete(SESSION_TOKEN_KEY).await;
+                        provider.reset().await;
+                        AuthStatus {
+                            mode: AuthMode::Public,
+                            user: None,
+                            ended: Some(true),
+                        }
+                    }
+                    Err(CoreError::Unauthorized(_)) => AuthStatus {
+                        mode: AuthMode::Session,
+                        user: None,
+                        ended: None,
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "preserving SoundCloud session after transient error on re-check"
+                        );
+                        AuthStatus {
+                            mode: AuthMode::Session,
+                            user: None,
+                            ended: None,
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "preserving SoundCloud session after transient /me error"
+                );
+                AuthStatus {
+                    mode: AuthMode::Session,
+                    user: None,
+                    ended: None,
+                }
+            }
+        }
     }
 
     /// Returns the current [`AuthStatus`] by validating any stored token against `/me`.
     pub async fn status(&self) -> Result<AuthStatus, CoreError> {
-        if self.current_token().is_none() {
-            return Ok(AuthStatus {
-                mode: AuthMode::Public,
-                user: None,
-                ended: None,
-            });
-        }
-        let provider = read_unpoison(&self.provider).clone();
-        let Some(provider) = provider else {
+        self.ensure_restored().await?;
+        let Some(checked_token) = self.current_token() else {
             return Ok(AuthStatus {
                 mode: AuthMode::Public,
                 user: None,
                 ended: None,
             });
         };
-        match provider.get_me().await {
-            Ok(Some(user)) => Ok(AuthStatus {
+        let provider = read_unpoison(&self.provider).clone();
+        let Some(provider) = provider else {
+            return Ok(AuthStatus {
                 mode: AuthMode::Session,
-                user: Some(user),
-                ended: None,
-            }),
-            Ok(None) => Ok(AuthStatus {
-                mode: AuthMode::Public,
                 user: None,
                 ended: None,
-            }),
-            Err(CoreError::Unauthorized(_)) => {
-                *write_unpoison(&self.token) = None;
-                let _ = self.vault.delete(SESSION_TOKEN_KEY).await;
-                provider.reset().await;
-                Ok(AuthStatus {
-                    mode: AuthMode::Public,
-                    user: None,
-                    ended: Some(true),
-                })
-            }
-            Err(err) => Err(err),
-        }
+            });
+        };
+        Ok(self
+            .resolve_session_status(&checked_token, &provider, || provider.get_me())
+            .await)
     }
 
     /// Validates, persists, and activates a SoundCloud `oauth_token`.
@@ -1513,6 +1640,7 @@ impl AuthManager {
             match p.get_me().await {
                 Ok(Some(user)) => {
                     self.vault.set(SESSION_TOKEN_KEY, trimmed).await?;
+                    self.restored.store(true, Ordering::Release);
                     return Ok(AuthStatus {
                         mode: AuthMode::Session,
                         user: Some(user),
@@ -1535,6 +1663,7 @@ impl AuthManager {
         }
 
         self.vault.set(SESSION_TOKEN_KEY, trimmed).await?;
+        self.restored.store(true, Ordering::Release);
         Ok(AuthStatus {
             mode: AuthMode::Session,
             user: None,
@@ -1546,6 +1675,7 @@ impl AuthManager {
     pub async fn logout(&self) -> Result<(), CoreError> {
         *write_unpoison(&self.token) = None;
         self.vault.delete(SESSION_TOKEN_KEY).await?;
+        self.restored.store(true, Ordering::Release);
         let provider = read_unpoison(&self.provider).clone();
         if let Some(p) = provider {
             p.reset().await;
@@ -1587,6 +1717,201 @@ mod tests {
             auth.set_token("short").await,
             Err(CoreError::Unauthorized(_))
         ));
+    }
+
+    fn make_test_provider(auth: &AuthManager) -> Arc<WebSessionProvider> {
+        use crate::client_id::ClientId;
+        use crate::http::ScHttp;
+        use uniplayer_net::HttpClientFactory;
+
+        let net = Arc::new(HttpClientFactory::new(None));
+        let client_id = Arc::new(ClientId::new(Arc::clone(&net)));
+        let http = Arc::new(ScHttp::new(net, client_id, auth.token_getter(), None));
+        Arc::new(WebSessionProvider::new(http, auth.signed_in_flag(), None))
+    }
+
+    fn sample_user() -> User {
+        User {
+            id: 42,
+            username: "Tester".to_string(),
+            permalink_url: "https://soundcloud.com/tester".to_string(),
+            permalink: "tester".to_string(),
+            avatar_url: None,
+            city: None,
+            followers: None,
+            track_count: None,
+            likes_count: None,
+            playlist_count: None,
+            followings_count: None,
+        }
+    }
+
+    struct FlakyReadVault {
+        fail_reads: AtomicBool,
+        inner: MemoryVault,
+    }
+
+    #[async_trait]
+    impl SecretVault for FlakyReadVault {
+        async fn get(&self, key: &str) -> Result<Option<String>, uniplayer_store::StoreError> {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(uniplayer_store::StoreError::Vault(
+                    "transient vault error".to_string(),
+                ));
+            }
+            self.inner.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: &str) -> Result<(), uniplayer_store::StoreError> {
+            self.inner.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), uniplayer_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        async fn keys(&self) -> Result<Vec<String>, uniplayer_store::StoreError> {
+            self.inner.keys().await
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_manager_status_auto_restores_before_explicit_restore() {
+        let vault = Arc::new(MemoryVault::new());
+        let tok = "2-123456-7890abcdef";
+        vault.set(SESSION_TOKEN_KEY, tok).await.unwrap();
+
+        // Without provider attached, status() still auto-restores from vault and keeps Session.
+        let auth = AuthManager::new_with_retry_delay(vault.clone(), Duration::ZERO);
+        let status = auth.status().await.unwrap();
+        assert_eq!(status.mode, AuthMode::Session);
+        assert!(status.user.is_none());
+        assert_eq!(auth.current_token().as_deref(), Some(tok));
+
+        // Explicit restore() afterwards succeeds without clobbering the hydrated token.
+        assert!(auth.restore().await.unwrap());
+        assert_eq!(auth.current_token().as_deref(), Some(tok));
+
+        // With provider attached, a transient /me failure preserves both token and Session mode.
+        let auth_with_provider = AuthManager::new_with_retry_delay(vault.clone(), Duration::ZERO);
+        let provider = make_test_provider(&auth_with_provider);
+        auth_with_provider.attach_provider(Arc::clone(&provider));
+        assert!(auth_with_provider.ensure_restored().await.is_ok());
+        assert_eq!(auth_with_provider.current_token().as_deref(), Some(tok));
+        let transient_status = auth_with_provider
+            .resolve_session_status(tok, &provider, || async {
+                Err(CoreError::Unavailable(
+                    "SoundCloud answered 403".to_string(),
+                ))
+            })
+            .await;
+        assert_eq!(transient_status.mode, AuthMode::Session);
+        assert!(transient_status.user.is_none());
+        assert_eq!(auth_with_provider.current_token().as_deref(), Some(tok));
+    }
+
+    #[tokio::test]
+    async fn auth_manager_transient_vault_error_does_not_mark_restored() {
+        let tok = "2-123456-7890abcdef";
+        let vault = Arc::new(FlakyReadVault {
+            fail_reads: AtomicBool::new(true),
+            inner: MemoryVault::new(),
+        });
+        vault.set(SESSION_TOKEN_KEY, tok).await.unwrap();
+
+        let auth = AuthManager::new_with_retry_delay(vault.clone(), Duration::ZERO);
+        assert!(auth.status().await.is_err());
+        assert_eq!(auth.current_token(), None);
+
+        // Once vault recovers, the next status() call retries restoration and succeeds.
+        vault.fail_reads.store(false, Ordering::Release);
+        let status = auth.status().await.unwrap();
+        assert_eq!(status.mode, AuthMode::Session);
+        assert_eq!(auth.current_token().as_deref(), Some(tok));
+    }
+
+    #[tokio::test]
+    async fn auth_manager_restore_does_not_clobber_active_signin() {
+        let vault = Arc::new(MemoryVault::new());
+        let old_tok = "2-111111-aaaaaaaaaa";
+        let new_tok = "2-222222-bbbbbbbbbb";
+        vault.set(SESSION_TOKEN_KEY, old_tok).await.unwrap();
+
+        let auth = AuthManager::new_with_retry_delay(vault, Duration::ZERO);
+        auth.set_token(new_tok).await.unwrap();
+        assert!(auth.restore().await.unwrap());
+        assert_eq!(auth.current_token().as_deref(), Some(new_tok));
+    }
+
+    #[tokio::test]
+    async fn auth_manager_requires_two_consecutive_unauthorized_before_wiping_token() {
+        let vault = Arc::new(MemoryVault::new());
+        let tok = "2-123456-7890abcdef";
+        vault.set(SESSION_TOKEN_KEY, tok).await.unwrap();
+
+        let auth = AuthManager::new_with_retry_delay(vault.clone(), Duration::ZERO);
+        let provider = make_test_provider(&auth);
+        auth.attach_provider(Arc::clone(&provider));
+        assert!(auth.restore().await.unwrap());
+
+        // 1) Unauthorized followed by Ok(Some(user)) keeps token and returns Session(user).
+        let mut calls = 0usize;
+        let recovered = auth
+            .resolve_session_status(tok, &provider, || {
+                calls += 1;
+                async move {
+                    if calls == 1 {
+                        Err(CoreError::Unauthorized(
+                            "SoundCloud answered 401".to_string(),
+                        ))
+                    } else {
+                        Ok(Some(sample_user()))
+                    }
+                }
+            })
+            .await;
+        assert_eq!(recovered.mode, AuthMode::Session);
+        assert_eq!(recovered.user.map(|u| u.id), Some(42));
+        assert_eq!(auth.current_token().as_deref(), Some(tok));
+        assert_eq!(
+            vault.get(SESSION_TOKEN_KEY).await.unwrap().as_deref(),
+            Some(tok)
+        );
+
+        // 2) Unauthorized followed by Offline keeps token intact.
+        let mut calls = 0usize;
+        let offline_recheck = auth
+            .resolve_session_status(tok, &provider, || {
+                calls += 1;
+                async move {
+                    if calls == 1 {
+                        Err(CoreError::Unauthorized(
+                            "SoundCloud answered 401".to_string(),
+                        ))
+                    } else {
+                        Err(CoreError::Offline("network down".to_string()))
+                    }
+                }
+            })
+            .await;
+        assert_eq!(offline_recheck.mode, AuthMode::Session);
+        assert!(offline_recheck.user.is_none());
+        assert!(offline_recheck.ended.is_none());
+        assert_eq!(auth.current_token().as_deref(), Some(tok));
+
+        // 3) Two consecutive Unauthorized responses for the same token wipe memory and vault.
+        let wiped = auth
+            .resolve_session_status(tok, &provider, || async {
+                Err(CoreError::Unauthorized(
+                    "SoundCloud answered 401".to_string(),
+                ))
+            })
+            .await;
+        assert_eq!(wiped.mode, AuthMode::Public);
+        assert!(wiped.user.is_none());
+        assert_eq!(wiped.ended, Some(true));
+        assert_eq!(auth.current_token(), None);
+        assert_eq!(vault.get(SESSION_TOKEN_KEY).await.unwrap(), None);
     }
 
     #[test]

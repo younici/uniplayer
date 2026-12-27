@@ -474,6 +474,7 @@ pub struct SyncEngine {
     debounce_ms: AtomicU64,
     debounce_pending: AtomicBool,
     cached_mode: Mutex<(SyncMode, Option<String>, Option<String>)>,
+    mode_hydrated: AtomicBool,
     status_tx: watch::Sender<SyncStatus>,
     events_tx: broadcast::Sender<SyncEvent>,
 }
@@ -528,6 +529,7 @@ impl SyncEngine {
             debounce_ms: AtomicU64::new(DEBOUNCE_MS),
             debounce_pending: AtomicBool::new(false),
             cached_mode: Mutex::new((SyncMode::None, None, None)),
+            mode_hydrated: AtomicBool::new(false),
             status_tx,
             events_tx,
         }
@@ -1148,25 +1150,41 @@ impl SyncEngine {
         self.emit_status();
     }
 
+    /// Hydrates the cached sync status from the secret vault on first query if not yet loaded.
+    pub async fn ensure_status_hydrated(&self) {
+        if !self.mode_hydrated.load(Ordering::Acquire) {
+            self.refresh_mode_cache().await;
+            if self.mode_hydrated.load(Ordering::Acquire) {
+                self.emit_status();
+            }
+        }
+    }
+
     async fn refresh_mode_cache(&self) {
         let account_login = lock_unpoison(&self.state)
             .account
             .as_ref()
             .map(|a| a.login.clone());
-        let session = self
-            .secrets
-            .get(SECRET_ACCOUNT_SESSION)
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty());
-        let backup_key = self
-            .secrets
-            .get(SECRET_BACKUP_KEY)
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty());
+        let session = match self.secrets.get(SECRET_ACCOUNT_SESSION).await {
+            Ok(val) => val.filter(|s| !s.is_empty()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "sync: failed to read account session from vault; keeping cached mode"
+                );
+                return;
+            }
+        };
+        let backup_key = match self.secrets.get(SECRET_BACKUP_KEY).await {
+            Ok(val) => val.filter(|s| !s.is_empty()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "sync: failed to read backup key from vault; keeping cached mode"
+                );
+                return;
+            }
+        };
         let next = if let (Some(login), Some(_)) = (account_login, session) {
             (SyncMode::Account, Some(login), None)
         } else if let Some(key) = backup_key {
@@ -1175,13 +1193,15 @@ impl SyncEngine {
             (SyncMode::None, None, None)
         };
         *lock_unpoison(&self.cached_mode) = next;
+        self.status_tx.send_replace(self.build_status());
+        self.mode_hydrated.store(true, Ordering::Release);
     }
 
-    fn emit_status(&self) {
+    fn build_status(&self) -> SyncStatus {
         let (mode, login, key) = lock_unpoison(&self.cached_mode).clone();
         let last_at = lock_unpoison(&self.state).last_at;
         let sf = lock_unpoison(&self.status_fields);
-        let status = SyncStatus {
+        SyncStatus {
             available: self.server_base.is_some(),
             mode,
             login,
@@ -1194,9 +1214,12 @@ impl SyncEngine {
             signed_out: sf.signed_out,
             brought: sf.brought,
             sc_import: sf.sc_import.clone(),
-        };
-        drop(sf);
-        let _ = self.status_tx.send(status.clone());
+        }
+    }
+
+    fn emit_status(&self) {
+        let status = self.build_status();
+        self.status_tx.send_replace(status.clone());
         let _ = self.events_tx.send(SyncEvent::Status(status));
     }
 
@@ -1226,9 +1249,28 @@ impl SyncEngine {
         }
         let msg = answer.error_message();
         let has_account = lock_unpoison(&self.state).account.is_some();
-        if answer.status == 401 && has_account {
+        if answer.status == 401
+            && has_account
+            && answer
+                .body
+                .as_ref()
+                .and_then(|b| b.get("error"))
+                .and_then(Value::as_str)
+                .is_some()
+        {
             self.session_ended(&msg).await;
             return Err(SyncError::SignedOut(msg));
+        }
+        if answer.status == 401 && has_account {
+            tracing::warn!(
+                status = answer.status,
+                message = %msg,
+                "sync: ignoring non-API 401 without JSON error field; preserving local session"
+            );
+            return Err(SyncError::Api {
+                status: 401,
+                message: msg,
+            });
         }
         if answer.status == 410 {
             self.session_ended("the account has a new recovery code")
@@ -2253,4 +2295,220 @@ impl SyncEngine {
 #[must_use]
 pub fn encode_key_hex(key: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(hex_encode(key))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use uniplayer_store::{MemoryVault, StoreError};
+
+    struct DummySyncStore;
+
+    #[async_trait]
+    impl SyncStore for DummySyncStore {
+        fn likes_data(&self) -> LikesShape {
+            LikesShape::default()
+        }
+
+        fn apply_likes(&self, _likes: LikesShape) {}
+
+        fn merge_likes(&self, _likes: LikesShape) {}
+
+        fn playlists_data(&self) -> Vec<ListShape> {
+            Vec::new()
+        }
+
+        fn apply_playlists(&self, _lists: Vec<ListShape>) {}
+
+        fn rename_playlist_id(&self, _old_id: &str, _new_id: &str) {}
+
+        fn import_local_playlists_json(&self, _json: &str) {}
+
+        fn own_lyrics_data(&self) -> BTreeMap<String, LyricEntry> {
+            BTreeMap::new()
+        }
+
+        fn apply_own_lyrics(&self, _lyrics: BTreeMap<String, LyricEntry>) {}
+
+        fn merge_own_lyrics(&self, _lyrics: BTreeMap<String, LyricEntry>) {}
+
+        fn follows_data(&self) -> BTreeMap<String, FollowShape> {
+            BTreeMap::new()
+        }
+
+        fn apply_follows(&self, _follows: BTreeMap<String, FollowShape>) {}
+
+        fn history_data(&self) -> ListeningHistory {
+            ListeningHistory::default()
+        }
+
+        fn apply_history(&self, _history: ListeningHistory) {}
+
+        fn sync_history_enabled(&self) -> bool {
+            false
+        }
+
+        fn friend_secret(&self) -> Option<String> {
+            None
+        }
+
+        async fn adopt_friend_secret(&self, _secret: String) {}
+
+        fn sc_token(&self) -> Option<String> {
+            None
+        }
+
+        async fn adopt_sc_token(&self, _token: String) {}
+    }
+
+    struct FlakyVault {
+        inner: MemoryVault,
+        fail_reads: AtomicBool,
+    }
+
+    impl FlakyVault {
+        fn new(fail_reads: bool) -> Self {
+            Self {
+                inner: MemoryVault::new(),
+                fail_reads: AtomicBool::new(fail_reads),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SecretVault for FlakyVault {
+        async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(StoreError::Vault("transient keyring failure".to_string()));
+            }
+            self.inner.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        async fn keys(&self) -> Result<Vec<String>, StoreError> {
+            self.inner.keys().await
+        }
+    }
+
+    fn make_engine(state_path: PathBuf, secrets: Arc<dyn SecretVault>) -> SyncEngine {
+        SyncEngine::new(
+            SyncEngineConfig {
+                state_path,
+                server_base: Some("http://127.0.0.1:8099".to_string()),
+                app_version: "4.2.1".to_string(),
+            },
+            Arc::new(HttpClientFactory::new(None)),
+            secrets,
+            Arc::new(DummySyncStore),
+        )
+    }
+
+    #[tokio::test]
+    async fn ensure_status_hydrated_loads_account_and_skips_transient_vault_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("sync-state.json");
+        let mut persisted = PersistedState::new_empty();
+        persisted.account = Some(AccountInfo {
+            login: "alice".to_string(),
+            vault: "vault-1".to_string(),
+        });
+        std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let vault = Arc::new(FlakyVault::new(true));
+        vault.set(SECRET_ACCOUNT_SESSION, "sess-123").await.unwrap();
+
+        let engine = make_engine(state_path, vault.clone());
+        assert_eq!(engine.status().mode, SyncMode::None);
+        assert!(!engine.mode_hydrated.load(Ordering::Acquire));
+
+        // Transient vault error must not mark mode_hydrated=true or clear cached state.
+        engine.ensure_status_hydrated().await;
+        assert!(!engine.mode_hydrated.load(Ordering::Acquire));
+        assert_eq!(engine.status().mode, SyncMode::None);
+
+        // Once the vault recovers, ensure_status_hydrated populates Account mode.
+        vault.fail_reads.store(false, Ordering::Release);
+        engine.ensure_status_hydrated().await;
+        assert!(engine.mode_hydrated.load(Ordering::Acquire));
+        let status = engine.status();
+        assert_eq!(status.mode, SyncMode::Account);
+        assert_eq!(status.login.as_deref(), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn check_answer_non_json_401_does_not_wipe_account_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("sync-state.json");
+        let vault = Arc::new(MemoryVault::new());
+        vault.set(SECRET_ACCOUNT_SESSION, "sess-abc").await.unwrap();
+        vault.set(SECRET_VAULT_KEY, "dek-abc").await.unwrap();
+
+        let engine = make_engine(state_path, vault.clone());
+        engine
+            .set_account(
+                Some(AccountInfo {
+                    login: "bob".to_string(),
+                    vault: "vault-2".to_string(),
+                }),
+                false,
+                false,
+            )
+            .await;
+
+        // Proxy / captive-portal 401 with empty body must NOT wipe local session.
+        let non_json_401 = Answer {
+            status: 401,
+            body: None,
+            bytes: None,
+            headers: HeaderMap::new(),
+        };
+        let err = engine.check_answer(&non_json_401).await.unwrap_err();
+        assert!(matches!(err, SyncError::Api { status: 401, .. }));
+        assert!(engine.account_info().is_some());
+        assert_eq!(
+            vault.get(SECRET_ACCOUNT_SESSION).await.unwrap().as_deref(),
+            Some("sess-abc")
+        );
+        assert!(!engine.status().signed_out);
+
+        // JSON 401 without an "error" string field must also preserve local session.
+        let mut no_error_field = Map::new();
+        no_error_field.insert("message".to_string(), Value::String("proxy".to_string()));
+        let missing_error_401 = Answer {
+            status: 401,
+            body: Some(no_error_field),
+            bytes: None,
+            headers: HeaderMap::new(),
+        };
+        let err = engine.check_answer(&missing_error_401).await.unwrap_err();
+        assert!(matches!(err, SyncError::Api { status: 401, .. }));
+        assert!(engine.account_info().is_some());
+
+        // Real API 401 with JSON {"error": "session_gone"} must sign out and clear secrets.
+        let mut api_body = Map::new();
+        api_body.insert(
+            "error".to_string(),
+            Value::String("session_gone".to_string()),
+        );
+        let api_401 = Answer {
+            status: 401,
+            body: Some(api_body),
+            bytes: None,
+            headers: HeaderMap::new(),
+        };
+        let err = engine.check_answer(&api_401).await.unwrap_err();
+        assert!(matches!(err, SyncError::SignedOut(ref m) if m == "session_gone"));
+        assert!(engine.account_info().is_none());
+        assert!(vault.get(SECRET_ACCOUNT_SESSION).await.unwrap().is_none());
+        assert!(vault.get(SECRET_VAULT_KEY).await.unwrap().is_none());
+        assert!(engine.status().signed_out);
+    }
 }

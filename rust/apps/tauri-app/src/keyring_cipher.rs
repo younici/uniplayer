@@ -25,9 +25,11 @@ const ENVELOPE_PREFIX: &str = "v1:";
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
-/// Encrypts and decrypts `FileVault` entries using an OS-keyring-protected AES-256-GCM key.
+/// Encrypts and decrypts `FileVault` entries using an OS-keyring-protected AES-256-GCM key,
+/// optionally retaining fallback decryption keys for split-brain keyring recovery.
 pub struct KeyringCipher {
-    key: Zeroizing<[u8; KEY_LEN]>,
+    primary: Zeroizing<[u8; KEY_LEN]>,
+    fallbacks: Vec<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl KeyringCipher {
@@ -50,7 +52,10 @@ impl KeyringCipher {
                 }
                 let mut key = Zeroizing::new([0u8; KEY_LEN]);
                 key.copy_from_slice(&decoded);
-                Ok(Self { key })
+                Ok(Self {
+                    primary: key,
+                    fallbacks: Vec::new(),
+                })
             }
             Err(keyring::Error::NoEntry) => {
                 let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -59,7 +64,10 @@ impl KeyringCipher {
                 entry.set_password(&encoded).map_err(|err| {
                     StoreError::Cipher(format!("failed to persist OS keyring master key: {err}"))
                 })?;
-                Ok(Self { key })
+                Ok(Self {
+                    primary: key,
+                    fallbacks: Vec::new(),
+                })
             }
             Err(err) => Err(StoreError::Cipher(format!(
                 "failed to read OS keyring master key: {err}"
@@ -71,7 +79,14 @@ impl KeyringCipher {
     /// headless Linux or restricted Windows profiles) so the app never fails to launch.
     pub fn load_or_create_with_fallback(data_dir: &Path) -> Result<Self, StoreError> {
         match Self::load_or_create() {
-            Ok(cipher) => Ok(cipher),
+            Ok(mut cipher) => {
+                if let Some(file_key) = Self::read_existing_file_key(data_dir) {
+                    if *file_key != *cipher.primary {
+                        cipher.fallbacks.push(file_key);
+                    }
+                }
+                Ok(cipher)
+            }
             Err(keyring_err) => {
                 tracing::warn!(
                     error = %keyring_err,
@@ -80,6 +95,20 @@ impl KeyringCipher {
                 Self::load_or_create_file(data_dir)
             }
         }
+    }
+
+    /// Passively reads `<data_dir>/.vault-key` if it already exists and contains a valid 32-byte
+    /// key, without creating or modifying any files on disk.
+    fn read_existing_file_key(data_dir: &Path) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+        let key_path = data_dir.join(".vault-key");
+        let encoded = fs::read_to_string(&key_path).ok()?;
+        let decoded = Zeroizing::new(B64.decode(encoded.trim()).ok()?);
+        if decoded.len() != KEY_LEN {
+            return None;
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(&decoded);
+        Some(key)
     }
 
     fn load_or_create_file(data_dir: &Path) -> Result<Self, StoreError> {
@@ -91,7 +120,10 @@ impl KeyringCipher {
                     let decoded = Zeroizing::new(raw);
                     let mut key = Zeroizing::new([0u8; KEY_LEN]);
                     key.copy_from_slice(&decoded);
-                    return Ok(Self { key });
+                    return Ok(Self {
+                        primary: key,
+                        fallbacks: Vec::new(),
+                    });
                 }
                 Ok(raw) => {
                     quarantine_corrupt_key(&key_path, &format!("unexpected length {}", raw.len()));
@@ -119,7 +151,10 @@ impl KeyringCipher {
                 backup: false,
             },
         )?;
-        Ok(Self { key })
+        Ok(Self {
+            primary: key,
+            fallbacks: Vec::new(),
+        })
     }
 }
 
@@ -140,7 +175,7 @@ fn quarantine_corrupt_key(key_path: &Path, reason: &str) {
 
 impl Cipher for KeyringCipher {
     fn seal(&self, plaintext: &str) -> Result<String, StoreError> {
-        let cipher = Aes256Gcm::new_from_slice(&*self.key)
+        let cipher = Aes256Gcm::new_from_slice(&*self.primary)
             .map_err(|err| StoreError::Cipher(format!("invalid AES-256-GCM key: {err}")))?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
@@ -165,15 +200,19 @@ impl Cipher for KeyringCipher {
             return Err(StoreError::Cipher("truncated secret envelope".to_string()));
         }
         let (nonce_bytes, body) = combined.split_at(NONCE_LEN);
-        let cipher = Aes256Gcm::new_from_slice(&*self.key)
-            .map_err(|err| StoreError::Cipher(format!("invalid AES-256-GCM key: {err}")))?;
-        let plain = Zeroizing::new(
-            cipher
-                .decrypt(Nonce::from_slice(nonce_bytes), body)
-                .map_err(|_| StoreError::Cipher("secret authentication failed".to_string()))?,
-        );
-        String::from_utf8(plain.to_vec())
-            .map_err(|err| StoreError::Cipher(format!("decrypted secret is not UTF-8: {err}")))
+        for key in std::iter::once(&self.primary).chain(self.fallbacks.iter()) {
+            let cipher = Aes256Gcm::new_from_slice(&**key)
+                .map_err(|err| StoreError::Cipher(format!("invalid AES-256-GCM key: {err}")))?;
+            if let Ok(plain_bytes) = cipher.decrypt(Nonce::from_slice(nonce_bytes), body) {
+                let plain = Zeroizing::new(plain_bytes);
+                return String::from_utf8(plain.to_vec()).map_err(|err| {
+                    StoreError::Cipher(format!("decrypted secret is not UTF-8: {err}"))
+                });
+            }
+        }
+        Err(StoreError::Cipher(
+            "secret authentication failed".to_string(),
+        ))
     }
 }
 
@@ -244,6 +283,53 @@ mod tests {
                 .starts_with(".vault-key.corrupt-")
         });
         assert!(quarantined, "corrupt key backup should exist");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_key_opens_split_brain_ciphertexts_and_rejects_tampering() {
+        let dir = temp_dir("fallback");
+        assert!(KeyringCipher::read_existing_file_key(&dir).is_none());
+        assert!(!dir.join(".vault-key").exists());
+
+        let primary_key = Zeroizing::new([0x11_u8; KEY_LEN]);
+        let fallback_key = Zeroizing::new([0x22_u8; KEY_LEN]);
+
+        let only_primary = KeyringCipher {
+            primary: primary_key.clone(),
+            fallbacks: Vec::new(),
+        };
+        let only_fallback = KeyringCipher {
+            primary: fallback_key.clone(),
+            fallbacks: Vec::new(),
+        };
+        let combined = KeyringCipher {
+            primary: primary_key,
+            fallbacks: vec![fallback_key],
+        };
+
+        let sealed_by_primary = only_primary.seal("primary-secret").unwrap();
+        let sealed_by_fallback = only_fallback.seal("fallback-secret").unwrap();
+        let sealed_by_combined = combined.seal("combined-secret").unwrap();
+
+        assert_eq!(combined.open(&sealed_by_primary).unwrap(), "primary-secret");
+        assert_eq!(
+            combined.open(&sealed_by_fallback).unwrap(),
+            "fallback-secret"
+        );
+        // Sealing always uses primary, never the fallback key.
+        assert_eq!(
+            only_primary.open(&sealed_by_combined).unwrap(),
+            "combined-secret"
+        );
+        assert!(only_fallback.open(&sealed_by_combined).is_err());
+
+        // Tampered ciphertext must still be rejected across all keys.
+        let mut tampered = sealed_by_fallback;
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(combined.open(&tampered).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

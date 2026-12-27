@@ -214,6 +214,18 @@ fn redact_snippet(body: &str) -> String {
     redacted.chars().take(240).collect()
 }
 
+/// Maps a non-DataDome 401/403 HTTP rejection to a [`CoreError`].
+///
+/// Only HTTP 401 with an attached token indicates an invalid session; HTTP 403 commonly comes
+/// from WAF, proxy, or geo-restrictions even when the OAuth token is valid.
+fn classify_auth_rejection(status: u16, has_token: bool) -> CoreError {
+    if status == 401 && has_token {
+        CoreError::Unauthorized(format!("SoundCloud answered {status}"))
+    } else {
+        CoreError::Unavailable(format!("SoundCloud answered {status}"))
+    }
+}
+
 /// Client for SoundCloud's internal `api-v2` JSON endpoints.
 pub struct ScHttp {
     net: Arc<HttpClientFactory>,
@@ -514,11 +526,7 @@ impl ScHttp {
                         }
                     }
                 }
-                return Err(if token.is_some() {
-                    CoreError::Unauthorized(format!("SoundCloud answered {status}"))
-                } else {
-                    CoreError::Unavailable(format!("SoundCloud answered {status}"))
-                });
+                return Err(classify_auth_rejection(status, token.is_some()));
             }
 
             if status == 404 {
@@ -638,5 +646,25 @@ mod tests {
         let redacted = redact_snippet(text);
         assert!(!redacted.contains("abcdefghijklmnopqrstuvwxyz123456"));
         assert!(redacted.contains("…"));
+    }
+
+    #[test]
+    fn auth_rejection_only_treats_401_with_token_as_unauthorized() {
+        assert!(matches!(
+            classify_auth_rejection(401, true),
+            CoreError::Unauthorized(_)
+        ));
+        assert!(matches!(
+            classify_auth_rejection(401, false),
+            CoreError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_auth_rejection(403, true),
+            CoreError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_auth_rejection(403, false),
+            CoreError::Unavailable(_)
+        ));
     }
 }

@@ -413,6 +413,7 @@ impl UniPlayerRuntime {
         ));
         let connect = Arc::new(ConnectManager::new(Arc::clone(&social)));
 
+        let (events_tx, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
         let cached_social_secret = Arc::new(RwLock::new(None));
         let sync_store = Arc::new(RuntimeSyncStore {
             likes: (*local_likes).clone(),
@@ -424,6 +425,7 @@ impl UniPlayerRuntime {
             cached_social_secret: Arc::clone(&cached_social_secret),
             auth: Arc::clone(&deps.auth),
             settings: (*settings).clone(),
+            events_tx: events_tx.clone(),
         });
         let sync = Arc::new(SyncEngine::new(
             SyncEngineConfig {
@@ -436,8 +438,6 @@ impl UniPlayerRuntime {
             sync_store,
         ));
         let accounts = Arc::new(AccountClient::new(Arc::clone(&sync)));
-
-        let (events_tx, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
 
         let runtime = Arc::new(Self {
             host: deps.host,
