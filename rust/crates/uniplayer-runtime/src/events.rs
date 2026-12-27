@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// All 17 `EventMap` channel names from `src/shared/ipc.ts` plus `"audio:event"`.
+/// All `EventMap` channel names from `src/shared/ipc.ts` plus `"audio:event"` and
+/// `"offline:changed"`.
 pub mod channels {
     /// Window focus/visibility state changed.
     pub const WIN_ACTIVITY: &str = "win:activity";
@@ -41,8 +42,10 @@ pub mod channels {
     pub const CONNECT_COMMAND: &str = "connect:command";
     /// Native audio backend event (`uniplayer_core::AudioEvent`).
     pub const AUDIO_EVENT: &str = "audio:event";
+    /// Offline playlist download progress or cache inventory changed.
+    pub const OFFLINE_CHANGED: &str = "offline:changed";
 
-    /// Complete list of all 18 event channels emitted by [`crate::UniPlayerRuntime`].
+    /// Complete list of all 19 event channels emitted by [`crate::UniPlayerRuntime`].
     pub const ALL: &[&str] = &[
         WIN_ACTIVITY,
         WIN_MAXIMIZED,
@@ -62,6 +65,7 @@ pub mod channels {
         CONNECT_STATE,
         CONNECT_COMMAND,
         AUDIO_EVENT,
+        OFFLINE_CHANGED,
     ];
 }
 

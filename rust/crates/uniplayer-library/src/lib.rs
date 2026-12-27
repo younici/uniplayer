@@ -7,6 +7,7 @@
 pub mod follows;
 pub mod history;
 pub mod likes;
+pub mod offline;
 pub mod playlist_parts;
 pub mod playlists;
 pub mod themes;
@@ -18,6 +19,7 @@ pub use history::{
     MAX_HISTORY_TRACKS,
 };
 pub use likes::{LikedTrackEntry, LikesData, LocalLikesStore, SavedPlaylistEntry, WithLocalLikes};
+pub use offline::{OfflineIndex, OfflineStore, StoredOfflinePlaylist, StoredOfflineTrack};
 pub use playlist_parts::{MAX_PLAYLIST_PART, PlaylistPart, split_playlist_parts};
 pub use playlists::{
     LOCAL_PLAYLIST_PREFIX, LocalPlaylist, LocalPlaylistItem, LocalPlaylistsStore,

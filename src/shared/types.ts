@@ -420,3 +420,25 @@ export type ConnectCommand =
   | { op: "playTrack"; track: Track; queue?: Track[]; index?: number }
   | { op: "queueAdd"; track: Track; next?: boolean }
   | { op: "transfer"; playback: ConnectPlayback; fromDevice: number | null };
+
+export type OfflinePlaylistState = "queued" | "downloading" | "downloaded" | "partial" | "failed";
+
+export interface OfflinePlaylistStatus {
+  playlistId: string;
+  playlist: Playlist;
+  status: OfflinePlaylistState;
+  completed: number;
+  total: number;
+  failed: number;
+  bytes: number;
+  downloadedAt: number;
+  activeTrackId?: number | null;
+}
+
+export interface OfflineOverview {
+  playlists: OfflinePlaylistStatus[];
+  trackIds: number[];
+  activeTrackIds: number[];
+  totalBytes: number;
+  trackCount: number;
+}

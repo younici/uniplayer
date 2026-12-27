@@ -19,7 +19,9 @@ import { shortVersion } from "@/lib/format";
 import { call } from "@/lib/sky";
 import { useSystem } from "@/lib/system";
 import { useAuth } from "@/state/auth";
+import { ask } from "@/state/dialog";
 import { useNav } from "@/state/nav";
+import { formatBytes, useOffline } from "@/state/offline";
 import { useSettings } from "@/state/settings";
 import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
@@ -333,6 +335,42 @@ function Diagnostics() {
   );
 }
 
+function OfflineStorage() {
+  const t = useT();
+  const toast = useUi((s) => s.showToast);
+  const playlists = useOffline((s) => s.playlists);
+  const totalBytes = useOffline((s) => s.totalBytes);
+  const trackCount = useOffline((s) => s.trackCount);
+  const [busy, setBusy] = useState(false);
+
+  const hasData = playlists.length > 0 || trackCount > 0 || totalBytes > 0;
+  const hint = hasData ? t.offlineStorageSummary(formatBytes(totalBytes), playlists.length, trackCount) : t.offlineStorageEmpty;
+
+  const clear = async () => {
+    if (busy || !hasData) return;
+    if (!(await ask(t.offlineClearAllConfirm(formatBytes(totalBytes)), t.offlineClearAll, true))) return;
+    setBusy(true);
+    try {
+      await useOffline.getState().clearAll();
+      toast(t.offlineCleared);
+    } catch {
+      toast(t.offlineFailed);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section title={t.secOffline}>
+      <Row label={t.offlineStorageLabel} hint={hint}>
+        <PaperButton danger disabled={busy || !hasData} onClick={() => void clear()}>
+          {t.offlineClearAll}
+        </PaperButton>
+      </Row>
+    </Section>
+  );
+}
+
 /** Settings. Everything is saved at once; main applies what it is responsible for (tray, autostart, shortcuts). */
 /** The settings in tabs, so nothing is far down a long page; the tab stays while the app runs. */
 type Tab = "playback" | "ai" | "look" | "premium" | "app" | "hidden" | "network" | "account";
@@ -568,6 +606,8 @@ export default function Settings() {
               </div>
             </Section>
           )}
+
+          <OfflineStorage />
 
           <Section title={t.secUpdates}>
             <Updates info={info} />

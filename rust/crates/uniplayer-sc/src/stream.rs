@@ -10,7 +10,17 @@ use url::Url;
 use crate::http::{RequestOptions, ScHttp};
 use crate::mappers::{RawTranscoding, is_playable};
 
-fn transcoding_score(t: &RawTranscoding, quality: StreamQuality) -> i32 {
+#[derive(Clone, Copy)]
+enum TranscodingPreference {
+    Playback,
+    Download,
+}
+
+fn transcoding_score(
+    t: &RawTranscoding,
+    quality: StreamQuality,
+    pref: TranscodingPreference,
+) -> i32 {
     let protocol = t
         .format
         .as_ref()
@@ -23,17 +33,34 @@ fn transcoding_score(t: &RawTranscoding, quality: StreamQuality) -> i32 {
         .unwrap_or("");
     let preset = t.preset.as_deref().unwrap_or("");
     let combined = format!("{mime}{preset}");
+    let is_aac_hls = protocol == "hls"
+        && (combined.contains("mp4a")
+            || combined.contains("audio/mp4")
+            || combined.contains("aac"));
 
-    let mut score = if protocol == "hls"
-        && (combined.contains("mp4a") || combined.contains("audio/mp4") || combined.contains("aac"))
-    {
-        300
-    } else if protocol == "progressive" {
-        200
-    } else if protocol == "hls" {
-        100
-    } else {
-        0
+    let mut score = match pref {
+        TranscodingPreference::Playback => {
+            if is_aac_hls {
+                300
+            } else if protocol == "progressive" {
+                200
+            } else if protocol == "hls" {
+                100
+            } else {
+                0
+            }
+        }
+        TranscodingPreference::Download => {
+            if protocol == "progressive" {
+                350
+            } else if is_aac_hls {
+                300
+            } else if protocol == "hls" {
+                250
+            } else {
+                0
+            }
+        }
     };
 
     match quality {
@@ -70,7 +97,21 @@ pub fn pick_transcoding(
 ) -> Option<&RawTranscoding> {
     list.iter()
         .filter(|t| is_playable(t))
-        .max_by_key(|t| transcoding_score(t, quality))
+        .max_by_key(|t| transcoding_score(t, quality, TranscodingPreference::Playback))
+}
+
+/// Picks the best playable transcoding for offline downloading.
+///
+/// Prefers seekable single-file progressive MP3 (`350`) first, then AAC HLS (`300`), then MP3 HLS
+/// (`250`), applying quality bonuses and preferring full streams over 30-second snippets.
+#[must_use]
+pub fn pick_download_transcoding(
+    list: &[RawTranscoding],
+    quality: StreamQuality,
+) -> Option<&RawTranscoding> {
+    list.iter()
+        .filter(|t| is_playable(t))
+        .max_by_key(|t| transcoding_score(t, quality, TranscodingPreference::Download))
 }
 
 /// Returns `true` when the resolved CDN URL host indicates a 30-second preview stream.
@@ -207,5 +248,57 @@ mod tests {
             "https://cf-preview-media.sndcdn.com/abc.m3u8"
         ));
         assert!(!is_preview_url("https://cf-hls-media.sndcdn.com/abc.m3u8"));
+    }
+
+    #[test]
+    fn download_transcoding_prefers_progressive_then_aac_hls_then_mp3_hls() {
+        let list = vec![
+            tc("hls", "audio/mpeg", "mp3_1_0", "sq", false),
+            tc(
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+                "aac_160k",
+                "hq",
+                false,
+            ),
+            tc("progressive", "audio/mpeg", "mp3_1_0", "sq", false),
+        ];
+        assert_eq!(
+            pick_download_transcoding(&list, StreamQuality::High).and_then(|t| t
+                .format
+                .as_ref()?
+                .protocol
+                .as_deref()),
+            Some("progressive")
+        );
+
+        let hls_only = vec![
+            tc("hls", "audio/mpeg", "mp3_1_0", "sq", false),
+            tc(
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+                "aac_160k",
+                "hq",
+                false,
+            ),
+        ];
+        assert_eq!(
+            pick_download_transcoding(&hls_only, StreamQuality::High)
+                .and_then(|t| t.preset.as_deref()),
+            Some("aac_160k")
+        );
+
+        let snipped_progressive = vec![
+            tc("progressive", "audio/mpeg", "mp3_1_0", "sq", true),
+            tc("hls", "audio/mpeg", "mp3_1_0", "sq", false),
+        ];
+        assert_eq!(
+            pick_download_transcoding(&snipped_progressive, StreamQuality::High).and_then(|t| t
+                .format
+                .as_ref()?
+                .protocol
+                .as_deref()),
+            Some("hls")
+        );
     }
 }

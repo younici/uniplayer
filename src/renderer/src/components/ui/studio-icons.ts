@@ -65,4 +65,6 @@ export const STUDIO_ICONS = {
   image: { stroke: `${rect(3.5, 5, 17, 14, 1.5)}${circle(9, 10, 1.8)}M20.5 16l-5-5-8.5 8` },
   sparkle: { stroke: "M12 4v4M12 16v4M4 12h4M16 12h4" },
   more: { fill: `${circle(5.5, 12, 1.2)}${circle(12, 12, 1.2)}${circle(18.5, 12, 1.2)}` },
+  download: { stroke: "M12 4.5v10.5M7.5 10.5 12 15l4.5-4.5M5 16.5V18a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18v-1.5" },
+  downloadCircle: { stroke: `${circle(12, 12, 8.5)}M12 7.5v8M8.5 12 12 15.5 15.5 12` },
 } satisfies Record<string, { fill?: string; stroke?: string }>;

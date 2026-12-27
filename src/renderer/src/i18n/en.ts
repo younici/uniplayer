@@ -1033,6 +1033,31 @@ export const en = {
   upInstallNow: "Install update",
   upDownloadingAuto: (p: number) => `Downloading & installing… ${p}%`,
   upAutoHint: "Tap once to download the update and restart automatically.",
+
+  // offline playlists
+  offlineDownload: "Download",
+  offlineDownloaded: "Downloaded",
+  offlineDownloadedTab: "Downloaded",
+  offlineStarted: "Downloading playlist for offline playback",
+  offlineCancelled: "Download cancelled",
+  offlineRemoved: "Removed from downloads",
+  offlineFailed: "Couldn't update offline download",
+  offlineProgress: (done: number, total: number) => `${done} / ${total}`,
+  offlinePartial: (done: number, total: number) => `Retry · ${done} / ${total}`,
+  offlineRetryHint: "Some tracks didn't finish downloading. Tap to retry the missing ones.",
+  offlineRemoveAction: "Remove",
+  offlineRemoveConfirm: (title: string, size: string) => `Remove “${title}” (${size}) from downloads?`,
+  offlineTrackHint: "Downloaded",
+  offlineTrackDownloading: "Downloading…",
+  offlineEmpty: "No downloaded playlists yet",
+  secOffline: "Offline & storage",
+  offlineStorageLabel: "Downloaded playlists",
+  offlineStorageEmpty: "Nothing downloaded yet",
+  offlineStorageSummary: (size: string, playlists: number, tracks: number) =>
+    `${size} · ${playlists} ${playlists === 1 ? "playlist" : "playlists"} · ${tracks} ${tracks === 1 ? "track" : "tracks"}`,
+  offlineClearAll: "Remove all",
+  offlineClearAllConfirm: (size: string) => `Remove all downloaded playlists (${size})? They stay in your library, just not stored offline.`,
+  offlineCleared: "All downloads removed",
 };
 
 export type Dict = typeof en;

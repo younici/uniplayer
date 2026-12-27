@@ -26,4 +26,4 @@ pub use mappers::{
     map_user, map_user_ref, parse_tag_list,
 };
 pub use provider::{AuthManager, SESSION_TOKEN_KEY, WebSessionProvider};
-pub use stream::{is_preview_url, pick_transcoding, resolve_stream_url};
+pub use stream::{is_preview_url, pick_download_transcoding, pick_transcoding, resolve_stream_url};

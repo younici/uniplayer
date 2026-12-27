@@ -13,35 +13,49 @@ import { useAuth } from "@/state/auth";
 import { copyMine, exportPlaylists, importPlaylists } from "@/lib/playlists";
 import { useImport } from "@/state/import";
 import { useNav } from "@/state/nav";
+import { filterPlaylists, mergePlaylistsWithOffline, useOffline, type PlaylistFilter } from "@/state/offline";
 import { useUi } from "@/state/ui";
 import { useViewState } from "@/state/viewState";
-
-type Filter = "all" | "mine" | "liked" | "albums";
 
 /** Playlists and albums of a user, own and liked, filtered by torn-paper chips. */
 export function PlaylistsView({ userId }: { userId: number | "me" }) {
   const t = useT();
   const q = usePlaylists(userId);
-  const [filter, setFilter] = useViewState<Filter>(`filter:${userId}`, "all");
-  const all = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
-  const shown = useMemo(
-    () => all.filter((p) => (filter === "all" ? true : filter === "mine" ? p.relation === "own" : filter === "liked" ? p.relation === "liked" : p.isAlbum)),
-    [all, filter],
+  const [filter, setFilter] = useViewState<PlaylistFilter>(`filter:${userId}`, "all");
+  const remote = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
+  const offlinePlaylists = useOffline((s) => s.playlists);
+  const byPlaylistId = useOffline((s) => s.byPlaylistId);
+  const all = useMemo(
+    () => (userId === "me" ? mergePlaylistsWithOffline(remote, offlinePlaylists) : remote),
+    [userId, remote, offlinePlaylists],
+  );
+  const shown = useMemo(() => filterPlaylists(all, filter, byPlaylistId), [all, filter, byPlaylistId]);
+  const downloadedCount = useMemo(
+    () => all.filter((p) => byPlaylistId[p.id]?.status === "downloaded").length,
+    [all, byPlaylistId],
   );
 
-  if (q.isPending) return <Loading />;
+  if (q.isPending && !all.length) return <Loading />;
   if (q.isError && !all.length) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
   if (!all.length) return <EmptyState caption={t.emptyPlaylists} />;
-  const filters: [Filter, string][] = [
+  const filters: [PlaylistFilter, string][] = [
     ["all", t.all],
     ["mine", t.mine],
     ["liked", t.liked],
     ["albums", t.albums],
+    ...(userId === "me"
+      ? ([["downloaded", downloadedCount > 0 ? `${t.offlineDownloadedTab} (${downloadedCount})` : t.offlineDownloadedTab]] as [PlaylistFilter, string][])
+      : []),
   ];
   return (
     <>
       <Tabs options={filters} value={filter} onChange={setFilter} className="mb-4" />
-      <PlaylistGrid playlists={shown} hasMore={q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
+      {q.isError && <ErrorState compact error={q.error} onRetry={() => void q.refetch()} />}
+      {filter === "downloaded" && !shown.length ? (
+        <EmptyState caption={t.offlineEmpty} />
+      ) : (
+        <PlaylistGrid playlists={shown} hasMore={filter !== "downloaded" && !!q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
+      )}
       {q.isFetchNextPageError && <ErrorState compact error={q.error} onRetry={() => void q.fetchNextPage()} />}
     </>
   );

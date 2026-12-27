@@ -17,8 +17,8 @@ use uniplayer_social::{CreateRoomRequest, FriendAction, ProfilePatch, PublishThe
 use uniplayer_sync::DirtyKind;
 use uniplayer_types::{
     AppErrorInfo, AppInfo, BgFileType, BgSource, ConnectCommand, ConnectPlayback, ErrorCode,
-    HistoryPlaylistEntry, ImportItem, IpcResult, Look, MessageState, Playlist, QueueSource, RoomOp,
-    SearchKind, SocialTrack, SyncRequest, Track, UpdateStatus, UserIdOrMe, WsSort,
+    HistoryPlaylistEntry, ImportItem, IpcResult, Look, MessageState, Page, Playlist, QueueSource,
+    RoomOp, SearchKind, SocialTrack, SyncRequest, Track, UpdateStatus, UserIdOrMe, WsSort,
 };
 
 use crate::events::channels;
@@ -166,6 +166,8 @@ impl UniPlayerRuntime {
             || channel.starts_with("themes:")
         {
             self.dispatch_library_local(channel, &args).await
+        } else if channel.starts_with("offline:") {
+            self.dispatch_offline(channel, &args).await
         } else if channel.starts_with("sync:") || channel.starts_with("account:") {
             self.dispatch_sync_account(channel, &args).await
         } else if channel.starts_with("social:")
@@ -266,7 +268,13 @@ impl UniPlayerRuntime {
                         .map_err(|e| core_err(e.into()))?;
                     ok_json(pl)
                 } else {
-                    ok_json(self.provider.get_playlist(&id).await.map_err(core_err)?)
+                    match self.provider.get_playlist(&id).await {
+                        Ok(pl) => ok_json(pl),
+                        Err(err) => match self.offline.get_playlist(&id) {
+                            Some(cached) => ok_json(cached),
+                            None => Err(core_err(err)),
+                        },
+                    }
                 }
             }
             "data:playlistCover" => {
@@ -299,19 +307,37 @@ impl UniPlayerRuntime {
                 let id: String = arg(args, 0)?;
                 let cursor = opt_str_arg(args, 1);
                 if is_local_playlist_id(&id) {
-                    ok_json(
-                        self.local_playlists
-                            .get_tracks_page(&id, cursor.as_deref(), self.provider.as_ref())
-                            .await
-                            .map_err(core_err)?,
-                    )
+                    match self
+                        .local_playlists
+                        .get_tracks_page(&id, cursor.as_deref(), self.provider.as_ref())
+                        .await
+                    {
+                        Ok(page) => ok_json(page),
+                        Err(err) => {
+                            if cursor.is_none() {
+                                if let Some(items) = self.offline.get_playlist_tracks(&id) {
+                                    return ok_json(Page { items, next: None });
+                                }
+                            }
+                            Err(core_err(err))
+                        }
+                    }
                 } else {
-                    ok_json(
-                        self.provider
-                            .get_playlist_tracks(&id, cursor.as_deref())
-                            .await
-                            .map_err(core_err)?,
-                    )
+                    match self
+                        .provider
+                        .get_playlist_tracks(&id, cursor.as_deref())
+                        .await
+                    {
+                        Ok(page) => ok_json(page),
+                        Err(err) => {
+                            if cursor.is_none() {
+                                if let Some(items) = self.offline.get_playlist_tracks(&id) {
+                                    return ok_json(Page { items, next: None });
+                                }
+                            }
+                            Err(core_err(err))
+                        }
+                    }
                 }
             }
             "data:user" => {
@@ -367,7 +393,17 @@ impl UniPlayerRuntime {
             }
             "data:tracks" => {
                 let ids: Vec<u64> = arg(args, 0)?;
-                ok_json(self.provider.get_tracks(&ids).await.map_err(core_err)?)
+                match self.provider.get_tracks(&ids).await {
+                    Ok(tracks) => ok_json(tracks),
+                    Err(err) => {
+                        let cached = self.offline.get_cached_tracks(&ids);
+                        if !cached.is_empty() {
+                            ok_json(cached)
+                        } else {
+                            Err(core_err(err))
+                        }
+                    }
+                }
             }
             "data:sourceIds" => {
                 let source: QueueSource = arg(args, 0)?;
@@ -380,6 +416,15 @@ impl UniPlayerRuntime {
                                 .track_ids(playlist_id)
                                 .map_err(|e| core_err(e.into()))?,
                         )
+                    }
+                    QueueSource::Playlist { playlist_id, .. } => {
+                        match self.provider.get_source_ids(&source).await {
+                            Ok(ids) => ok_json(ids),
+                            Err(err) => match self.offline.get_playlist_track_ids(playlist_id) {
+                                Some(ids) => ok_json(ids),
+                                None => Err(core_err(err)),
+                            },
+                        }
                     }
                     _ => ok_json(
                         self.provider
@@ -615,6 +660,9 @@ impl UniPlayerRuntime {
             }
             "data:stream" => {
                 let track_id: u64 = arg(args, 0)?;
+                if let Some(info) = self.offline.track_stream_info(track_id) {
+                    return ok_json(info);
+                }
                 ok_json(
                     self.provider
                         .get_stream_url(track_id)
@@ -736,6 +784,34 @@ impl UniPlayerRuntime {
                 ok_json(look)
             }
 
+            _ => Err(AppErrorInfo::new(
+                ErrorCode::NotFound,
+                format!("unknown channel: {channel}"),
+            )),
+        }
+    }
+
+    async fn dispatch_offline(&self, channel: &str, args: &[Value]) -> Result<Value, AppErrorInfo> {
+        match channel {
+            "offline:list" => ok_json(self.offline_downloads.overview()),
+            "offline:downloadPlaylist" => {
+                let playlist_id: String = arg(args, 0)?;
+                let overview = self
+                    .offline_downloads
+                    .start_playlist(&self.offline_context(), playlist_id)
+                    .await
+                    .map_err(core_err)?;
+                ok_json(overview)
+            }
+            "offline:cancelPlaylist" => {
+                let playlist_id: String = arg(args, 0)?;
+                ok_json(self.offline_downloads.cancel_playlist(&playlist_id))
+            }
+            "offline:removePlaylist" => {
+                let playlist_id: String = arg(args, 0)?;
+                ok_json(self.offline_downloads.remove_playlist(&playlist_id))
+            }
+            "offline:clearAll" => ok_json(self.offline_downloads.clear_all()),
             _ => Err(AppErrorInfo::new(
                 ErrorCode::NotFound,
                 format!("unknown channel: {channel}"),

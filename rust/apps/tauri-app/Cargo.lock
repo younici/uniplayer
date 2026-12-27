@@ -5908,6 +5908,7 @@ dependencies = [
  "uniplayer-core",
  "uniplayer-store",
  "uniplayer-types",
+ "url",
  "walkdir",
 ]
 
@@ -5985,6 +5986,7 @@ name = "uniplayer-runtime"
 version = "4.2.3"
 dependencies = [
  "async-trait",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -6002,6 +6004,7 @@ dependencies = [
  "uniplayer-store",
  "uniplayer-sync",
  "uniplayer-types",
+ "url",
 ]
 
 [[package]]

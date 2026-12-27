@@ -5,11 +5,13 @@
 
 pub mod dispatch;
 pub mod events;
+pub mod offline;
 pub mod runtime;
 mod sync_adapter;
 pub mod updater;
 
 pub use events::{RuntimeEvent, channels as event_channels};
+pub use offline::{OfflineDownloadContext, OfflineDownloadManager};
 pub use runtime::{
     DynProvider, LayeredProvider, RUNTIME_EVENT_CAPACITY, RuntimeConfig, RuntimeDeps,
     UniPlayerRuntime,
@@ -230,6 +232,264 @@ mod tests {
         let reloaded_state = unwrap_ipc(reloaded.invoke("store:get", vec![]).await);
         assert_eq!(reloaded_state["prefs"]["look"]["lite"], false);
         reloaded.shutdown().await;
+        rt.shutdown().await;
+    }
+
+    struct OfflineFailingProvider;
+
+    #[async_trait]
+    impl uniplayer_core::MusicProvider for OfflineFailingProvider {
+        async fn get_me(&self) -> Result<Option<uniplayer_types::User>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_likes(
+            &self,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_playlists(
+            &self,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Playlist>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_playlist(&self, _id: &str) -> Result<uniplayer_types::Playlist, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_playlist_tracks(
+            &self,
+            _id: &str,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user(&self, _id: u64) -> Result<uniplayer_types::User, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_likes(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_tracks(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_feed(
+            &self,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_playlists(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::Playlist>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_followings(
+            &self,
+            _user_id: uniplayer_types::UserIdOrMe,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_types::Page<uniplayer_types::User>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn resolve(&self, _url: &str) -> Result<uniplayer_types::Resolved, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_tracks(&self, _ids: &[u64]) -> Result<Vec<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_source_ids(
+            &self,
+            _source: &uniplayer_types::QueueSource,
+        ) -> Result<Vec<u64>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_track_details(
+            &self,
+            _track_id: u64,
+        ) -> Result<uniplayer_types::TrackDetails, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_alternatives(
+            &self,
+            _track_id: u64,
+            _deep: bool,
+        ) -> Result<Vec<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_related(
+            &self,
+            _track_id: u64,
+        ) -> Result<Vec<uniplayer_types::Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn search(
+            &self,
+            _query: &str,
+            _kind: uniplayer_types::SearchKind,
+            _cursor: Option<&str>,
+        ) -> Result<uniplayer_core::SearchPage, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn search_suggestions(&self, _query: &str) -> Result<Vec<String>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_stream_url(
+            &self,
+            _track_id: u64,
+        ) -> Result<uniplayer_types::StreamInfo, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_waveform(&self, _url: &str) -> Result<Vec<f32>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_liked_ids(&self, _refresh: bool) -> Result<Vec<u64>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn like(&self, _track_id: u64) -> Result<(), CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn unlike(&self, _track_id: u64) -> Result<(), CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_ipc_channels_and_provider_fallbacks() {
+        let dir = tempdir().unwrap();
+        let host = Arc::new(TestHost::new(
+            dir.path(),
+            PlatformKind::MacOs,
+            WebViewEngine::WkWebView,
+        ));
+        let vault = Arc::new(MemoryVault::new());
+        let http = Arc::new(HttpClientFactory::new(None));
+        let auth = Arc::new(AuthManager::new(vault.clone()));
+        let rt = UniPlayerRuntime::new(RuntimeDeps {
+            host,
+            audio: Arc::new(NoopAudioBackend::new()),
+            vault,
+            updater: Arc::new(NoopUpdaterHost::new()),
+            http,
+            auth,
+            base_provider: Arc::new(OfflineFailingProvider),
+            web_provider: None,
+            alternatives: None,
+            config: RuntimeConfig::default(),
+        });
+
+        let mut events = rt.subscribe();
+        let initial: uniplayer_types::OfflineOverview =
+            serde_json::from_value(unwrap_ipc(rt.invoke("offline:list", vec![]).await)).unwrap();
+        assert_eq!(initial, uniplayer_types::OfflineOverview::default());
+
+        let user = uniplayer_types::UserRef {
+            id: 1,
+            username: "Artist".into(),
+            permalink_url: "https://soundcloud.com/artist".into(),
+        };
+        let track = uniplayer_types::Track {
+            id: 4242,
+            title: "Cached Track".into(),
+            artist: "Artist".into(),
+            user: user.clone(),
+            duration_ms: 120_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: "https://soundcloud.com/artist/cached-track".into(),
+            playability: uniplayer_types::Playability::Ok,
+            genre: None,
+            tags: None,
+            plays: None,
+            likes: None,
+        };
+        let playlist = uniplayer_types::Playlist {
+            id: "777".into(),
+            title: "Offline Set".into(),
+            user,
+            artwork_url: None,
+            track_count: 1,
+            duration_ms: 120_000,
+            permalink_url: "https://soundcloud.com/artist/sets/offline-set".into(),
+            is_album: false,
+            relation: None,
+            release_date: None,
+            genre: None,
+        };
+
+        let _ = rt
+            .offline
+            .upsert_playlist_start(playlist.clone(), vec![track.clone()]);
+        std::fs::write(rt.offline.tracks_dir().join("4242.mp3"), b"mp3-bytes").unwrap();
+        rt.offline
+            .record_track_downloaded(4242, "4242.mp3".into(), "audio/mpeg".into(), 9);
+        rt.offline.update_playlist_progress(
+            "777",
+            uniplayer_types::OfflinePlaylistState::Downloaded,
+            1,
+            0,
+        );
+
+        let stream: uniplayer_types::StreamInfo = serde_json::from_value(unwrap_ipc(
+            rt.invoke("data:stream", vec![json!(4242)]).await,
+        ))
+        .unwrap();
+        assert_eq!(
+            stream.protocol,
+            uniplayer_types::StreamProtocol::Progressive
+        );
+        assert!(stream.url.starts_with("file://"));
+
+        let pl_val = unwrap_ipc(rt.invoke("data:playlist", vec![json!("777")]).await);
+        assert_eq!(pl_val["title"], "Offline Set");
+
+        let page_val = unwrap_ipc(
+            rt.invoke(
+                "data:playlistTracks",
+                vec![json!("777"), serde_json::Value::Null],
+            )
+            .await,
+        );
+        assert_eq!(page_val["items"][0]["id"], 4242);
+        assert!(page_val["next"].is_null());
+
+        let ids_val = unwrap_ipc(
+            rt.invoke(
+                "data:sourceIds",
+                vec![json!({ "kind": "playlist", "playlistId": "777", "cursor": null })],
+            )
+            .await,
+        );
+        assert_eq!(ids_val, json!([4242]));
+
+        let tracks_val = unwrap_ipc(rt.invoke("data:tracks", vec![json!([4242])]).await);
+        assert_eq!(tracks_val[0]["title"], "Cached Track");
+
+        let after_remove: uniplayer_types::OfflineOverview = serde_json::from_value(unwrap_ipc(
+            rt.invoke("offline:removePlaylist", vec![json!("777")])
+                .await,
+        ))
+        .unwrap();
+        assert!(after_remove.playlists.is_empty());
+        assert!(after_remove.track_ids.is_empty());
+
+        let ev = events.try_recv().unwrap();
+        assert_eq!(ev.channel, event_channels::OFFLINE_CHANGED);
+
+        let cleared: uniplayer_types::OfflineOverview =
+            serde_json::from_value(unwrap_ipc(rt.invoke("offline:clearAll", vec![]).await))
+                .unwrap();
+        assert_eq!(cleared, uniplayer_types::OfflineOverview::default());
+
         rt.shutdown().await;
     }
 }

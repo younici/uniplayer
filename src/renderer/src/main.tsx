@@ -26,6 +26,7 @@ import { initCoverTint } from "@/lib/cover-tint";
 import { initLook } from "@/lib/look";
 import { initSocial } from "@/state/social";
 import { initLikes } from "@/state/likes";
+import { initOffline, useOffline } from "@/state/offline";
 import { initVolume, player, roomPlayer, usePlayer } from "@/state/player";
 import { useNav } from "@/state/nav";
 import { useUi } from "@/state/ui";
@@ -61,9 +62,10 @@ async function boot() {
   initSocial();
   void useAuth.getState().init();
   initLikes();
+  initOffline();
 
   // development (or a profiling run from the sources): the stores, for driving the page from DevTools (window.__sc)
-  if (import.meta.env.DEV || location.search === "?sc-debug") Object.assign(window, { __sc: { player, usePlayer, useNav, useUi, useSettings, useSocial, queryClient, call, useRoom, roomPlayer } });
+  if (import.meta.env.DEV || location.search === "?sc-debug") Object.assign(window, { __sc: { player, usePlayer, useNav, useUi, useSettings, useSocial, useOffline, queryClient, call, useRoom, roomPlayer } });
 
   createRoot(document.getElementById("root")!).render(
     <StrictMode>

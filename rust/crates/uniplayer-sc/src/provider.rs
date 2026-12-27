@@ -29,7 +29,7 @@ use crate::mappers::{
     RawCollection, RawPlaylist, RawTrack, RawTranscoding, RawUser, collection, map_playlist,
     map_track, map_track_details, map_user,
 };
-use crate::stream::{pick_transcoding, resolve_stream_url};
+use crate::stream::{pick_download_transcoding, pick_transcoding, resolve_stream_url};
 
 const PAGE_SIZE: usize = 50;
 const TRACK_META_LIMIT: usize = 4_000;
@@ -469,6 +469,54 @@ impl WebSessionProvider {
         meta.get(&track_id)
             .map(|m| (m.transcodings.clone(), m.auth.clone()))
             .ok_or_else(|| CoreError::Unavailable("track has no streams".to_string()))
+    }
+
+    /// Resolves a seek-friendly stream URL for offline playlist downloading, preferring
+    /// progressive MP3 over HLS.
+    pub async fn get_download_stream_url(&self, track_id: u64) -> Result<StreamInfo, CoreError> {
+        self.resolve_track_stream(track_id, pick_download_transcoding)
+            .await
+    }
+
+    async fn resolve_track_stream(
+        &self,
+        track_id: u64,
+        picker: fn(&[RawTranscoding], StreamQuality) -> Option<&RawTranscoding>,
+    ) -> Result<StreamInfo, CoreError> {
+        let cached = self
+            .stream_meta
+            .lock()
+            .await
+            .get(&track_id)
+            .map(|m| (m.transcodings.clone(), m.auth.clone()));
+        let mut meta = match cached {
+            Some(m) => m,
+            None => self.fresh_stream_meta(track_id).await?,
+        };
+        let quality = *read_unpoison(&self.stream_quality);
+
+        for attempt in 0..2 {
+            let transcoding = picker(&meta.0, quality).ok_or_else(|| {
+                CoreError::Unavailable("no stream this player can decode (DRM)".to_string())
+            })?;
+            match resolve_stream_url(&self.http, transcoding, &meta.1).await {
+                Ok(info) => return Ok(info),
+                Err(err)
+                    if attempt == 0
+                        && matches!(
+                            err,
+                            CoreError::Unauthorized(_)
+                                | CoreError::Unavailable(_)
+                                | CoreError::NotFound(_)
+                        ) =>
+                {
+                    meta = self.fresh_stream_meta(track_id).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(CoreError::Unavailable("no stream URL resolved".to_string()))
     }
 
     async fn fetch_waveform_f64(&self, url: &str) -> Result<Vec<f64>, CoreError> {
@@ -1242,40 +1290,7 @@ impl MusicProvider for WebSessionProvider {
     }
 
     async fn get_stream_url(&self, track_id: u64) -> Result<StreamInfo, CoreError> {
-        let cached = self
-            .stream_meta
-            .lock()
-            .await
-            .get(&track_id)
-            .map(|m| (m.transcodings.clone(), m.auth.clone()));
-        let mut meta = match cached {
-            Some(m) => m,
-            None => self.fresh_stream_meta(track_id).await?,
-        };
-        let quality = *read_unpoison(&self.stream_quality);
-
-        for attempt in 0..2 {
-            let transcoding = pick_transcoding(&meta.0, quality).ok_or_else(|| {
-                CoreError::Unavailable("no stream this player can decode (DRM)".to_string())
-            })?;
-            match resolve_stream_url(&self.http, transcoding, &meta.1).await {
-                Ok(info) => return Ok(info),
-                Err(err)
-                    if attempt == 0
-                        && matches!(
-                            err,
-                            CoreError::Unauthorized(_)
-                                | CoreError::Unavailable(_)
-                                | CoreError::NotFound(_)
-                        ) =>
-                {
-                    meta = self.fresh_stream_meta(track_id).await?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        Err(CoreError::Unavailable("no stream URL resolved".to_string()))
+        self.resolve_track_stream(track_id, pick_transcoding).await
     }
 
     async fn get_waveform(&self, url: &str) -> Result<Vec<f32>, CoreError> {

@@ -13,7 +13,7 @@ use uniplayer_core::{AudioBackend, CoreError, MusicProvider, PlatformHost, Searc
 use uniplayer_import::ImportServiceClient;
 use uniplayer_library::{
     LocalFollowsStore, LocalHistoryStore, LocalLikesStore, LocalPlaylistsStore, LocalThemesStore,
-    LocalTracksStore, WithLocalLikes, WithLocalTracks,
+    LocalTracksStore, OfflineStore, WithLocalLikes, WithLocalTracks,
 };
 use uniplayer_lyrics::{LyricsService, LyricsServiceConfig, LyricsSyncManager};
 use uniplayer_net::HttpClientFactory;
@@ -28,6 +28,7 @@ use uniplayer_types::{
 };
 
 use crate::events::{RuntimeEvent, channels};
+use crate::offline::{OfflineDownloadContext, OfflineDownloadManager};
 use crate::sync_adapter::RuntimeSyncStore;
 use crate::updater::UpdaterHost;
 
@@ -263,6 +264,10 @@ pub struct UniPlayerRuntime {
     pub local_themes: Arc<LocalThemesStore>,
     /// Cached followed artists store (`follows.json`).
     pub local_follows: Arc<LocalFollowsStore>,
+    /// Persistent offline playlist & track cache (`offline/`).
+    pub offline: Arc<OfflineStore>,
+    /// Background offline playlist download manager.
+    pub offline_downloads: Arc<OfflineDownloadManager>,
     /// Multi-source lyrics service.
     pub lyrics: Arc<LyricsService>,
     /// Optional desktop Whisper lyrics auto-sync manager.
@@ -369,6 +374,7 @@ impl UniPlayerRuntime {
         let local_history = Arc::new(LocalHistoryStore::new(data_dir.join("history.json")));
         let local_themes = Arc::new(LocalThemesStore::new(data_dir.join("local-themes.json")));
         let local_follows = Arc::new(LocalFollowsStore::new(data_dir.join("follows.json")));
+        let offline = Arc::new(OfflineStore::open(data_dir.join("offline")));
 
         let with_tracks =
             WithLocalTracks::new(DynProvider(deps.base_provider), (*local_tracks).clone());
@@ -414,6 +420,10 @@ impl UniPlayerRuntime {
         let connect = Arc::new(ConnectManager::new(Arc::clone(&social)));
 
         let (events_tx, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
+        let offline_downloads = Arc::new(OfflineDownloadManager::new(
+            Arc::clone(&offline),
+            events_tx.clone(),
+        ));
         let cached_social_secret = Arc::new(RwLock::new(None));
         let sync_store = Arc::new(RuntimeSyncStore {
             likes: (*local_likes).clone(),
@@ -457,6 +467,8 @@ impl UniPlayerRuntime {
             local_history,
             local_themes,
             local_follows,
+            offline,
+            offline_downloads,
             lyrics,
             lyrics_sync,
             import,
@@ -669,8 +681,9 @@ impl UniPlayerRuntime {
     }
 
     /// Gracefully shuts down SSE streams (`RoomManager`, `ConnectManager`), aborts event bridge
-    /// tasks, and synchronously flushes all `JsonFile` stores.
+    /// tasks, cancels active offline downloads, and synchronously flushes all `JsonFile` stores.
     pub async fn shutdown(&self) {
+        self.offline_downloads.shutdown().await;
         self.rooms.shutdown().await;
         self.connect.shutdown().await;
         let mut tasks = self.bridge_tasks.lock().await;
@@ -678,6 +691,16 @@ impl UniPlayerRuntime {
             handle.abort();
         }
         self.flush_stores_sync();
+    }
+
+    pub(crate) fn offline_context(&self) -> OfflineDownloadContext {
+        OfflineDownloadContext {
+            provider: Arc::clone(&self.provider),
+            web_provider: self.web_provider.clone(),
+            local_playlists: Arc::clone(&self.local_playlists),
+            settings: Arc::clone(&self.settings),
+            http: Arc::clone(&self.http),
+        }
     }
 
     fn flush_stores_sync(&self) {
@@ -688,6 +711,7 @@ impl UniPlayerRuntime {
         self.local_history.flush();
         self.local_themes.flush();
         self.local_follows.flush();
+        self.offline.flush();
         self.lyrics.flush();
         self.lyrics_sync.flush();
         if let Some(ref alts) = self.alternatives {

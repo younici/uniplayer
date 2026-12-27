@@ -422,3 +422,72 @@ fn empty_string_enum_variants_and_quality_pref() {
         json!("bottom-right")
     );
 }
+
+#[test]
+fn offline_types_wire_format() {
+    let playlist = Playlist {
+        id: "98765".to_string(),
+        title: "Offline Mix".to_string(),
+        user: sample_user_ref(),
+        artwork_url: None,
+        track_count: 10,
+        duration_ms: 1_850_000,
+        permalink_url: "https://soundcloud.com/artist/sets/offline-mix".to_string(),
+        is_album: false,
+        relation: Some(PlaylistRelation::Liked),
+        release_date: None,
+        genre: None,
+    };
+    let status = OfflinePlaylistStatus {
+        playlist_id: "98765".to_string(),
+        playlist,
+        status: OfflinePlaylistState::Downloading,
+        completed: 4,
+        total: 10,
+        failed: 1,
+        bytes: 12_345_678,
+        downloaded_at: 1_700_000_000_000,
+        active_track_id: Some(1001),
+    };
+    let overview = OfflineOverview {
+        playlists: vec![status],
+        track_ids: vec![1001, 1002],
+        active_track_ids: vec![1001],
+        total_bytes: 12_345_678,
+        track_count: 2,
+    };
+
+    let val = serde_json::to_value(&overview).unwrap();
+    let obj = val.as_object().unwrap();
+    assert!(obj.contains_key("playlists"));
+    assert!(obj.contains_key("trackIds"));
+    assert!(obj.contains_key("activeTrackIds"));
+    assert!(obj.contains_key("totalBytes"));
+    assert!(obj.contains_key("trackCount"));
+    assert_eq!(val["trackIds"], json!([1001, 1002]));
+    assert_eq!(val["activeTrackIds"], json!([1001]));
+    assert_eq!(val["totalBytes"], 12_345_678);
+    assert_eq!(val["trackCount"], 2);
+
+    let pl_obj = val["playlists"][0].as_object().unwrap();
+    assert!(pl_obj.contains_key("playlistId"));
+    assert!(pl_obj.contains_key("downloadedAt"));
+    assert!(pl_obj.contains_key("activeTrackId"));
+    assert_eq!(pl_obj["playlistId"], "98765");
+    assert_eq!(pl_obj["status"], "downloading");
+    assert_eq!(pl_obj["downloadedAt"], 1_700_000_000_000_u64);
+    assert_eq!(pl_obj["activeTrackId"], 1001);
+
+    for (state, wire) in [
+        (OfflinePlaylistState::Queued, "queued"),
+        (OfflinePlaylistState::Downloading, "downloading"),
+        (OfflinePlaylistState::Downloaded, "downloaded"),
+        (OfflinePlaylistState::Partial, "partial"),
+        (OfflinePlaylistState::Failed, "failed"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(wire));
+    }
+
+    let roundtrip: OfflineOverview = serde_json::from_value(val).unwrap();
+    assert_eq!(roundtrip, overview);
+}

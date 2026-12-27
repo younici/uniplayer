@@ -6,6 +6,7 @@
 pub mod connect;
 pub mod error;
 pub mod lyrics;
+pub mod offline;
 pub mod prefs;
 pub mod social;
 pub mod sync;
@@ -19,6 +20,7 @@ pub use lyrics::{
     LyricsSuggestionState, LyricsSyncModelName, LyricsSyncModelState, LyricsSyncStatus,
     SteamWallpaper, SteamWallpaperReason, SyncRequest, SyncResult, SyncedLine,
 };
+pub use offline::{OfflineOverview, OfflinePlaylistState, OfflinePlaylistStatus};
 pub use prefs::{
     AppInfo, AuthMode, AuthStatus, AutopilotRejected, BackgroundKind, BgFileType, BgSource,
     BlockedArtist, Design, EQ_BANDS, EqSettings, HotkeyAction, Hotkeys, Language, LocalTheme, Look,

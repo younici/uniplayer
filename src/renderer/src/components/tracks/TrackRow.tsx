@@ -5,9 +5,11 @@ import { useT } from "@/i18n";
 import { duration } from "@/lib/format";
 import { call } from "@/lib/sky";
 import { useNav } from "@/state/nav";
+import { useOffline } from "@/state/offline";
 import { player, useSubs } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
+import { OfflineBadge } from "../playlists/OfflineDownloadButton";
 import Icon from "../ui/Icon";
 
 export const ROW_HEIGHT = 56;
@@ -29,6 +31,8 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
   const t = useT();
   const go = useNav((s) => s.go);
   const openMenu = useUi((s) => s.openMenu);
+  const offlineDone = useOffline((s) => s.trackIds.has(track.id));
+  const offlineBusy = useOffline((s) => s.activeTrackIds.has(track.id));
   // a protected track plays through another upload when substitution is on (and one exists)
   const subOn = useSettings((s) => track.playability !== "ok" && s.prefs.substitute && !s.prefs.noSubstitute.includes(track.id));
   const sub = useSubs((s) => (track.playability === "ok" ? undefined : s.byTrack[track.id]));
@@ -123,7 +127,18 @@ function TrackRow({ track, index, current, playing, onPlay }: Props) {
         >
           {track.title}
         </button>
-        <div className="flex min-w-0 items-center gap-2 text-sm text-muted">
+        <div className="flex min-w-0 items-center gap-1.5 text-sm text-muted">
+          {offlineDone ? (
+            <span className="inline-flex shrink-0 items-center" title={t.offlineTrackHint} aria-label={t.offlineTrackHint}>
+              <OfflineBadge size={14} />
+            </span>
+          ) : offlineBusy ? (
+            <span
+              className="inline-block h-3.5 w-3.5 shrink-0 animate-pulse rounded-full border-[1.75px] border-[var(--accent)] border-t-transparent"
+              title={t.offlineTrackDownloading}
+              aria-label={t.offlineTrackDownloading}
+            />
+          ) : null}
           <button
             type="button"
             className="truncate rounded-sm hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2"

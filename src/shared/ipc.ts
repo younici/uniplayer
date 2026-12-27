@@ -1,6 +1,6 @@
 import type { SearchKind } from "./provider";
 import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
-import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, NormalizeLevel, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
+import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, NormalizeLevel, OfflineOverview, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
  * The one contract between main and renderer. main registers a handler for every InvokeMap channel, preload exposes
@@ -555,6 +555,12 @@ export interface InvokeMap {
   "connect:push": (playback: ConnectPlayback, claim?: boolean) => void;
   "connect:command": (cmd: ConnectCommand, targetDevice?: number) => void;
   "connect:transfer": (targetDevice?: number, playback?: ConnectPlayback | null) => void;
+  /** offline playlist downloading and local track cache */
+  "offline:list": () => OfflineOverview;
+  "offline:downloadPlaylist": (playlistId: string) => OfflineOverview;
+  "offline:cancelPlaylist": (playlistId: string) => OfflineOverview;
+  "offline:removePlaylist": (playlistId: string) => OfflineOverview;
+  "offline:clearAll": () => OfflineOverview;
 }
 
 export interface EventMap {
@@ -582,6 +588,7 @@ export interface EventMap {
   "history:changed": ListeningHistory;
   "connect:state": ConnectState;
   "connect:command": ConnectCommand;
+  "offline:changed": OfflineOverview;
 }
 
 export type InvokeChannel = keyof InvokeMap;
@@ -754,8 +761,13 @@ export const INVOKE_CHANNELS = [
   "connect:push",
   "connect:command",
   "connect:transfer",
+  "offline:list",
+  "offline:downloadPlaylist",
+  "offline:cancelPlaylist",
+  "offline:removePlaylist",
+  "offline:clearAll",
 ] as const satisfies readonly InvokeChannel[];
-export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed", "history:changed", "connect:state", "connect:command"] as const satisfies readonly (keyof EventMap)[];
+export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed", "history:changed", "connect:state", "connect:command", "offline:changed"] as const satisfies readonly (keyof EventMap)[];
 
 type MissingInvoke = Exclude<InvokeChannel, (typeof INVOKE_CHANNELS)[number]>;
 type MissingEvent = Exclude<keyof EventMap, (typeof EVENT_CHANNELS)[number]>;

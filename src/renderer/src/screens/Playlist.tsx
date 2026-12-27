@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { artwork, type QueueSource } from "@shared/types";
 import { usePlaylist, usePlaylistTracks } from "@/api/queries";
 import PlaylistEditor from "@/components/playlists/PlaylistEditor";
+import OfflineDownloadButton, { OfflineBadge } from "@/components/playlists/OfflineDownloadButton";
 import ListFilter, { useListFilter } from "@/components/tracks/ListFilter";
 import TrackList from "@/components/tracks/TrackList";
 import { MarkerButton, PaperButton } from "@/components/ui/Buttons";
@@ -20,6 +21,7 @@ import { useSettings } from "@/state/settings";
 import { player, usePlayer } from "@/state/player";
 import { room, useRoom } from "@/state/room";
 import { useSocial } from "@/state/social";
+import { formatBytes, useOffline } from "@/state/offline";
 
 export default function Playlist({ id }: { id: string }) {
   const t = useT();
@@ -30,7 +32,8 @@ export default function Playlist({ id }: { id: string }) {
   const cursor = q.data?.pages[q.data.pages.length - 1]?.next ?? null;
   const source = useMemo<QueueSource>(() => ({ kind: "playlist", playlistId: id, cursor }), [id, cursor]);
   const f = useListFilter(`playlist:${id}`, tracks, source, { hasMore: !!q.hasNextPage, loadingMore: q.isFetchingNextPage, loadMore: () => void q.fetchNextPage() });
-  const p = meta.data;
+  const offlineEntry = useOffline((s) => s.byPlaylistId[id]);
+  const p = meta.data ?? offlineEntry?.playlist;
   const pinned = useSettings((s) => s.pinnedPlaylists.some((x) => x.id === id));
   const firstPlayable = Math.max(0, f.tracks.findIndex((x) => x.playability === "ok" || x.playability === "preview"));
   const toast = useUi((s) => s.showToast);
@@ -135,6 +138,15 @@ export default function Playlist({ id }: { id: string }) {
                     <span>{duration(p.durationMs)}</span>
                   </>
                 )}
+                {offlineEntry?.status === "downloaded" && offlineEntry.bytes > 0 && (
+                  <>
+                    <span>·</span>
+                    <span className="inline-flex items-center gap-1.5 text-text/90" title={t.offlineDownloaded}>
+                      <OfflineBadge size={14} />
+                      <span>{formatBytes(offlineEntry.bytes)}</span>
+                    </span>
+                  </>
+                )}
               </div>
             )}
             <div className="mt-4 flex flex-wrap gap-2 sm:gap-3">
@@ -154,6 +166,7 @@ export default function Playlist({ id }: { id: string }) {
                   {pinned ? t.unpin : t.pin}
                 </PaperButton>
               )}
+              {p && <OfflineDownloadButton playlist={p} trackCount={p.trackCount || tracks.length} />}
               {own && !editing && (
                 <PaperButton disabled={busy} onClick={() => setEditing(true)}>
                   <Icon name="brush" size={16} /> {t.editPlaylist}

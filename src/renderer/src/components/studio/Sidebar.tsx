@@ -9,10 +9,12 @@ import { useModRoles } from "@/lib/moderation";
 import { useLikes } from "@/state/likes";
 import { useLyricsQueue } from "../settings/LyricsReview";
 import { useNav, type Route, type Section } from "@/state/nav";
+import { useOffline } from "@/state/offline";
 import { usePlayer } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { unreadTotal, useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
+import { OfflineBadge } from "../playlists/OfflineDownloadButton";
 import PlaylistCover from "../playlists/PlaylistCover";
 import Icon, { type IconName } from "../ui/Icon";
 
@@ -69,6 +71,7 @@ function Pinned() {
   const go = useNav((s) => s.go);
   const playlists = useSettings((s) => s.pinnedPlaylists);
   const profiles = useSettings((s) => s.savedProfiles);
+  const byPlaylistId = useOffline((s) => s.byPlaylistId);
   const source = usePlayer((s) => s.source);
   const paused = usePlayer((s) => s.status !== "playing");
 
@@ -78,6 +81,7 @@ function Pinned() {
       {playlists.map((p) => {
         const on = route.name === "playlist" && route.id === p.id;
         const playing = source.kind === "playlist" && source.playlistId === p.id;
+        const downloaded = byPlaylistId[p.id]?.status === "downloaded";
         return (
           <div key={p.id} className="group relative">
             <button type="button" onClick={() => go({ name: "playlist", id: p.id })} className={`s-pin ${on ? "on" : ""}`}>
@@ -86,7 +90,14 @@ function Pinned() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="t block">{p.title}</span>
-                <span className="s block">{t.playlistCount(p.trackCount)}</span>
+                <span className="s flex items-center gap-1.5">
+                  {downloaded && (
+                    <span className="inline-flex shrink-0 items-center" title={t.offlineDownloaded} aria-label={t.offlineDownloaded}>
+                      <OfflineBadge size={13} />
+                    </span>
+                  )}
+                  <span className="truncate">{t.playlistCount(p.trackCount)}</span>
+                </span>
               </span>
               {playing && <Playing paused={paused} />}
             </button>
