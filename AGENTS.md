@@ -8,9 +8,6 @@ These are the project's working rules. They apply to people and AI agents alike 
 
 - **The core stays free.** Playback, likes, playlists, lyrics, friends, rooms, sync and accounts never go behind a
   payment or ads.
-- **Nothing is pushed, released or deployed without the owner's explicit OK.** That covers pushing a branch,
-  creating a GitHub release, and touching the live server. Committing locally and opening a pull request from a fork
-  are fine.
 - **Never test against the live server** (`api.uniplayer.org`, `*.sslip.io`): real people use it. Run your own copy
   (below). Security findings are reported privately, see [SECURITY.md](SECURITY.md).
 - **No secrets in the repository.** The following files exist only on build machines and are git-ignored:
