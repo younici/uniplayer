@@ -16,11 +16,12 @@ You will get an answer within a few days. Please keep the details private until 
 
 ## Scope
 
-- **In scope:** the desktop app in this repository and its server code (`server/`).
+- **In scope:** the desktop and Android client in this repository (`rust/`, `src/`) and the server code (`server/`).
 - **Out of scope:** SoundCloud itself and other third-party services.
 
 You are welcome to test your own copy of the server; `server/README.md` shows how to run it locally.
-Please **do not test the live server** (`*.sslip.io`): real people use it. The following are forbidden there:
+Please **do not test the live server** (`api.uniplayer.org`, `*.sslip.io`): real people use it. The following are
+forbidden there:
 
 - load or denial-of-service tests;
 - guessing passwords or keys;
@@ -30,7 +31,8 @@ If you come across someone else's data by accident, please stop, do not keep it,
 
 ## Supported versions
 
-Only the latest release gets fixes. The app updates itself: Settings → App → Updates.
+Only the latest release gets fixes. Desktop builds support signed one-click updates in **Settings → App → Updates**;
+Android builds update via the latest signed APK from GitHub Releases.
 
 ---
 
@@ -38,6 +40,7 @@ Only the latest release gets fixes. The app updates itself: Settings → App →
 
 Нашли уязвимость — не пишите в публичные issues. Сообщите лично: вкладка **Security** → **Report a vulnerability**.
 
+- В зоне ответственности: десктопный и Android-клиент (`rust/`, `src/`) и код сервера (`server/`).
 - Свою копию сервера проверять можно, `server/README.md` объясняет, как её поднять.
-- Боевой сервер не трогайте: без нагрузочных тестов, без подбора паролей и ключей, без чужих данных.
+- Боевой сервер (`api.uniplayer.org`, `*.sslip.io`) не трогайте: без нагрузочных тестов, без подбора паролей и ключей, без чужих данных.
 - Исправления выходят только в последней версии.

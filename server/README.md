@@ -49,9 +49,10 @@ curl https://<domain>/v1/health         # {"ok":true}
 
 ## Hooking up the app
 
-At build time, next to `package.json` (both files are in `.gitignore`):
+At build time, next to `package.json` (both files are in `.gitignore`, read by `rust/apps/tauri-app/build.rs`):
 
-- `server.local.json` (`{ "api": "https://<domain>" }`): turns on Inbox, Send to friends, the Workshop and the counter.
+- `server.local.json` (`{ "api": "https://<domain>" }`): turns on Inbox, Send to friends, the Workshop, Rooms, Connect,
+  Sync and the counter. In debug builds you can also override this at runtime with `SC_API=http://127.0.0.1:8099`.
 - `proxy.local.json` (`{ "host": "<domain>", "port": 443, "username": "<SCP_USER>", "password": "<SCP_PASS>", "secret": "<SCP_SECRET_HOST>" }`): the built-in proxy.
 
 ## Day to day

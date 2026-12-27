@@ -1,44 +1,46 @@
-# UniPlayer v4 Rust Rewrite — Architectural Decisions (`DECISIONS.md`)
+# UniPlayer v4 Rust Architecture — Decisions (`DECISIONS.md`)
 
-These decisions are approved by the owner for branch `rust-v4` and govern every crate, subagent, and `rust-anything` port.
+These architectural decisions govern UniPlayer v4 (`main` / `rust-v4`, with legacy Electron v3.x archived under `old/`).
 
 ## 1. Core Isolation (Non-Negotiable)
-- `uniplayer-core` (and every crate under `rust/crates/`) **MUST NEVER depend on `tauri`**.
-- `apps/tauri-app` is strictly a thin IPC/window/mobile shell adapter over `uniplayer-core`.
-- This guarantees that native Kotlin/Jetpack Compose (Android) or SwiftUI (iOS) can later bind directly to `uniplayer-core` via UniFFI without touching core logic.
-- CI enforces this invariant via `cargo tree -p uniplayer-core`.
+- `uniplayer-core` and every crate under `rust/crates/` **MUST NEVER depend on `tauri`**.
+- `rust/apps/tauri-app` is strictly a thin IPC/window/mobile shell adapter over `uniplayer-core` and `uniplayer-runtime`.
+- This guarantees that native Kotlin/Jetpack Compose (Android) or SwiftUI (iOS) can bind directly to `uniplayer-core` via UniFFI without touching core logic.
+- CI enforces this invariant via `cargo tree` in `.github/workflows/rust-v4-check.yml`.
 
 ## 2. Target Platforms
-- **Phase 1 MVP & Phase 2 targets:**
-  - Windows: `x86_64-pc-windows-msvc`
-  - macOS: `aarch64-apple-darwin`, `x86_64-apple-darwin`
-  - Linux: `x86_64-unknown-linux-gnu.2.31` (via `cargo-zigbuild`, avoiding glibc 2.39 crashes on older distros)
-  - Android: `aarch64-linux-android`, `armv7-linux-androideabi` (via `cargo-ndk` / Tauri v2 Android)
+- **Supported targets:**
+  - Windows: `x86_64-pc-windows-msvc` (NSIS `.exe` + `.msi`, signed updater)
+  - macOS: `aarch64-apple-darwin` (Apple Silicon `.dmg` + `.app.tar.gz`, signed updater; `x86_64-apple-darwin` supported by the codebase)
+  - Linux: `x86_64-unknown-linux-gnu` (`.AppImage` + `.deb`, signed updater on AppImage)
+  - Android: `aarch64-linux-android` (signed release APK via Tauri v2 Android + `zipalign` / `apksigner`)
 - **Future target (no core changes required):**
-  - iOS: `aarch64-apple-ios` (thin Swift plugin for `AVPlayer`, `AVAudioSession`, `MPNowPlayingInfoCenter`, Keychain)
+  - iOS: `aarch64-apple-ios` (thin Swift plugin for `AVPlayer`, `AVAudioSession`, `MPNowPlayingInfoCenter`, Keychain); native Swift community client currently lives at `younici/uniplayer-ios`.
 
 ## 3. Audio Backend Strategy (`trait AudioBackend`)
-- **Android:** Native **AndroidX Media3 / ExoPlayer** inside `MediaSessionService` (`FOREGROUND_SERVICE_MEDIA_PLAYBACK`), controlled from Rust via the Tauri Android plugin. Handles HLS, progressive streams, seek, AudioFocus, Bluetooth/headset controls, lockscreen notification, and screen-off playback reliably without custom Oboe/HLS code.
-- **Desktop:** Native Rust `symphonia` + `cpal` + HLS M3U8 + dual-deck crossfade + 10-band `biquad` EQ + lock-free `rustfft`.
-- **iOS (later):** Native `AVPlayer` behind the exact same `trait AudioBackend`.
+- **Desktop (`desktop-audio`):** Native Rust `symphonia` + `cpal` + HLS M3U8 + dual-deck crossfade + 10-band `biquad` EQ + Spotify-style loudness normalization (`quiet` / `normal` / `loud`) + lock-free `rustfft`.
+- **Android (`ExternalAudioBackend`):** Native **AndroidX Media3 / ExoPlayer** inside `MediaSessionService` (`FOREGROUND_SERVICE_MEDIA_PLAYBACK`), controlled from Rust via `rust/apps/tauri-app/src/android_bridge.rs` and `rust/plugins/android-media`. Handles HLS, progressive streams, seek, AudioFocus, Bluetooth/headset controls, lockscreen notification, screen-off playback, native 10-band `android.media.audiofx.Equalizer`, and `LoudnessEnhancer`.
+- **iOS (later):** Native `AVPlayer` behind the same `trait AudioBackend`.
 
-## 4. Selective `rust-anything` Policy (`--end-state scaffold` -> `app_lift`)
-Only the **7 high-complexity algorithmic/protocol units** run through the full `rust-anything` differential pipeline (`bridge --end-state scaffold --allocator rusty_alloc` -> `record` -> `diff` -> `fuzz`/`mutate` -> `gate` -> `app_wire` -> `app_lift`):
-1. `sc-match` (`src/main/soundcloud/match.ts`) — MVP Wave 1
-2. `autopilot` (`src/renderer/src/lib/autopilot.ts`) — MVP Wave 1
-3. `smart-shuffle` (`src/renderer/src/lib/smart-shuffle.ts`) — MVP Wave 1
-4. `sync-crypto` (`src/main/sync/crypto.ts` + `argon2.ts`) — Phase 2 Wave 4
-5. `sync-merge` (`src/main/sync/merge.ts`) — Phase 2 Wave 4
-6. `ttml` (`src/main/ttml.ts`) — Phase 2 Wave 6
-7. `lyrics-timing` (`src/main/lyrics-sync/timing.ts` + `logProb`) — Phase 2 Wave 7 (desktop-only)
+## 4. Feature Flags, Mobile Shell & WebView Performance
+- **Whisper ONNX (`ort`)** is strictly gated behind Cargo feature `desktop-whisper` (default **off**; never compiled into Android builds) and exposed to desktop users under **Settings → AI voice-to-text**.
+- **Android safe-area & WebView behavior:**
+  - `UniPlayerMediaPlugin.kt` measures real screen overlap using `WindowInsetsCompat` (`getLocationInWindow`) and injects `--safe-top/right/bottom/left` CSS variables so mobile screens avoid notch/navigation-bar overlap without double-padding.
+  - `src/renderer/src/lib/activity.ts` does not depend on desktop `win:activity` or `document.hasFocus()` on Android WebView, keeping playback timeline and animations active when the app is visible.
+  - `QualityGovernor` (`src/renderer/src/lib/quality.ts`) does not aggressively downgrade mobile WebView animations on occasional scroll jank; users can still enable `look.lite` or system `prefers-reduced-motion`.
+- **Desktop-only features (no-op / hidden on Android):** system tray, global shortcuts, autostart, Discord Rich Presence, Windows taskbar controls, desktop track popup, Steam Wallpaper Engine import, and local loopback OAuth server (replaced on Android by Chrome Custom Tabs + `uniplayer://signin` deep link).
 
-Small deterministic helpers (`playlist-parts`, `roomSync`, `fitTiming`, `prefs`, `mappers`, `import/parse`, `store`) are ported directly in idiomatic Rust with 1:1 `cargo test` unit tests mirroring the original `.test.ts` suites.
+## 5. Auth, Vault & Migration Resilience
+- **Atomic storage:** `uniplayer-store` writes JSON via `tmp` + `fsync` + `.bak` backup and quarantines corrupt files to `.corrupt-*`; transient OS I/O errors in `FileVault` return `StoreError::Io` without clearing or quarantining `secrets.json`.
+- **Cross-platform session stability:**
+  - `uniplayer-sc::AuthManager` calls `ensure_restored()`, treats HTTP `403` and transient `/me` errors as non-fatal, and requires two consecutive `401` responses (spaced 1200 ms apart) before clearing a saved SoundCloud token.
+  - `uniplayer-sync::SyncEngine` uses `watch::Sender::send_replace()` + `ensure_status_hydrated()` and verifies that a `401` response carries a JSON `"error"` payload from the API before dropping an account session.
+  - `KeyringCipher` passively loads any existing `.vault-key` as a fallback alongside the OS keyring key to prevent silent split-brain logouts; Android `EncryptedSharedPreferences` writes synchronously with `.commit()`.
+- **Non-destructive v3 → v4 migration:** `rust/apps/tauri-app/src/migration.rs` copies legacy Electron v3.x library files and decrypts legacy secrets into the Tauri v2 data directory once on desktop without modifying the legacy folder.
 
-## 5. Feature Flags & WebView Performance
-- **Whisper ONNX (`ort`)** is strictly gated behind Cargo feature `desktop-whisper` (default **off**; never compiled into Android builds).
-- **Auto-`lite` WebView profile:** Android WebView and Linux WebKitGTK automatically default to `look.lite = true` (disabling heavy `backdrop-filter`, liquid 30fps canvas, and cover ring analyzers unless explicitly enabled by the user) to preserve 60fps UI and battery life.
-- **Desktop-only features (explicitly no-op / hidden on Android):** system tray, global shortcuts, autostart, Discord Rich Presence, Windows Thumbar, desktop track popup, Steam Wallpaper Engine import, loopback OAuth server (replaced by Custom Tabs + `uniplayer://` deep link).
+## 6. Signed Auto-Updates & v3 Upgrade Bridge
+- CI (`.github/workflows/rust-v4-build.yml`) signs desktop update artifacts with Tauri's signing key and publishes `latest.json` for one-click updates (`update:installNow`).
+- The release job also generates legacy `latest.yml`, `latest-mac.yml`, and `latest-linux.yml` manifests so existing Electron v3.x installations detect and upgrade cleanly to v4.
 
-## 6. Subagent Concurrency Cap
-- Maximum **3–5 concurrent subagents per wave** to avoid API quota exhaustion (`429`).
-- Every active agent claims disjoint paths in `rust/MAP.md`; only the orchestrator edits workspace `rust/Cargo.toml`.
+## 7. Algorithmic Parity Policy
+- Complex ranking/protocol algorithms (`sc-match`, `autopilot`, `smart-shuffle`, `sync-crypto`, `sync-merge`, `ttml`, `lyrics-timing`) maintain golden test vectors and 1:1 behavioral parity between TypeScript and Rust (`src/**/*.test.ts`, `server/api/test/vectors.json`, `cargo test`).
