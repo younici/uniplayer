@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { artwork, type ConnectCommand, type ConnectDevice } from "@shared/types";
 import { useT } from "@/i18n";
+import { duration } from "@/lib/format";
+import { useRemotePosition, useRemoteSliders } from "@/lib/useConnectBar";
 import { connectActions, useConnect } from "@/state/connect";
 import { useNav } from "@/state/nav";
 import { useUi } from "@/state/ui";
@@ -29,7 +31,7 @@ export default function ConnectSheet() {
   const open = useConnect((s) => s.open);
   const setOpen = useConnect((s) => s.setOpen);
   const toast = useUi((s) => s.showToast);
-  const [busy, setBusy] = useState<number | "cmd" | null>(null);
+  const [busy, setBusy] = useState<number | null>(null);
 
   const close = () => setOpen(false);
 
@@ -38,8 +40,22 @@ export default function ConnectSheet() {
   const remoteDevice = remoteActive ? (state.devices.find((d) => d.id === state.activeDevice) ?? null) : null;
   const remotePlayback = remoteActive ? state.playback : null;
   const remoteTrack = remotePlayback?.track ?? null;
+  const remoteDurationS = remoteTrack ? remoteTrack.durationMs / 1000 : 0;
+  const liveRemotePos = useRemotePosition(remotePlayback, state.now, remoteDurationS);
+  const sliders = useRemoteSliders(
+    remoteActive,
+    state.activeDevice ?? undefined,
+    liveRemotePos,
+    remotePlayback?.volume ?? 0.8,
+    remotePlayback?.muted ?? false,
+    () => toast(t.connectFailed),
+  );
 
   const transferTo = async (device: ConnectDevice) => {
+    if (device.id === state.activeDevice) {
+      close();
+      return;
+    }
     if (busy !== null) return;
     setBusy(device.id);
     try {
@@ -66,16 +82,9 @@ export default function ConnectSheet() {
     }
   };
 
-  const sendCommand = async (cmd: ConnectCommand) => {
-    if (busy !== null) return;
-    setBusy("cmd");
-    try {
-      await connectActions.command(cmd);
-    } catch {
-      toast(t.connectFailed);
-    } finally {
-      setBusy(null);
-    }
+  const sendCommand = (cmd: ConnectCommand) => {
+    const target = state.activeDevice ?? undefined;
+    void connectActions.command(cmd, target).catch(() => toast(t.connectFailed));
   };
 
   const openSettings = () => {
@@ -134,18 +143,17 @@ export default function ConnectSheet() {
                 <div className="flex shrink-0 items-center gap-0.5">
                   <button
                     type="button"
-                    onClick={() => void sendCommand({ op: "prev" })}
-                    disabled={busy !== null}
+                    onClick={() => sendCommand({ op: "prev" })}
                     aria-label={t.previous}
                     title={t.previous}
-                    className="grid h-8 w-8 place-items-center rounded-full text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+                    className="grid h-8 w-8 place-items-center rounded-full text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                   >
                     <Icon name="prev" size={16} />
                   </button>
                   <button
                     type="button"
-                    onClick={() => void sendCommand({ op: "toggle" })}
-                    disabled={busy !== null || !remoteTrack}
+                    onClick={() => sendCommand({ op: "toggle" })}
+                    disabled={!remoteTrack}
                     aria-label={remotePlayback?.playing ? t.pause : t.play}
                     title={remotePlayback?.playing ? t.pause : t.play}
                     className="s-pp h-8 w-8 disabled:opacity-50"
@@ -154,15 +162,53 @@ export default function ConnectSheet() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void sendCommand({ op: "next" })}
-                    disabled={busy !== null}
+                    onClick={() => sendCommand({ op: "next" })}
                     aria-label={t.next}
                     title={t.next}
-                    className="grid h-8 w-8 place-items-center rounded-full text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+                    className="grid h-8 w-8 place-items-center rounded-full text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                   >
                     <Icon name="next" size={16} />
                   </button>
                 </div>
+              </div>
+              <div className="mt-2.5 flex items-center gap-2">
+                <span className="w-8 shrink-0 text-right text-[10.5px] tabular-nums text-muted">{duration(sliders.pos * 1000)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, remoteDurationS)}
+                  step={0.5}
+                  value={Math.min(sliders.pos, Math.max(1, remoteDurationS))}
+                  disabled={!remoteTrack}
+                  aria-label={t.seek}
+                  onChange={(e) => sliders.seek(Number(e.target.value))}
+                  className="s-vol !w-auto flex-1"
+                  style={{ "--fill": `${remoteDurationS > 0 ? Math.min(100, (sliders.pos / remoteDurationS) * 100) : 0}%` } as CSSProperties}
+                />
+                <span className="w-8 shrink-0 text-[10.5px] tabular-nums text-muted">{duration(remoteDurationS * 1000)}</span>
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={sliders.toggleMute}
+                  aria-label={sliders.muted ? t.unmute : t.mute}
+                  title={sliders.muted ? t.unmute : t.mute}
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted hover:bg-[var(--row-hover)] hover:text-text"
+                >
+                  <Icon name={sliders.muted || sliders.volume === 0 ? "mute" : "volume"} size={15} />
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={sliders.muted ? 0 : sliders.volume}
+                  aria-label={t.volume}
+                  onChange={(e) => sliders.setVolume(Number(e.target.value))}
+                  onWheel={(e) => sliders.setVolume(sliders.volume + (e.deltaY < 0 ? 0.05 : -0.05))}
+                  className="s-vol !w-auto flex-1"
+                  style={{ "--fill": `${(sliders.muted ? 0 : sliders.volume) * 100}%` } as CSSProperties}
+                />
               </div>
               {state.selfId !== null && (
                 <button
@@ -183,6 +229,10 @@ export default function ConnectSheet() {
               const isSelf = d.id === state.selfId;
               const isActive = d.id === state.activeDevice;
               const platform = formatPlatform(d.platform);
+              let statusText = t.connectOnline;
+              if (isActive) {
+                statusText = isSelf ? t.connectPlayHere : t.connectPlayingOn(d.name);
+              }
               return (
                 <button
                   key={d.id}
@@ -207,7 +257,7 @@ export default function ConnectSheet() {
                         className={`inline-block h-1.5 w-1.5 rounded-full ${isActive ? "bg-[var(--accent)]" : "bg-emerald-400/80"} ${isActive && state.playback?.playing ? "animate-pulse" : ""}`}
                         aria-hidden="true"
                       />
-                      <span className={isActive ? "text-[var(--accent)]/90" : ""}>{isActive ? (isSelf ? t.connectPlayHere : t.connectPlayingOn(d.name)) : t.connectOnline}</span>
+                      <span className={isActive ? "text-[var(--accent)]/90" : ""}>{statusText}</span>
                     </span>
                   </span>
                   {isActive && (

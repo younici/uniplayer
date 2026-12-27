@@ -23,6 +23,7 @@ const MAX_QUEUE = 50;
 const PUSH_DEBOUNCE_MS = 300;
 const POSITION_INTERVAL_MS = 10_000;
 const REMOTE_GUARD_MS = 600;
+const REMOTE_GUARD_MAX_MS = 5_000;
 
 export interface ConnectStore {
   state: ConnectState;
@@ -38,7 +39,16 @@ export const useConnect = create<ConnectStore>((set) => ({
 
 export const connectActions = {
   async transferTo(deviceId?: number): Promise<void> {
-    await call("connect:transfer", deviceId);
+    const { state } = useConnect.getState();
+    let localPlayback: ConnectPlayback | undefined;
+    if (state.playback === null) {
+      const p = usePlayer.getState();
+      const cur = p.queue[p.index];
+      if (cur && !isLocalTrack(cur.id)) {
+        localPlayback = buildPlayback();
+      }
+    }
+    await call("connect:transfer", deviceId, localPlayback);
   },
   async command(cmd: ConnectCommand, targetDevice?: number): Promise<void> {
     await call("connect:command", cmd, targetDevice);
@@ -79,14 +89,14 @@ function sliceQueue(queue: Track[], rawIndex: number): { track: Track | null; qu
   };
 }
 
-function buildPlayback(): ConnectPlayback {
+function buildPlayback(positionOverride?: number): ConnectPlayback {
   const p = usePlayer.getState();
   const { track, queue, index } = sliceQueue(p.queue, p.index);
   return {
     track,
     queue,
     index,
-    position: Math.max(0, engine.currentTime() || 0),
+    position: Math.max(0, positionOverride ?? (engine.currentTime() || 0)),
     playing: p.status === "playing",
     volume: p.volume,
     muted: p.muted,
@@ -109,16 +119,23 @@ let applyingRemote = false;
 /** Remains set while a remote transfer/playTrack is still loading past REMOTE_GUARD_MS so it won't re-claim activeDevice. */
 let remotePendingTransfer = false;
 let remoteGuardTimer = 0;
+let remoteGuardMaxTimer = 0;
 let pushTimer = 0;
 let positionTimer = 0;
 let pendingClaim = false;
 let wasPlaying = false;
 let lastKey = "";
 
-function pushNow(claim: boolean) {
+function pushNow(claim: boolean, positionOverride?: number) {
   const { state } = useConnect.getState();
   if (!state.connected || inRoom()) return;
-  void call("connect:push", buildPlayback(), claim).catch(() => undefined);
+  void call("connect:push", buildPlayback(positionOverride), claim).catch(() => undefined);
+}
+
+/** Pushes an immediate position snapshot when the local active device seeks. */
+export function notifySeek(position?: number): void {
+  if (applyingRemote || !isActiveDevice()) return;
+  pushNow(false, position);
 }
 
 function schedulePush(claim: boolean) {
@@ -131,18 +148,33 @@ function schedulePush(claim: boolean) {
   }, PUSH_DEBOUNCE_MS);
 }
 
+function finishRemoteGuard() {
+  window.clearTimeout(remoteGuardTimer);
+  window.clearTimeout(remoteGuardMaxTimer);
+  remoteGuardTimer = 0;
+  remoteGuardMaxTimer = 0;
+  applyingRemote = false;
+  const p = usePlayer.getState();
+  if (p.status !== "loading") remotePendingTransfer = false;
+  wasPlaying = p.status === "playing";
+  lastKey = playerKey();
+  // Report the settled authoritative state without re-claiming so remote controllers stay in sync.
+  if (isActiveDevice()) pushNow(false);
+}
+
 function beginRemoteGuard() {
   applyingRemote = true;
   window.clearTimeout(remoteGuardTimer);
+  window.clearTimeout(remoteGuardMaxTimer);
   remoteGuardTimer = window.setTimeout(() => {
-    applyingRemote = false;
-    const p = usePlayer.getState();
-    if (p.status !== "loading") remotePendingTransfer = false;
-    wasPlaying = p.status === "playing";
-    lastKey = playerKey();
-    // Report the settled authoritative state without re-claiming so remote controllers stay in sync.
-    if (isActiveDevice()) pushNow(false);
+    remoteGuardTimer = 0;
+    if (usePlayer.getState().status !== "loading") {
+      finishRemoteGuard();
+    }
   }, REMOTE_GUARD_MS);
+  remoteGuardMaxTimer = window.setTimeout(() => {
+    finishRemoteGuard();
+  }, REMOTE_GUARD_MAX_MS);
 }
 
 function applyCommand(cmd: ConnectCommand) {
@@ -212,6 +244,25 @@ function applyCommand(cmd: ConnectCommand) {
   }
 }
 
+function handleIncomingConnectState(next: ConnectState) {
+  const prev = useConnect.getState().state;
+  useConnect.setState({ state: next });
+  const transitionedConnected = next.connected && !prev.connected;
+  const becameUnclaimed = next.connected && next.activeDevice === null && (prev.activeDevice !== null || !prev.connected);
+  if ((transitionedConnected || becameUnclaimed) && !inRoom() && !applyingRemote && !remotePendingTransfer) {
+    const p = usePlayer.getState();
+    const cur = p.queue[p.index];
+    if (cur && !isLocalTrack(cur.id)) {
+      const playing = p.status === "playing";
+      if (playing || next.activeDevice === null) {
+        lastKey = playerKey();
+        wasPlaying = playing;
+        pushNow(playing);
+      }
+    }
+  }
+}
+
 /** Connects the renderer Connect store to main IPC events and local player changes. */
 export function initConnectStore(): void {
   if (initialized) return;
@@ -220,17 +271,22 @@ export function initConnectStore(): void {
   wasPlaying = usePlayer.getState().status === "playing";
   lastKey = playerKey();
 
-  on("connect:state", (state) => {
-    useConnect.setState({ state });
-  });
+  on("connect:state", handleIncomingConnectState);
   on("connect:command", applyCommand);
 
   void call("connect:state")
-    .then((state) => useConnect.setState({ state }))
+    .then(handleIncomingConnectState)
     .catch(() => undefined);
 
   usePlayer.subscribe((p) => {
     if (!useConnect.getState().state.connected || inRoom()) return;
+
+    if (applyingRemote) {
+      if (remoteGuardTimer === 0 && p.status !== "loading") {
+        finishRemoteGuard();
+      }
+      return;
+    }
 
     const isPlaying = p.status === "playing";
     const becamePlaying = isPlaying && !wasPlaying;
@@ -240,7 +296,6 @@ export function initConnectStore(): void {
     if (nextKey === lastKey) return;
     lastKey = nextKey;
 
-    if (applyingRemote) return;
     if (becamePlaying) {
       const suppressClaim = remotePendingTransfer;
       remotePendingTransfer = false;

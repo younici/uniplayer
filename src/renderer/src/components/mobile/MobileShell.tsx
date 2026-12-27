@@ -3,8 +3,9 @@ import { artwork } from "@shared/types";
 import { errorText, useT } from "@/i18n";
 import { looksLikeLink, openLink } from "@/lib/links";
 import { errorCode } from "@/lib/sky";
+import { useConnectBar } from "@/lib/useConnectBar";
 import { useNav, type Route, type Section } from "@/state/nav";
-import { player, useCurrentTrack, usePlayer, usePosition } from "@/state/player";
+import { useCurrentTrack, usePlayer, usePosition } from "@/state/player";
 import { useRoom } from "@/state/room";
 import { unreadTotal, useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
@@ -24,9 +25,11 @@ const LIBRARY_SECTIONS: ReadonlySet<Section> = new Set([
   "local",
 ]);
 
-function MiniProgress() {
-  const position = usePosition((s) => s.position);
-  const duration = usePlayer((s) => s.duration);
+function MiniProgress({ showRemote, remotePos, remoteDurationS }: { showRemote: boolean; remotePos: number; remoteDurationS: number }) {
+  const localPos = usePosition((s) => s.position);
+  const localDur = usePlayer((s) => s.duration);
+  const position = showRemote ? remotePos : localPos;
+  const duration = showRemote ? remoteDurationS : localDur;
   const pct = duration > 0 ? Math.min(100, Math.max(0, (position / duration) * 100)) : 0;
   return (
     <span className="m-mini-progress" aria-hidden="true">
@@ -38,16 +41,34 @@ function MiniProgress() {
 /** Compact touch-first mini-player stacked above the bottom tab bar; tapping opens NowPlaying. */
 function MiniPlayer() {
   const t = useT();
-  const track = useCurrentTrack();
-  const status = usePlayer((s) => s.status);
-  const hasTrack = usePlayer((s) => s.index >= 0);
+  const localTrack = useCurrentTrack();
+  const localStatus = usePlayer((s) => s.status);
+  const hasLocalTrack = usePlayer((s) => s.index >= 0);
   const roomMember = useRoom((s) => !!s.room && s.room.host !== s.me);
   const openFull = useUi((s) => s.openFull);
-  const active = status === "playing" || status === "loading";
+  const {
+    connectState,
+    connectOpen,
+    setConnectOpen,
+    remoteActive,
+    remoteDevice,
+    showRemote,
+    shownRemote,
+    remoteDurationS,
+    remotePos,
+    onToggle,
+    onNext,
+  } = useConnectBar();
+
+  const track = shownRemote ? shownRemote.track : localTrack;
+  const active = showRemote ? !!shownRemote?.playing : localStatus === "playing" || localStatus === "loading";
+  const hasTrack = showRemote ? !!shownRemote?.track : hasLocalTrack;
+  const multiDevices = connectState.connected && connectState.devices.filter((d) => d.online).length > 1;
+  const deviceHighlight = showRemote || remoteActive || multiDevices || connectOpen;
 
   return (
     <div className="m-mini s-glass" role="region" aria-label={t.fullPlayer}>
-      <MiniProgress />
+      <MiniProgress showRemote={showRemote} remotePos={remotePos} remoteDurationS={remoteDurationS} />
       <button
         type="button"
         className="m-mini-main"
@@ -68,8 +89,20 @@ function MiniPlayer() {
           {track ? (
             <>
               <span className="m-mini-title">{track.title}</span>
-              <span className="m-mini-artist">{track.artist}</span>
+              {showRemote && remoteDevice ? (
+                <span className="m-mini-artist !flex items-center gap-1.5 !text-[var(--accent)]">
+                  <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] ${shownRemote?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
+                  <span className="truncate">{remoteDevice.name} · {track.artist}</span>
+                </span>
+              ) : (
+                <span className="m-mini-artist">{track.artist}</span>
+              )}
             </>
+          ) : showRemote && remoteDevice ? (
+            <span className="m-mini-artist !flex items-center gap-1.5 !text-[var(--accent)]">
+              <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] opacity-60" aria-hidden="true" />
+              <span className="truncate">{t.connectPlayingOn(remoteDevice.name)}</span>
+            </span>
           ) : (
             <span className="m-mini-artist">{t.nothingPlaying}</span>
           )}
@@ -78,8 +111,24 @@ function MiniPlayer() {
       <div className="m-mini-actions">
         <button
           type="button"
+          className="m-touch-btn relative"
+          style={deviceHighlight ? { color: "var(--accent)" } : undefined}
+          onClick={() => setConnectOpen(true)}
+          aria-label={t.connectDevices}
+          title={t.connectDevices}
+        >
+          <Icon name="device" size={19} />
+          {(showRemote || remoteActive) && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]"
+            />
+          )}
+        </button>
+        <button
+          type="button"
           className="m-touch-btn"
-          onClick={player.toggle}
+          onClick={onToggle}
           disabled={!hasTrack}
           aria-label={active ? t.pause : t.play}
         >
@@ -88,7 +137,7 @@ function MiniPlayer() {
         <button
           type="button"
           className="m-touch-btn"
-          onClick={player.next}
+          onClick={onNext}
           disabled={!hasTrack || roomMember}
           aria-label={t.next}
         >

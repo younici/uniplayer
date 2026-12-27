@@ -40,8 +40,8 @@ export interface ConnectBarState {
 /**
  * Computes a smoothly advancing playback position for a remote device without calling Date.now() during render.
  */
-function useRemotePosition(playback: ConnectPlayback | null, serverNow: number, durationS: number): number {
-  const [elapsed, setElapsed] = useState(0);
+export function useRemotePosition(playback: ConnectPlayback | null, serverNow: number, durationS: number): number {
+  const [tickState, setTickState] = useState<{ at: number; elapsed: number }>({ at: 0, elapsed: 0 });
   const clockOffsetRef = useRef(0);
 
   useEffect(() => {
@@ -49,7 +49,7 @@ function useRemotePosition(playback: ConnectPlayback | null, serverNow: number, 
     clockOffsetRef.current = serverNow > 0 ? serverNow - Date.now() : 0;
     const at = playback.at;
     const tick = () => {
-      setElapsed(Math.max(0, (Date.now() + clockOffsetRef.current - at) / 1000));
+      setTickState({ at, elapsed: Math.max(0, (Date.now() + clockOffsetRef.current - at) / 1000) });
     };
     const immediate = window.setTimeout(tick, 0);
     const interval = window.setInterval(tick, 500);
@@ -60,8 +60,106 @@ function useRemotePosition(playback: ConnectPlayback | null, serverNow: number, 
   }, [playback?.playing, playback?.at, playback?.position, serverNow]);
 
   if (!playback) return 0;
+  const elapsed = playback.playing && tickState.at === playback.at ? tickState.elapsed : 0;
   const raw = playback.playing ? playback.position + elapsed : playback.position;
   return durationS > 0 ? Math.min(durationS, Math.max(0, raw)) : Math.max(0, raw);
+}
+
+export interface RemoteSliderControls {
+  pos: number;
+  volume: number;
+  muted: boolean;
+  seek: (pos: number) => void;
+  setVolume: (next: number) => void;
+  toggleMute: () => void;
+}
+
+/**
+ * Manages debounced seek and volume/mute commands against a remote Connect device while keeping optimistic slider state.
+ */
+export function useRemoteSliders(
+  active: boolean,
+  targetDevice: number | undefined,
+  livePos: number,
+  remoteVolume: number,
+  remoteMuted: boolean,
+  onError: () => void,
+): RemoteSliderControls {
+  const [seekDraft, setSeekDraft] = useState<number | null>(null);
+  const [volumeDraft, setVolumeDraft] = useState<{ volume: number; muted: boolean } | null>(null);
+  const seekTimerRef = useRef<number | null>(null);
+  const volumeTimerRef = useRef<number | null>(null);
+  const seekSeqRef = useRef(0);
+  const volumeSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (seekTimerRef.current !== null) window.clearTimeout(seekTimerRef.current);
+      if (volumeTimerRef.current !== null) window.clearTimeout(volumeTimerRef.current);
+    };
+  }, []);
+
+  const currentVolume = volumeDraft?.volume ?? remoteVolume;
+  const currentMuted = volumeDraft?.muted ?? remoteMuted;
+
+  const seek = (pos: number) => {
+    if (!active) return;
+    const seq = ++seekSeqRef.current;
+    setSeekDraft(pos);
+    if (seekTimerRef.current !== null) window.clearTimeout(seekTimerRef.current);
+    seekTimerRef.current = window.setTimeout(() => {
+      seekTimerRef.current = null;
+      void connectActions
+        .command({ op: "seek", position: pos }, targetDevice)
+        .catch(onError)
+        .finally(() => {
+          if (seekSeqRef.current === seq) setSeekDraft(null);
+        });
+    }, REMOTE_DEBOUNCE_MS);
+  };
+
+  const setVolume = (next: number) => {
+    if (!active) return;
+    const clamped = Math.max(0, Math.min(1, next));
+    const seq = ++volumeSeqRef.current;
+    setVolumeDraft({ volume: clamped, muted: false });
+    if (volumeTimerRef.current !== null) window.clearTimeout(volumeTimerRef.current);
+    volumeTimerRef.current = window.setTimeout(() => {
+      volumeTimerRef.current = null;
+      void connectActions
+        .command({ op: "volume", volume: clamped, muted: false }, targetDevice)
+        .catch(onError)
+        .finally(() => {
+          if (volumeSeqRef.current === seq) setVolumeDraft(null);
+        });
+    }, REMOTE_DEBOUNCE_MS);
+  };
+
+  const toggleMute = () => {
+    if (!active) return;
+    if (volumeTimerRef.current !== null) {
+      window.clearTimeout(volumeTimerRef.current);
+      volumeTimerRef.current = null;
+    }
+    const seq = ++volumeSeqRef.current;
+    const nextMuted = !currentMuted;
+    setVolumeDraft({ volume: currentVolume, muted: nextMuted });
+    void connectActions
+      .command({ op: "volume", volume: currentVolume, muted: nextMuted }, targetDevice)
+      .catch(onError)
+      .finally(() => {
+        if (volumeSeqRef.current === seq) setVolumeDraft(null);
+      });
+  };
+
+  return {
+    pos: seekDraft ?? livePos,
+    volume: currentVolume,
+    muted: currentMuted,
+    seek,
+    setVolume,
+    toggleMute,
+  };
 }
 
 /**
@@ -97,21 +195,16 @@ export function useConnectBar(): ConnectBarState {
   const remoteDurationS = shownRemote?.track ? shownRemote.track.durationMs / 1000 : 0;
   const liveRemotePos = useRemotePosition(shownRemote, connectState.now, remoteDurationS);
 
-  const [seekDraft, setSeekDraft] = useState<number | null>(null);
-  const [volumeDraft, setVolumeDraft] = useState<{ volume: number; muted: boolean } | null>(null);
-  const seekTimerRef = useRef<number | null>(null);
-  const volumeTimerRef = useRef<number | null>(null);
-  const seekSeqRef = useRef(0);
-  const volumeSeqRef = useRef(0);
-
-  useEffect(() => {
-    return () => {
-      if (seekTimerRef.current !== null) window.clearTimeout(seekTimerRef.current);
-      if (volumeTimerRef.current !== null) window.clearTimeout(volumeTimerRef.current);
-    };
-  }, []);
-
   const onRemoteError = () => toast(t.connectFailed);
+
+  const sliders = useRemoteSliders(
+    showRemote,
+    remoteDevice?.id,
+    liveRemotePos,
+    shownRemote?.volume ?? localVolume,
+    shownRemote?.muted ?? localMuted,
+    onRemoteError,
+  );
 
   const sendToRemote = (cmd: ConnectCommand) => {
     void connectActions.command(cmd, remoteDevice?.id).catch(onRemoteError);
@@ -128,8 +221,6 @@ export function useConnectBar(): ConnectBarState {
 
   const repeat = shownRemote ? shownRemote.repeat : localRepeat;
   const shuffle = shownRemote ? shownRemote.shuffle : localShuffle;
-  const remoteVolume = volumeDraft?.volume ?? shownRemote?.volume ?? localVolume;
-  const remoteMuted = volumeDraft?.muted ?? shownRemote?.muted ?? localMuted;
 
   const onToggle = () => (showRemote ? sendToRemote({ op: "toggle" }) : player.toggle());
   const onPrev = () => (showRemote ? sendToRemote({ op: "prev" }) : player.prev());
@@ -144,60 +235,20 @@ export function useConnectBar(): ConnectBarState {
     }
   };
 
-  const onRemoteSeek = (pos: number) => {
-    if (!showRemote) return;
-    const seq = ++seekSeqRef.current;
-    setSeekDraft(pos);
-    if (seekTimerRef.current !== null) window.clearTimeout(seekTimerRef.current);
-    seekTimerRef.current = window.setTimeout(() => {
-      seekTimerRef.current = null;
-      void connectActions
-        .command({ op: "seek", position: pos }, remoteDevice?.id)
-        .catch(onRemoteError)
-        .finally(() => {
-          if (seekSeqRef.current === seq) setSeekDraft(null);
-        });
-    }, REMOTE_DEBOUNCE_MS);
-  };
-
   const onSetVolume = (next: number) => {
-    const clamped = Math.max(0, Math.min(1, next));
-    if (!showRemote) {
-      player.setVolume(clamped);
-      return;
+    if (showRemote) {
+      sliders.setVolume(next);
+    } else {
+      player.setVolume(Math.max(0, Math.min(1, next)));
     }
-    const seq = ++volumeSeqRef.current;
-    setVolumeDraft({ volume: clamped, muted: false });
-    if (volumeTimerRef.current !== null) window.clearTimeout(volumeTimerRef.current);
-    volumeTimerRef.current = window.setTimeout(() => {
-      volumeTimerRef.current = null;
-      void connectActions
-        .command({ op: "volume", volume: clamped, muted: false }, remoteDevice?.id)
-        .catch(onRemoteError)
-        .finally(() => {
-          if (volumeSeqRef.current === seq) setVolumeDraft(null);
-        });
-    }, REMOTE_DEBOUNCE_MS);
   };
 
   const onToggleMute = () => {
-    if (!showRemote) {
+    if (showRemote) {
+      sliders.toggleMute();
+    } else {
       player.toggleMute();
-      return;
     }
-    if (volumeTimerRef.current !== null) {
-      window.clearTimeout(volumeTimerRef.current);
-      volumeTimerRef.current = null;
-    }
-    const seq = ++volumeSeqRef.current;
-    const nextMuted = !remoteMuted;
-    setVolumeDraft({ volume: remoteVolume, muted: nextMuted });
-    void connectActions
-      .command({ op: "volume", volume: remoteVolume, muted: nextMuted }, remoteDevice?.id)
-      .catch(onRemoteError)
-      .finally(() => {
-        if (volumeSeqRef.current === seq) setVolumeDraft(null);
-      });
   };
 
   return {
@@ -210,9 +261,9 @@ export function useConnectBar(): ConnectBarState {
     showRemote,
     shownRemote,
     remoteDurationS,
-    remotePos: seekDraft ?? liveRemotePos,
-    remoteVolume,
-    remoteMuted,
+    remotePos: sliders.pos,
+    remoteVolume: showRemote ? sliders.volume : localVolume,
+    remoteMuted: showRemote ? sliders.muted : localMuted,
     onRemoteError,
     sendToRemote,
     onTransferHere,
@@ -221,7 +272,7 @@ export function useConnectBar(): ConnectBarState {
     onNext,
     onShuffle,
     onRepeat,
-    onRemoteSeek,
+    onRemoteSeek: sliders.seek,
     onSetVolume,
     onToggleMute,
   };

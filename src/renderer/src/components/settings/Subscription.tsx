@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { dateLocale, useT } from "@/i18n";
-import { call, errorCode } from "@/lib/sky";
+import { call, errorCode, on } from "@/lib/sky";
 import { ask } from "@/state/dialog";
 import { useNav } from "@/state/nav";
 import { useUi } from "@/state/ui";
@@ -34,12 +34,23 @@ export default function Subscription() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
 
+  useEffect(
+    () =>
+      on("sync:status", (s) => {
+        client.setQueryData(["sync-status"], s);
+        void client.invalidateQueries({ queryKey: subStatusKey });
+      }),
+    [client],
+  );
+
   const unavailable = !!status && !status.available;
+  const syncLoaded = syncStatus !== undefined;
   const hasAccount = syncStatus?.mode === "account";
+  const needsAccount = syncLoaded && !hasAccount;
   let tokenHint = t.subHint;
   if (unavailable) {
     tokenHint = t.subUnavailableHint;
-  } else if (!hasAccount) {
+  } else if (needsAccount) {
     tokenHint = t.subAccountRequiredHint;
   }
   const openAccountTab = () => {
@@ -135,7 +146,7 @@ export default function Subscription() {
         </Row>
       )}
       <Row label={t.subTokenLabel} hint={tokenHint} wide>
-        {!hasAccount && !unavailable ? (
+        {needsAccount && !unavailable ? (
           <PaperButton onClick={openAccountTab}>{t.subOpenAccount}</PaperButton>
         ) : (
           <form onSubmit={(e) => void handleActivate(e)} className="flex flex-wrap items-center gap-2">
@@ -144,7 +155,7 @@ export default function Subscription() {
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
-                disabled={busy || unavailable}
+                disabled={busy || unavailable || !syncLoaded}
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 placeholder={t.subTokenPlaceholder}
@@ -152,7 +163,7 @@ export default function Subscription() {
                 className="w-64 px-3 py-1.5 text-sm text-text disabled:opacity-50"
               />
             </label>
-            <PaperButton type="submit" disabled={!token.trim() || busy || unavailable}>
+            <PaperButton type="submit" disabled={!token.trim() || busy || unavailable || !syncLoaded}>
               {t.subActivate}
             </PaperButton>
           </form>

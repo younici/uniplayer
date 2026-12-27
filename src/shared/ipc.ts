@@ -554,7 +554,7 @@ export interface InvokeMap {
   "connect:state": () => ConnectState;
   "connect:push": (playback: ConnectPlayback, claim?: boolean) => void;
   "connect:command": (cmd: ConnectCommand, targetDevice?: number) => void;
-  "connect:transfer": (targetDevice?: number) => void;
+  "connect:transfer": (targetDevice?: number, playback?: ConnectPlayback | null) => void;
 }
 
 export interface EventMap {

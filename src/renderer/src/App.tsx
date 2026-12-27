@@ -17,6 +17,7 @@ import Home from "@/screens/Home";
 import SendSheet from "@/components/social/SendSheet";
 import InviteFloat from "@/components/room/Invites";
 import RoomSheet from "@/components/room/RoomSheet";
+import ConnectSheet from "@/components/player/ConnectSheet";
 import SkipNotice from "@/components/player/SkipNotice";
 import TrackMenu from "@/components/tracks/TrackMenu";
 import Toast from "@/components/ui/Toast";
@@ -144,6 +145,7 @@ export default function App() {
       <CheckDialog />
       <SendSheet />
       <RoomSheet />
+      <ConnectSheet />
       <InviteFloat />
       <SkipNotice />
       {mobile ? (

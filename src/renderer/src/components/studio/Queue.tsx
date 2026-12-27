@@ -5,6 +5,7 @@ import { queryClient } from "@/api/queries";
 import { useT, dateLocale } from "@/i18n";
 import { getAutopilotTrackDebugSummary } from "@/lib/autopilot-telemetry";
 import { duration } from "@/lib/format";
+import { connectActions, useConnect } from "@/state/connect";
 import { player, usePlayer } from "@/state/player";
 import { useRoom } from "@/state/room";
 import { useSettings } from "@/state/settings";
@@ -118,9 +119,88 @@ function Item({ track, index, alt, isAuto, dragging, over, drag }: { track: Trac
   );
 }
 
+function RemoteQueueList() {
+  const t = useT();
+  const state = useConnect((s) => s.state);
+  const toast = useUi((s) => s.showToast);
+  const playback = state.playback;
+  const remoteDevice = state.devices.find((d) => d.id === state.activeDevice) ?? null;
+  const remoteQueue = playback?.queue ?? [];
+
+  let activeIdx = playback ? playback.index : -1;
+  if (activeIdx < 0 || activeIdx >= remoteQueue.length) {
+    activeIdx = playback?.track ? remoteQueue.findIndex((x) => x.id === playback.track!.id) : -1;
+  }
+  const current = playback?.track ?? (activeIdx >= 0 ? remoteQueue[activeIdx] : undefined);
+
+  const playRemoteTrack = (track: Track, index: number) => {
+    void connectActions
+      .command({ op: "playTrack", track, queue: remoteQueue, index }, state.activeDevice ?? undefined)
+      .catch(() => toast(t.connectFailed));
+  };
+
+  return (
+    <>
+      {current && (
+        <div className="s-np">
+          <Cover url={current.artworkUrl} size={44} />
+          <div className="min-w-0">
+            {remoteDevice && <div className="s-lbl mb-[3px] truncate text-[var(--accent)]">{t.connectPlayingOn(remoteDevice.name)}</div>}
+            <div className="truncate text-[13px] font-semibold text-text">{current.title}</div>
+            <div className="truncate text-[11.5px] text-[var(--s-dim)]">{current.artist}</div>
+          </div>
+        </div>
+      )}
+      <div className="s-lbl mx-1.5 mb-1 mt-4 flex">
+        {t.queue}
+        {remoteQueue.length > 0 && <span className="ml-auto normal-case tracking-normal text-[11px]">{remoteQueue.length}</span>}
+      </div>
+      {remoteQueue.length ? (
+        <ol>
+          {remoteQueue.map((track, i) => {
+            const isCurrent = i === activeIdx;
+            return (
+              <li
+                key={`${track.id}-${i}`}
+                tabIndex={0}
+                onClick={() => playRemoteTrack(track, i)}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    playRemoteTrack(track, i);
+                  }
+                }}
+                aria-current={isCurrent ? "true" : undefined}
+                className={`s-qi group cursor-pointer ${isCurrent ? "bg-[var(--s-sel)]" : ""}`}
+              >
+                <Cover url={track.artworkUrl} size={28} onPlay={() => playRemoteTrack(track, i)} playLabel={`${t.play}: ${track.title}`} />
+                <span className="min-w-0 flex-1">
+                  <span className={`t block truncate ${isCurrent ? "text-[var(--accent)]" : ""}`}>{track.title}</span>
+                  <span className="s block">{track.artist}</span>
+                </span>
+                {isCurrent ? (
+                  <Icon name="wave" size={14} className="shrink-0 text-[var(--accent)]" />
+                ) : (
+                  <span className="d">{duration(track.durationMs)}</span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      ) : (
+        <p className="px-1.5 py-2 text-[12px] text-[var(--s-dim)]">{t.queueEmpty}</p>
+      )}
+    </>
+  );
+}
+
 /** What is playing and what comes next; drag to reorder (or Alt+↑/↓), Delete removes, double-click plays. */
 export function QueueList() {
   const t = useT();
+  const inRoom = useRoom((s) => !!s.room);
+  const isRemote = useConnect(
+    (s) => s.state.connected && s.state.activeDevice !== null && s.state.selfId !== null && s.state.activeDevice !== s.state.selfId,
+  ) && !inRoom;
   const queue = usePlayer((s) => s.queue);
   const index = usePlayer((s) => s.index);
   const pending = usePlayer((s) => s.pending.length);
@@ -130,6 +210,8 @@ export function QueueList() {
   const [drag, setDrag] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+
+  if (isRemote) return <RemoteQueueList />;
   const refreshAutopilot = async () => {
     if (refreshing) return;
     setRefreshing(true);
@@ -241,6 +323,9 @@ export default function StudioQueue() {
   const setPref = useSettings((s) => s.setPref);
   const hasUpcoming = usePlayer((s) => s.queue.length > s.index + 1);
   const inRoom = useRoom((s) => !!s.room);
+  const isRemote = useConnect(
+    (s) => s.state.connected && s.state.activeDevice !== null && s.state.selfId !== null && s.state.activeDevice !== s.state.selfId,
+  ) && !inRoom;
   const toast = useUi((s) => s.showToast);
   const clearQueue = () => {
     const { queue, index, pending, source, autoFrom } = usePlayer.getState();
@@ -276,12 +361,12 @@ export default function StudioQueue() {
     <aside aria-label={t.queue} className="s-queue s-glass">
       <div className="mx-1 mb-2.5 flex items-center">
         <b className="text-[13px] font-semibold text-text">{t.queue}</b>
-        {tab === "next" && hasUpcoming && (
+        {!isRemote && tab === "next" && hasUpcoming && (
           <button type="button" onClick={clearQueue} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
             {t.clearQueue}
           </button>
         )}
-        {tab === "next" && hasUpcoming && (
+        {!isRemote && tab === "next" && hasUpcoming && (
           <button type="button" onClick={() => void saveQueue()} title={t.saveQueueHint} className="ml-3 text-[11px] text-[var(--s-dim)] hover:text-text">
             {t.saveQueue}
           </button>
@@ -296,35 +381,39 @@ export default function StudioQueue() {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">{tab === "next" ? <QueueList /> : <History />}</div>
-      <button type="button" role="switch" aria-checked={autopilot} onClick={() => setPref("autopilot", !autopilot)} className="s-row mt-2 w-full text-left">
-        <Icon name="radio" size={17} className="text-muted" />
-        <span>
-          <span className="t block">{t.autopilot}</span>
-          <span className="s block">{t.autopilotShort}</span>
-        </span>
-        <span className={`s-sw ${autopilot ? "on" : ""}`} />
-      </button>
-      {autopilot && (
-        <div className="s-seg mt-1.5 flex w-full" role="radiogroup" aria-label={t.autopilotMode}>
-          {(
-            [
-              ["similar", t.autopilotModeSimilar],
-              ["discovery", t.autopilotModeDiscovery],
-              ["familiar", t.autopilotModeFamiliar],
-            ] as const satisfies readonly (readonly [AutopilotMode, string])[]
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              role="radio"
-              aria-checked={autopilotMode === mode}
-              className={`flex-1 whitespace-nowrap !px-1.5 ${autopilotMode === mode ? "on" : ""}`}
-              onClick={() => setPref("autopilotMode", mode)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+      {!isRemote && (
+        <>
+          <button type="button" role="switch" aria-checked={autopilot} onClick={() => setPref("autopilot", !autopilot)} className="s-row mt-2 w-full text-left">
+            <Icon name="radio" size={17} className="text-muted" />
+            <span>
+              <span className="t block">{t.autopilot}</span>
+              <span className="s block">{t.autopilotShort}</span>
+            </span>
+            <span className={`s-sw ${autopilot ? "on" : ""}`} />
+          </button>
+          {autopilot && (
+            <div className="s-seg mt-1.5 flex w-full" role="radiogroup" aria-label={t.autopilotMode}>
+              {(
+                [
+                  ["similar", t.autopilotModeSimilar],
+                  ["discovery", t.autopilotModeDiscovery],
+                  ["familiar", t.autopilotModeFamiliar],
+                ] as const satisfies readonly (readonly [AutopilotMode, string])[]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={autopilotMode === mode}
+                  className={`flex-1 whitespace-nowrap !px-1.5 ${autopilotMode === mode ? "on" : ""}`}
+                  onClick={() => setPref("autopilotMode", mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </aside>
   );

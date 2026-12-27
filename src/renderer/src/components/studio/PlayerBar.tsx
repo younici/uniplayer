@@ -12,7 +12,6 @@ import { useSettings } from "@/state/settings";
 import { sleep, useSleep } from "@/state/sleep";
 import { useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
-import ConnectSheet from "../player/ConnectSheet";
 import CoverRing from "../player/CoverRing";
 import Waveform from "../player/Waveform";
 import Icon, { type IconName } from "../ui/Icon";
@@ -335,8 +334,7 @@ export default function StudioPlayerBar() {
   const repeatLabel = repeat === "off" ? t.repeatOff : repeat === "all" ? t.repeatAll : t.repeatOne;
 
   return (
-    <>
-      <footer className="s-player s-glass relative">
+    <footer className="s-player s-glass relative">
         {remoteActive && remoteDevice && (
           <div
             className="s-pop s-glass !absolute -top-9 right-2 !z-40 flex items-center gap-2 rounded-full !px-3 !py-1 text-[11.5px] text-[var(--accent)] shadow-[0_6px_20px_rgba(0,0,0,0.4)]"
@@ -387,7 +385,7 @@ export default function StudioPlayerBar() {
         )}
 
         <div className="flex min-w-0 items-center gap-[22px] pl-1.5">
-          <button type="button" onClick={openFull} disabled={!track || showRemote} aria-label={t.fullPlayer} title={t.fullPlayer} className="relative h-[52px] w-[52px] shrink-0 enabled:cursor-zoom-in">
+          <button type="button" onClick={openFull} disabled={!track} aria-label={t.fullPlayer} title={t.fullPlayer} className="relative h-[52px] w-[52px] shrink-0 enabled:cursor-zoom-in">
             {track && !showRemote && showRing && <CoverRing size={52} />}
             <span className="block h-full w-full overflow-hidden rounded-[5px] bg-white/[0.06]">
               {track?.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
@@ -459,7 +457,7 @@ export default function StudioPlayerBar() {
           <Btn
             icon="lyrics"
             label={t.lyrics}
-            disabled={!track || showRemote}
+            disabled={!track}
             onClick={() => {
               setFullTab("lyrics");
               openFull();
@@ -468,10 +466,8 @@ export default function StudioPlayerBar() {
           <Btn icon="queue" label={t.queue} on={sideQueue} onClick={toggleSideQueue} />
           <MoreControls track={track} rooms={rooms} inRoom={inRoom} canSend={canSend} sideQueue={sideQueue} toggleSideQueue={toggleSideQueue} openSend={openSend} />
           <Volume volume={remoteVolume} muted={remoteMuted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
-          <Btn icon="expand" label={t.fullPlayer} onClick={openFull} disabled={!track || showRemote} />
+          <Btn icon="expand" label={t.fullPlayer} onClick={openFull} disabled={!track} />
         </div>
       </footer>
-      <ConnectSheet />
-    </>
   );
 }

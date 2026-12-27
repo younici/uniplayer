@@ -205,6 +205,8 @@ class Deck {
   mediaRecovered = false;
   /** a track is starting: the pause events the old source fires while switching are not a real pause */
   starting = false;
+  /** tracks whether the pending load should begin playback once the stream resolves */
+  loadAutoplay = false;
   /** 0..1, the crossfade's share of this deck */
   level = 1;
   gain: GainNode | null = null;
@@ -329,6 +331,7 @@ class Deck {
     this.streamId = opts.streamId ?? track.id;
     this.refreshed = false;
     this.mediaRecovered = false;
+    this.loadAutoplay = opts.autoplay;
     this.starting = opts.autoplay;
     this.teardown();
     try {
@@ -341,7 +344,9 @@ class Deck {
       if (!info) info = await call("data:stream", this.streamId);
       if (info.protocol === "hls") await loadHls();
       if (gen !== this.gen) return false;
-      this.attach(info, opts.startAt ?? 0, opts.autoplay);
+      const shouldPlay = this.loadAutoplay;
+      this.starting = shouldPlay;
+      this.attach(info, opts.startAt ?? 0, shouldPlay);
       if (info.snipped && this.streamId === track.id && track.playability === "ok") events?.snippet(track);
       return true;
     } catch (err) {
@@ -355,6 +360,8 @@ class Deck {
 
   stop() {
     this.gen++;
+    this.loadAutoplay = false;
+    this.starting = false;
     this.track = null;
     this.audio.pause();
     this.teardown();
@@ -473,6 +480,7 @@ let nativeGen = 0;
 let nativeTime = 0;
 let nativeDuration = 0;
 let nativePaused = true;
+let nativeLoadAutoplay = false;
 let nativeOffEvent: (() => void) | null = null;
 let nativePrefetchSentId = 0;
 
@@ -752,6 +760,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
     nativeStreamId = targetStreamId;
     nativeTime = Math.max(0, opts.startAt ?? 0);
     nativeDuration = Number.isFinite(track.durationMs) ? track.durationMs / 1000 : 0;
+    nativeLoadAutoplay = opts.autoplay;
     nativePaused = !opts.autoplay;
     nativePrefetchSentId = 0;
     if (prefetched?.streamId !== targetStreamId && prefetchingId !== targetStreamId) clearPrefetch();
@@ -765,12 +774,14 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
       }
       if (!info) info = await call("data:stream", targetStreamId);
       if (gen !== nativeGen) return;
+      const shouldPlay = nativeLoadAutoplay;
+      nativePaused = !shouldPlay;
       await invokeRaw<void>("audio:command", {
         load: {
           url: info.url,
           protocol: info.protocol,
           startAtSec: opts.startAt ?? 0,
-          autoplay: opts.autoplay,
+          autoplay: shouldPlay,
           meta: {
             id: track.id,
             title: track.title,
@@ -781,7 +792,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
         },
       } satisfies NativeAudioCommand);
       if (info.snipped && targetStreamId === track.id && track.playability === "ok") events?.snippet(track);
-      if (!opts.autoplay) events?.paused();
+      if (!shouldPlay) events?.paused();
     } catch (err) {
       if (gen === nativeGen) {
         nativePaused = true;
@@ -800,7 +811,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
   active.applyLevel();
   events?.loading();
   const ok = await active.load(track, opts);
-  if (ok && !opts.autoplay) events?.paused();
+  if (ok && !active.loadAutoplay) events?.paused();
 }
 
 export function stop() {
@@ -810,6 +821,7 @@ export function stop() {
     nativeStreamId = 0;
     nativeTime = 0;
     nativeDuration = 0;
+    nativeLoadAutoplay = false;
     nativePaused = true;
     nativePrefetchSentId = 0;
     nativeFftBins.fill(0);
@@ -826,21 +838,30 @@ export function stop() {
 export function play() {
   if (isTauri()) {
     if (!nativeTrack) return;
+    nativeLoadAutoplay = true;
     void sendNativeCommand("play");
     return;
   }
   if (!active.track) return;
+  active.loadAutoplay = true;
   void ctx?.resume();
   void active.audio.play().catch(() => events?.paused());
 }
 
 export function pause() {
   if (isTauri()) {
+    nativeLoadAutoplay = false;
+    nativePaused = true;
     void sendNativeCommand("pause");
+    events?.paused();
     return;
   }
   endFade();
+  active.loadAutoplay = false;
+  active.starting = false;
+  const wasPaused = active.audio.paused;
   active.audio.pause();
+  if (wasPaused) events?.paused();
 }
 
 export function seek(seconds: number) {

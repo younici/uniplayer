@@ -6,6 +6,8 @@ import { useT } from "@/i18n";
 import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { duration } from "@/lib/format";
+import { useConnectBar } from "@/lib/useConnectBar";
+import type { RepeatMode } from "@shared/ipc";
 import { player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
 import { useNav } from "@/state/nav";
 import { useRoom } from "@/state/room";
@@ -151,20 +153,19 @@ function Halo({ track, size }: { track: Track; size: number }) {
   );
 }
 
-function Elapsed() {
+function Elapsed({ override }: { override?: number }) {
   const position = usePosition((s) => s.position);
-  return <span className="font-type text-xs tabular-nums text-muted">{duration(position * 1000)}</span>;
+  const shown = override !== undefined ? override : position;
+  return <span className="font-type text-xs tabular-nums text-muted">{duration(shown * 1000)}</span>;
 }
 
 /** Studio, full screen: the volume under the transport. */
-function FullVolume({ width }: { width: number }) {
+function FullVolume({ width, volume, muted, onSetVolume, onToggleMute }: { width: number; volume: number; muted: boolean; onSetVolume: (next: number) => void; onToggleMute: () => void }) {
   const t = useT();
-  const volume = usePlayer((s) => s.volume);
-  const muted = usePlayer((s) => s.muted);
   const shown = muted ? 0 : volume;
   return (
     <div className="mt-3 flex items-center gap-2.5" style={{ width }}>
-      <button type="button" onClick={player.toggleMute} aria-label={muted ? t.unmute : t.mute} title={muted ? t.unmute : t.mute} className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted hover:text-text">
+      <button type="button" onClick={onToggleMute} aria-label={muted ? t.unmute : t.mute} title={muted ? t.unmute : t.mute} className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted hover:text-text">
         <Icon name={muted || volume === 0 ? "mute" : "volume"} size={16} />
       </button>
       <input
@@ -174,8 +175,8 @@ function FullVolume({ width }: { width: number }) {
         step={0.01}
         value={shown}
         aria-label={t.volume}
-        onChange={(e) => player.setVolume(Number(e.target.value))}
-        onWheel={(e) => player.setVolume(volume + (e.deltaY < 0 ? 0.05 : -0.05))}
+        onChange={(e) => onSetVolume(Number(e.target.value))}
+        onWheel={(e) => onSetVolume(volume + (e.deltaY < 0 ? 0.05 : -0.05))}
         className="s-vol !w-auto flex-1"
         style={{ "--fill": `${shown * 100}%` } as CSSProperties}
       />
@@ -183,25 +184,64 @@ function FullVolume({ width }: { width: number }) {
   );
 }
 
-function StudioPlay() {
+function StudioPlay({ active, onToggle }: { active: boolean; onToggle: () => void }) {
   const t = useT();
-  const status = usePlayer((s) => s.status);
-  const active = status === "playing" || status === "loading";
   return (
-    <button type="button" onClick={player.toggle} aria-label={active ? t.pause : t.play} title={active ? t.pause : t.play} className="s-pp h-[52px] w-[52px]">
+    <button type="button" onClick={onToggle} aria-label={active ? t.pause : t.play} title={active ? t.pause : t.play} className="s-pp h-[52px] w-[52px]">
       <Icon name={active ? "pause" : "play"} size={22} />
     </button>
   );
 }
 
+interface StageProps {
+  track: Track;
+  sound: Track | null;
+  showRemote: boolean;
+  remotePos: number;
+  durationS: number;
+  active: boolean;
+  repeat: RepeatMode;
+  shuffle: boolean;
+  volume: number;
+  muted: boolean;
+  inRoom: boolean;
+  roomMember: boolean;
+  onToggle: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+  onShuffle: () => void;
+  onRepeat: () => void;
+  onRemoteSeek: (pos: number) => void;
+  onSetVolume: (next: number) => void;
+  onToggleMute: () => void;
+}
+
 /** Cover, title, waveform and transport, sized to the space they have. */
-function Stage({ track, sound }: { track: Track; sound: Track | null }) {
+function Stage({
+  track,
+  sound,
+  showRemote,
+  remotePos,
+  durationS,
+  active,
+  repeat,
+  shuffle,
+  volume,
+  muted,
+  inRoom,
+  roomMember,
+  onToggle,
+  onPrev,
+  onNext,
+  onShuffle,
+  onRepeat,
+  onRemoteSeek,
+  onSetVolume,
+  onToggleMute,
+}: StageProps) {
   const t = useT();
   const go = useNav((s) => s.go);
   const close = useUi((s) => s.closeFull);
-  const repeat = usePlayer((s) => s.repeat);
-  const shuffle = usePlayer((s) => s.shuffle);
-  const durationS = usePlayer((s) => s.duration);
   // Spectrum → White / Accent colours the waveform and the ♥ here too
   const white = useSettings((s) => s.prefs.spectrum.color === "white");
   const box = useRef<HTMLDivElement>(null);
@@ -248,21 +288,39 @@ function Stage({ track, sound }: { track: Track; sound: Track | null }) {
         <AddToPlaylistButton track={track} />
       </div>
       <div className="np-ui mt-3" style={{ width }}>
-        {sound ? <Waveform key={sound.id} track={sound} height={34} white={white} /> : <div className="h-[34px]" />}
+        {showRemote ? (
+          <div className="flex h-[34px] items-center">
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, durationS)}
+              step={0.5}
+              value={Math.min(remotePos, Math.max(1, durationS))}
+              aria-label={t.seek}
+              onChange={(e) => onRemoteSeek(Number(e.target.value))}
+              className="s-vol !w-full"
+              style={{ "--fill": `${durationS > 0 ? Math.min(100, (remotePos / durationS) * 100) : 0}%` } as CSSProperties}
+            />
+          </div>
+        ) : sound ? (
+          <Waveform key={sound.id} track={sound} height={34} white={white} />
+        ) : (
+          <div className="h-[34px]" />
+        )}
         <div className="mt-1 flex justify-between">
-          <Elapsed />
+          <Elapsed override={showRemote ? remotePos : undefined} />
           <span className="font-type text-xs tabular-nums text-muted">{duration((durationS || 0) * 1000)}</span>
         </div>
       </div>
       <div className="np-ui mt-2 flex items-center justify-between" style={{ width }}>
-        <IconButton icon="shuffle" label={t.shuffle} on={shuffle} aria-pressed={shuffle} onClick={player.toggleShuffle} />
-        <IconButton icon="prev" label={t.previous} onClick={player.prev} />
-        <StudioPlay />
-        <IconButton icon="next" label={t.next} onClick={player.next} />
-        <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off"} onClick={player.cycleRepeat} />
+        <IconButton icon="shuffle" label={t.shuffle} on={shuffle && !inRoom} aria-pressed={shuffle && !inRoom} disabled={inRoom} onClick={onShuffle} />
+        <IconButton icon="prev" label={t.previous} disabled={roomMember} onClick={onPrev} />
+        <StudioPlay active={active} onToggle={onToggle} />
+        <IconButton icon="next" label={t.next} disabled={roomMember} onClick={onNext} />
+        <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off" && !inRoom} disabled={inRoom} onClick={onRepeat} />
       </div>
       <div className="np-ui">
-        <FullVolume width={width} />
+        <FullVolume width={width} volume={volume} muted={muted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
       </div>
     </div>
   );
@@ -287,16 +345,16 @@ function sweep(words: string[], start: number, next: number, now: number) {
  * times only), the lines around it soften with distance. It follows the song unless you scrolled in the last 4 s; a
  * click on a line jumps there.
  */
-function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
+function SweepLines({ lines, remotePos, onSeek }: { lines: NonNullable<Lyrics["synced"]>; remotePos?: number; onSeek?: (seconds: number) => void }) {
   const t = useT();
   const box = useRef<HTMLDivElement>(null);
   const userScroll = useRef(0);
   const activeLineCache = useRef<{ lines: NonNullable<Lyrics["synced"]>; cur: number; spans: HTMLElement[]; lastK: string[] } | null>(null);
   const [at, setAt] = useState(-1);
   const words = useMemo(() => lines.map((l) => l.text.split(/\s+/).filter(Boolean)), [lines]);
+  const isRemoteMode = remotePos !== undefined;
 
-  const paint = () => {
-    const now = currentTime() + 0.2;
+  const paintAt = (now: number) => {
     let cur = -1;
     for (let i = 0; i < lines.length; i++) if (lines[i]!.t <= now) cur = i;
     else break;
@@ -328,21 +386,43 @@ function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
       }
     }
   };
+  const paintLocal = () => paintAt(currentTime() + 0.2);
   // 15 times a second while the window is visible behind another one (a second screen): fast rap changes lines more
   // often than the player's time updates come
-  usePlayingLoop(paint, paint, [lines], 66);
+  usePlayingLoop(
+    () => {
+      if (!isRemoteMode) paintLocal();
+    },
+    () => {
+      if (!isRemoteMode) paintLocal();
+    },
+    [lines, isRemoteMode],
+    66,
+  );
   // paused, a seek still moves the light; new times show at once
   useEffect(
     () => {
-      const first = requestAnimationFrame(paint);
-      const off = usePosition.subscribe(() => usePlayer.getState().status !== "playing" && paint());
+      if (isRemoteMode) return;
+      const first = requestAnimationFrame(paintLocal);
+      const off = usePosition.subscribe(() => usePlayer.getState().status !== "playing" && paintLocal());
       return () => {
         cancelAnimationFrame(first);
         off();
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [lines],
+    [lines, isRemoteMode],
+  );
+
+  // when controlling a remote device, sync active lyric line to live remote position
+  useEffect(
+    () => {
+      if (remotePos === undefined) return;
+      const raf = requestAnimationFrame(() => paintAt(remotePos + 0.2));
+      return () => cancelAnimationFrame(raf);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lines, remotePos],
   );
 
   // lines coming quicker than every 1.5 s (fast rap): the easing would keep them behind the voice
@@ -370,7 +450,8 @@ function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
             data-line={i}
             onClick={() => {
               userScroll.current = 0;
-              player.seek(l.t);
+              if (onSeek) onSeek(l.t);
+              else player.seek(l.t);
             }}
             className={`np-line ${i === at ? "on" : d === 1 ? "near" : d > 2 ? "far" : ""}`}
           >
@@ -399,11 +480,11 @@ function SweepLines({ lines }: { lines: NonNullable<Lyrics["synced"]> }) {
 }
 
 /** The right side: synced words, plain words (until they are synced, when Auto-sync is on), or nothing. */
-function Words({ track }: { track: Track }) {
+function Words({ track, remotePos, onSeek }: { track: Track; remotePos?: number; onSeek?: (seconds: number) => void }) {
   const q = useShownLyrics(track);
   const l = q.data;
   if (q.isPending) return <LyricsSkeleton />;
-  if (l?.synced?.length) return <SweepLines key={l.aligned ? "aligned" : "source"} lines={l.synced} />;
+  if (l?.synced?.length) return <SweepLines key={l.aligned ? "aligned" : "source"} lines={l.synced} remotePos={remotePos} onSeek={onSeek} />;
   if (l?.plain)
     return (
       <div className="np-lines h-full overflow-y-auto pr-10" data-keys-own>
@@ -432,7 +513,7 @@ const TABS: { id: FullTab; icon: "lyrics" | "queue" | "wave" }[] = [
  * The stage keeps its width; without a right side it glides to the middle (and grows a little for Visualizer) instead
  * of jumping there, and the right side fades in and out.
  */
-function StudioBody({ track, sound, right, scale, bottom, children }: { track: Track; sound: Track | null; right: boolean; scale: number; bottom: number; children: ReactNode }) {
+function StudioBody({ stage, right, scale, bottom, children }: { stage: StageProps; right: boolean; scale: number; bottom: number; children: ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
   const [inner, setInner] = useState(0);
   useLayoutEffect(() => {
@@ -451,7 +532,7 @@ function StudioBody({ track, sound, right, scale, bottom, children }: { track: T
   return (
     <div ref={box} className="absolute inset-x-0 bottom-0 top-12 flex min-h-0 gap-6 pl-6 pr-14" style={{ paddingBottom: bottom }}>
       <motion.div className="flex min-h-0 shrink-0" style={{ width }} initial={false} animate={{ x, scale }} transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}>
-        <Stage track={track} sound={sound} />
+        <Stage {...stage} />
       </motion.div>
       <AnimatePresence initial={false}>
         {right && (
@@ -515,9 +596,42 @@ function StudioFull() {
   const setTab = useUi((s) => s.setFullTab);
   const appearance = useUi((s) => s.appearance);
   const setAppearance = useUi((s) => s.setAppearance);
-  const track = useCurrentTrack();
-  const sound = useStreamTrack(track);
+  const localTrack = useCurrentTrack();
+  const localSound = useStreamTrack(localTrack);
+  const localStatus = usePlayer((s) => s.status);
+  const localRepeat = usePlayer((s) => s.repeat);
+  const localShuffle = usePlayer((s) => s.shuffle);
+  const localDurationS = usePlayer((s) => s.duration);
+  const inRoom = useRoom((s) => !!s.room);
+  const roomMember = useRoom((s) => !!s.room && s.room.host !== s.me);
   const from = useSourceLabel();
+  const {
+    connectOpen,
+    setConnectOpen,
+    remoteActive,
+    remoteDevice,
+    showRemote,
+    shownRemote,
+    remoteDurationS,
+    remotePos,
+    remoteVolume,
+    remoteMuted,
+    onToggle,
+    onPrev,
+    onNext,
+    onShuffle,
+    onRepeat,
+    onRemoteSeek,
+    onSetVolume,
+    onToggleMute,
+  } = useConnectBar();
+
+  const track = shownRemote ? shownRemote.track : localTrack;
+  const sound = showRemote ? null : localSound;
+  const active = showRemote ? !!shownRemote?.playing : localStatus === "playing" || localStatus === "loading";
+  const repeat = shownRemote ? shownRemote.repeat : localRepeat;
+  const shuffle = shownRemote ? shownRemote.shuffle : localShuffle;
+  const durationS = showRemote ? remoteDurationS : localDurationS;
 
   // Esc leaves the full screen player, unless something on top of it takes the key: a menu, a sheet or a dialog
   // closes itself on the same press (its element is still in the page while this runs), and a text field keeps it
@@ -561,11 +675,19 @@ function StudioFull() {
     >
       <div className="absolute inset-0 bg-[rgba(4,4,7,0.22)]" />
       <header className="s-ftb">
-        {track && from && (
-          <div className="s-from s-glass">
-            <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[3px] bg-white/10">{track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
-            {t.playingFrom} <b className="truncate">{from}</b>
-          </div>
+        {showRemote && remoteDevice ? (
+          <button type="button" onClick={() => setConnectOpen(true)} className="s-from s-glass text-[var(--accent)] hover:underline">
+            <span className={`inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--accent)] ${shownRemote?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
+            <b className="truncate">{t.connectPlayingOn(remoteDevice.name)}</b>
+          </button>
+        ) : (
+          track &&
+          from && (
+            <div className="s-from s-glass">
+              <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[3px] bg-white/10">{track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}</span>
+              {t.playingFrom} <b className="truncate">{from}</b>
+            </div>
+          )
         )}
         <div className="ml-auto flex h-full items-center gap-1.5">
           {listeners && (
@@ -584,6 +706,16 @@ function StudioFull() {
               {t.sendToFriends}
             </button>
           )}
+          <button
+            type="button"
+            className={`s-ib s-glass relative !h-[30px] !w-[30px] ${remoteActive || connectOpen ? "on" : ""}`}
+            onClick={() => setConnectOpen(true)}
+            aria-label={t.connectDevices}
+            title={t.connectDevices}
+          >
+            <Icon name="device" size={14} />
+            {remoteActive && <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 h-[5px] w-[5px] rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />}
+          </button>
           <button type="button" className="s-ib s-glass !h-[30px] !w-[30px]" onClick={close} aria-label={t.fullPlayerClose} title={t.fullPlayerClose}>
             <Icon name="collapse" size={14} />
           </button>
@@ -593,7 +725,33 @@ function StudioFull() {
         </div>
       </header>
       {track ? (
-        <StudioBody track={track} sound={sound} right={right} scale={tab === "visualizer" ? 1.08 : 1} bottom={bottomBand ? spec.height + 72 : 56}>
+        <StudioBody
+          stage={{
+            track,
+            sound,
+            showRemote,
+            remotePos,
+            durationS,
+            active,
+            repeat,
+            shuffle,
+            volume: remoteVolume,
+            muted: remoteMuted,
+            inRoom,
+            roomMember,
+            onToggle,
+            onPrev,
+            onNext,
+            onShuffle,
+            onRepeat,
+            onRemoteSeek,
+            onSetVolume,
+            onToggleMute,
+          }}
+          right={right}
+          scale={tab === "visualizer" ? 1.08 : 1}
+          bottom={bottomBand ? spec.height + 72 : 56}
+        >
           {tab === "queue" ? (
             <div className="s-fullq flex min-h-0 w-full max-w-[460px] flex-col overflow-y-auto">{listeners ? <RoomPanel /> : <QueueList />}</div>
           ) : searching ? (
@@ -602,7 +760,7 @@ function StudioFull() {
             </div>
           ) : (
             <div className="flex min-h-0 w-full max-w-[640px]">
-              <Words key={track.id} track={track} />
+              <Words key={track.id} track={track} remotePos={showRemote ? remotePos : undefined} onSeek={showRemote ? onRemoteSeek : undefined} />
             </div>
           )}
         </StudioBody>
@@ -642,7 +800,7 @@ function StudioFull() {
         </p>
       )}
       {track && tab === "lyrics" && <ReviewBar track={track} />}
-      {track && bottomBand && <BottomSpectrum look={spec} />}
+      {track && !showRemote && bottomBand && <BottomSpectrum look={spec} />}
       <SpectrumPopover open={specOpen} onClose={() => setSpecOpen(false)} />
       <div className="s-dock s-glass">
         <div className="flex gap-0.5" role="tablist" aria-label={t.nowPlaying}>
