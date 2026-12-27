@@ -54,7 +54,7 @@ const GENRE_FAMILY_RULES: readonly { family: GenreFamily; pattern: RegExp }[] = 
   },
   {
     family: "hiphop",
-    pattern: / (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|рэп|хип хоп|трэп|фонк|дрилл?) /u,
+    pattern: / (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|plugg|rage|emo rap|рэп|хип хоп|трэп|фонк|дрилл?|кальян|андеграунд рэп) /u,
   },
   {
     family: "rnb",
@@ -62,17 +62,17 @@ const GENRE_FAMILY_RULES: readonly { family: GenreFamily; pattern: RegExp }[] = 
   },
   {
     family: "pop",
-    pattern: / (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|pop|поп|попса) /u,
+    pattern: / (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|glitchcore|digicore|pop|поп|попса|гиперпоп) /u,
   },
   {
     family: "electronic",
     pattern:
-      / (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс) /u,
+      / (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|witch house|darkwave|coldwave|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс|вичуха|дарквейв) /u,
   },
   {
     family: "rock",
     pattern:
-      / (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|инди|альтернатив\p{L}*) /u,
+      / (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|пост панк|постпанк|инди|альтернатив\p{L}*|шугейз|эмо) /u,
   },
   {
     family: "jazz",
@@ -130,12 +130,20 @@ const PLAYABILITY_SCORE_V3: Record<Playability, number> = {
 };
 
 const DEFAULT_TEMPERATURE: Record<AutopilotMode, number> = {
-  similar: 0.55,
-  familiar: 0.45,
-  discovery: 1.1,
+  similar: 0.38,
+  familiar: 0.32,
+  discovery: 1.0,
 };
 
-const SOFTMAX_TOP_K = 12;
+const SOFTMAX_TOP_K: Record<AutopilotMode, number> = {
+  similar: 6,
+  familiar: 5,
+  discovery: 12,
+};
+
+function softmaxTopK(mode: AutopilotMode): number {
+  return SOFTMAX_TOP_K[mode];
+}
 
 const LETTER_RE = /\p{L}/gu;
 const CYRILLIC_RE = /\p{Script=Cyrillic}/u;
@@ -241,6 +249,28 @@ export function normalizeAutopilotTags(tags?: string[]): string[] {
   return out;
 }
 
+const ADJACENT_GENRE_FAMILIES: Readonly<Partial<Record<GenreFamily, readonly GenreFamily[]>>> = {
+  electronic: ["pop", "chill"],
+  pop: ["electronic", "rock", "rnb", "latin"],
+  chill: ["electronic", "jazz"],
+  rock: ["pop", "metal", "country"],
+  metal: ["rock"],
+  rnb: ["pop", "hiphop", "jazz"],
+  hiphop: ["rnb"],
+  jazz: ["chill", "rnb"],
+  latin: ["pop"],
+  country: ["rock"],
+};
+
+/**
+ * Returns true when two distinct genre families are soft-adjacent (e.g. `electronic` and `pop`,
+ * or `rnb` and `hiphop`) so cross-overs incur only a gentle penalty rather than a hard vibe clash.
+ */
+export function areAdjacentGenreFamilies(a: GenreFamily, b: GenreFamily): boolean {
+  if (a === b) return false;
+  return ADJACENT_GENRE_FAMILIES[a]?.includes(b) ?? false;
+}
+
 /**
  * Classifies a free-text SoundCloud genre string into a canonical genre family, returning `null`
  * for empty, `"Other"`, `"None"`, `"Unknown"`, spoken, or unrecognized labels so they stay neutral.
@@ -254,6 +284,30 @@ export function classifyGenreFamily(genre: string | null | undefined): GenreFami
   const padded = ` ${normalized} `;
   for (const rule of GENRE_FAMILY_RULES) {
     if (rule.pattern.test(padded)) return rule.family;
+  }
+  return null;
+}
+
+/**
+ * Classifies a track into a canonical genre family by checking its `genre` string first and
+ * falling back to its normalized `tags` when `genre` is empty, neutral, or unrecognized.
+ */
+export function classifyTrackGenreFamily(
+  genre: string | null | undefined,
+  tags?: readonly string[] | null,
+): GenreFamily | null {
+  if (genre) {
+    const normalized = collapseWords(stripDiacritics(genre));
+    if (normalized && SPOKEN_GENRE_RE.test(normalized)) {
+      return null;
+    }
+  }
+  const direct = classifyGenreFamily(genre);
+  if (direct) return direct;
+  if (!tags || tags.length === 0) return null;
+  for (const tag of tags) {
+    const fam = classifyGenreFamily(tag);
+    if (fam) return fam;
   }
   return null;
 }
@@ -656,7 +710,7 @@ function orderCoherentIndices(tracks: Track[], opts?: OrderBatchOptions): number
         : null;
     return {
       artist: keyOf(track),
-      family: classifyGenreFamily(track.genre),
+      family: classifyTrackGenreFamily(track.genre, track.tags),
       tags,
       script: detectTrackScript(track.title, track.artist),
       logPlays,
@@ -740,12 +794,13 @@ function sampleSoftmaxIndex(
   eligibleIndices: number[],
   getScore: (poolIndex: number) => number,
   temperature: number,
+  topK: number,
   rng: () => number,
 ): number {
   const first = eligibleIndices[0]!;
   if (temperature <= 0 || eligibleIndices.length <= 1) return first;
 
-  const top = eligibleIndices.slice(0, SOFTMAX_TOP_K);
+  const top = eligibleIndices.slice(0, topK);
   if (top.length <= 1) return first;
 
   const maxScore = getScore(top[0]!);
@@ -808,9 +863,9 @@ export function rankAutopilotCandidatesDetailed(
         seedGenres.add(g);
         if (SPOKEN_GENRE_RE.test(g)) seedIsSpoken = true;
       }
-      const fam = classifyGenreFamily(st.genre);
-      if (fam) seedFamilies.add(fam);
     }
+    const fam = isV3 ? classifyTrackGenreFamily(st.genre, st.tags) : classifyGenreFamily(st.genre);
+    if (fam) seedFamilies.add(fam);
     if (st.tags) {
       for (const tag of st.tags) {
         const normTag = collapseWords(stripDiacritics(tag));
@@ -912,26 +967,84 @@ export function rankAutopilotCandidatesDetailed(
     return matches;
   };
 
+  interface SeedGroupStats {
+    bestRank: number;
+    bestWeightedRrf: number;
+    listCount: number;
+  }
+
+  const canonicalSeedKey = (seedIndex: number): number => {
+    const explicitId = opts.seedIds?.[seedIndex];
+    if (isValidTrackId(explicitId)) return explicitId;
+    const trackId = seedTracks[seedIndex]?.id;
+    if (isValidTrackId(trackId)) return trackId;
+    return -(seedIndex + 1);
+  };
+
   let prepared = candidateEntries.map((entry) => {
-    const candFamily = classifyGenreFamily(entry.track.genre);
+    const candFamily = isV3
+      ? classifyTrackGenreFamily(entry.track.genre, entry.track.tags)
+      : classifyGenreFamily(entry.track.genre);
     const tagMatches = countTagMatches(entry.track);
     const candScript = detectTrackScript(entry.track.title, entry.track.artist);
     const scriptMismatch =
       dominantSeedScript !== null && candScript !== "mixed" && candScript !== dominantSeedScript;
 
-    let singleSeedRank20Plus = false;
-    if (entry.seedRanks.size === 1) {
-      for (const rank of entry.seedRanks.values()) {
-        if (rank >= 20) singleSeedRank20Plus = true;
+    const hasFamilyMatch = candFamily !== null && seedFamilies.has(candFamily);
+    let isAdjacentFamily = false;
+    if (!hasFamilyMatch && candFamily !== null && seedFamilies.size > 0) {
+      for (const sf of seedFamilies) {
+        if (areAdjacentGenreFamilies(candFamily, sf)) {
+          isAdjacentFamily = true;
+          break;
+        }
       }
     }
-    const hasFamilyMatch = candFamily !== null && seedFamilies.has(candFamily);
+    const hardGenreMismatch =
+      isV3 && candFamily !== null && seedFamilies.size > 0 && !hasFamilyMatch && !isAdjacentFamily;
+
+    const seedGroups = new Map<number, SeedGroupStats>();
+    if (isV3) {
+      for (const [seedIndex, rank] of entry.seedRanks) {
+        const key = canonicalSeedKey(seedIndex);
+        const weight = opts.seedWeights?.[seedIndex] ?? 1;
+        const weightedRrf = weight * (42 / (12 + rank));
+        const existingGroup = seedGroups.get(key);
+        if (existingGroup) {
+          if (rank < existingGroup.bestRank) existingGroup.bestRank = rank;
+          if (weightedRrf > existingGroup.bestWeightedRrf) existingGroup.bestWeightedRrf = weightedRrf;
+          existingGroup.listCount++;
+        } else {
+          seedGroups.set(key, {
+            bestRank: rank,
+            bestWeightedRrf: weightedRrf,
+            listCount: 1,
+          });
+        }
+      }
+    }
+
+    let singleUniqueSeedLowRank = false;
+    if (isV3 && seedGroups.size === 1) {
+      for (const group of seedGroups.values()) {
+        if (group.bestRank >= 18) singleUniqueSeedLowRank = true;
+      }
+    }
+
     const isOutlier =
-      isV3 && singleSeedRank20Plus && !hasFamilyMatch && tagMatches === 0 && scriptMismatch;
+      isV3 &&
+      singleUniqueSeedLowRank &&
+      !hasFamilyMatch &&
+      tagMatches === 0 &&
+      (scriptMismatch || hardGenreMismatch);
 
     return {
       entry,
       candFamily,
+      hasFamilyMatch,
+      isAdjacentFamily,
+      hardGenreMismatch,
+      seedGroups,
       tagMatches,
       scriptMismatch,
       isOutlier,
@@ -945,54 +1058,74 @@ export function rankAutopilotCandidatesDetailed(
     }
   }
 
-  const scored = prepared.map(({ entry, candFamily, tagMatches, scriptMismatch }) => {
-    const { track } = entry;
-    const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
+  const scored = prepared.map(
+    ({
+      entry,
+      candFamily,
+      hasFamilyMatch,
+      isAdjacentFamily,
+      hardGenreMismatch,
+      seedGroups,
+      tagMatches,
+      scriptMismatch,
+    }) => {
+      const { track } = entry;
+      const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
 
-    let rrf = 0;
-    const rrfNum = isV3 ? 42 : 12;
-    for (const [seedIndex, rank] of entry.seedRanks) {
-      const weight = opts.seedWeights?.[seedIndex] ?? 1;
-      rrf += weight * (rrfNum / (12 + rank));
-    }
-    const coOccurrence = (entry.seedRanks.size - 1) * (isV3 ? 1.8 : 2.5);
-
-    const playabilityBonus = preferFullPlayable
-      ? (isV3 ? PLAYABILITY_SCORE_V3 : PLAYABILITY_SCORE_V2)[track.playability]
-      : 0;
-
-    let genreTagScore = 0;
-    if (isV3) {
-      if (candFamily && seedFamilies.has(candFamily)) genreTagScore += 0.8;
-      if (candGenre && !seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
-      if (candFamily && opts.penalizedGenreFamilies) {
-        const famPenalty = opts.penalizedGenreFamilies.get(candFamily);
-        if (typeof famPenalty === "number" && Number.isFinite(famPenalty) && famPenalty > 0) {
-          genreTagScore -= Math.min(1.5, famPenalty * 0.6);
+      let rrf = 0;
+      let coOccurrence: number;
+      if (isV3) {
+        for (const group of seedGroups.values()) {
+          rrf += group.bestWeightedRrf;
+          if (group.listCount >= 2) rrf += 0.35;
         }
+        coOccurrence = Math.max(0, seedGroups.size - 1) * 1.8;
+      } else {
+        for (const [seedIndex, rank] of entry.seedRanks) {
+          const weight = opts.seedWeights?.[seedIndex] ?? 1;
+          rrf += weight * (12 / (12 + rank));
+        }
+        coOccurrence = (entry.seedRanks.size - 1) * 2.5;
       }
-      if (penalizedTags.size > 0 && track.tags && track.tags.length > 0) {
-        let sumPenalizedTagWeight = 0;
-        const seenPenalized = new Set<string>();
-        for (const tag of track.tags) {
-          const norm = collapseWords(stripDiacritics(tag));
-          if (!norm || seenPenalized.has(norm)) continue;
-          seenPenalized.add(norm);
-          const tagWeight = penalizedTags.get(norm);
-          if (tagWeight !== undefined) sumPenalizedTagWeight += tagWeight;
-        }
-        if (sumPenalizedTagWeight > 0) {
-          genreTagScore -= Math.min(1.0, sumPenalizedTagWeight * 0.35);
-        }
-      }
-    } else if (candGenre) {
-      if (seedGenres.has(candGenre)) genreTagScore += 1.2;
-      if (!seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
-    }
 
-    if (tagMatches > 0) {
-      genreTagScore += isV3 ? Math.min(0.6, tagMatches * 0.3) : Math.min(0.8, tagMatches * 0.4);
-    }
+      const playabilityBonus = preferFullPlayable
+        ? (isV3 ? PLAYABILITY_SCORE_V3 : PLAYABILITY_SCORE_V2)[track.playability]
+        : 0;
+
+      let genreTagScore = 0;
+      if (isV3) {
+        if (hasFamilyMatch) genreTagScore += 0.8;
+        else if (isAdjacentFamily) genreTagScore -= 0.5;
+        else if (hardGenreMismatch) genreTagScore -= 2.2;
+        if (candGenre && !seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
+        if (candFamily && opts.penalizedGenreFamilies) {
+          const famPenalty = opts.penalizedGenreFamilies.get(candFamily);
+          if (typeof famPenalty === "number" && Number.isFinite(famPenalty) && famPenalty > 0) {
+            genreTagScore -= Math.min(1.5, famPenalty * 0.6);
+          }
+        }
+        if (penalizedTags.size > 0 && track.tags && track.tags.length > 0) {
+          let sumPenalizedTagWeight = 0;
+          const seenPenalized = new Set<string>();
+          for (const tag of track.tags) {
+            const norm = collapseWords(stripDiacritics(tag));
+            if (!norm || seenPenalized.has(norm)) continue;
+            seenPenalized.add(norm);
+            const tagWeight = penalizedTags.get(norm);
+            if (tagWeight !== undefined) sumPenalizedTagWeight += tagWeight;
+          }
+          if (sumPenalizedTagWeight > 0) {
+            genreTagScore -= Math.min(1.0, sumPenalizedTagWeight * 0.35);
+          }
+        }
+      } else if (candGenre) {
+        if (seedGenres.has(candGenre)) genreTagScore += 1.2;
+        if (!seedIsSpoken && SPOKEN_GENRE_RE.test(candGenre)) genreTagScore -= 2.0;
+      }
+
+      if (tagMatches > 0) {
+        genreTagScore += isV3 ? Math.min(1.2, tagMatches * 0.4) : Math.min(0.8, tagMatches * 0.4);
+      }
 
     const dur = track.durationMs;
     let durationScore = 0;
@@ -1044,9 +1177,11 @@ export function rankAutopilotCandidatesDetailed(
     const scriptPenalty = isV3 && scriptMismatch ? -1.5 : 0;
     let popularityPenalty = 0;
     if (isV3 && seedMedianLogPlays !== null && typeof track.plays === "number" && Number.isFinite(track.plays) && track.plays >= 0) {
-      const gap = Math.abs(Math.log10(track.plays + 1) - seedMedianLogPlays);
-      if (gap > 2.0) {
-        popularityPenalty = -Math.min(1.5, (gap - 2.0) * 0.75);
+      const diff = Math.log10(track.plays + 1) - seedMedianLogPlays;
+      if (diff > 1.3) {
+        popularityPenalty = -Math.min(2.0, (diff - 1.3) * 0.9);
+      } else if (diff < -2.0) {
+        popularityPenalty = -Math.min(1.5, (-diff - 2.0) * 0.75);
       }
     }
     const jitter = isV3 ? 0 : rng() * (mode === "discovery" ? 1.5 : 1.0);
@@ -1128,7 +1263,7 @@ export function rankAutopilotCandidatesDetailed(
 
     const idx =
       scoringVersion === "v3"
-        ? sampleSoftmaxIndex(eligible, (poolIndex) => pool[poolIndex]!.score, temperature, rng)
+        ? sampleSoftmaxIndex(eligible, (poolIndex) => pool[poolIndex]!.score, temperature, softmaxTopK(mode), rng)
         : eligible[0]!;
 
     const [picked] = pool.splice(idx, 1);

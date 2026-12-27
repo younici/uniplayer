@@ -450,7 +450,7 @@ test("rankAutopilotCandidates prefers higher RRF rank, full playability, and gen
   const seedTrack: Track = { ...makeTrack(800, "Seed Artist", "Seed Song"), genre: "Electronic", tags: ["house", "synth"] };
   const matching: Track = { ...makeTrack(801, "Match Artist", "Match"), genre: "electronic", tags: ["House", "synth"] };
   const spoken: Track = { ...makeTrack(802, "Talk Host", "Daily Talk"), genre: "Podcast", tags: ["talk"] };
-  const neutral: Track = { ...makeTrack(803, "Other Artist", "Other"), genre: "Indie", tags: ["guitar"] };
+  const neutral: Track = { ...makeTrack(803, "Other Artist", "Other"), genre: "Other", tags: ["guitar"] };
 
   const genreRanked = rankAutopilotCandidates([[spoken, neutral, matching]], {
     recentIds: new Set(),

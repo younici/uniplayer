@@ -152,8 +152,6 @@ const SPOKEN_GENRE_PATTERN: &str =
 
 const NEUTRAL_GENRE_PATTERN: &str = r"^(?:other|none|unknown|misc|various|другое|разное)$";
 
-const SOFTMAX_TOP_K: usize = 12;
-
 const GENRE_FAMILY_PATTERNS: &[(GenreFamily, &str)] = &[
     (
         GenreFamily::Metal,
@@ -165,7 +163,7 @@ const GENRE_FAMILY_PATTERNS: &[(GenreFamily, &str)] = &[
     ),
     (
         GenreFamily::Hiphop,
-        r" (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|рэп|хип хоп|трэп|фонк|дрилл?) ",
+        r" (?:hip ?hop|rap|trap|drill|phonk|boom ?bap|cloud rap|mumble|grime|gangsta|underground rap|plugg|rage|emo rap|рэп|хип хоп|трэп|фонк|дрилл?|кальян|андеграунд рэп) ",
     ),
     (
         GenreFamily::Rnb,
@@ -173,15 +171,15 @@ const GENRE_FAMILY_PATTERNS: &[(GenreFamily, &str)] = &[
     ),
     (
         GenreFamily::Pop,
-        r" (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|pop|поп|попса) ",
+        r" (?:synth ?pop|hyper ?pop|electro ?pop|dance ?pop|indie ?pop|dream ?pop|k ?pop|j ?pop|c ?pop|europop|glitchcore|digicore|pop|поп|попса|гиперпоп) ",
     ),
     (
         GenreFamily::Electronic,
-        r" (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс) ",
+        r" (?:electronic|edm|house|tech house|deep house|future house|techno|dnb|drum (?:and )?bass|jungle|trance|psytrance|dubstep|riddim|electro|garage|uk garage|ukg|idm|breakbeat|breaks|hardstyle|synthwave|retrowave|vaporwave|future bass|bass music|witch house|darkwave|coldwave|club|dance|электрон\p{L}*|хаус|техно|транс|дабстеп|драм н бэйс|вичуха|дарквейв) ",
     ),
     (
         GenreFamily::Rock,
-        r" (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|инди|альтернатив\p{L}*) ",
+        r" (?:rock|punk|pop punk|post punk|indie|alternative|alt rock|grunge|shoegaze|emo|britpop|classic rock|hard rock|psychedelic|garage rock|math rock|рок|панк|пост панк|постпанк|инди|альтернатив\p{L}*|шугейз|эмо) ",
     ),
     (
         GenreFamily::Jazz,
@@ -475,10 +473,46 @@ fn playability_score(playability: Playability, version: AutopilotScoringVersion)
 
 fn default_temperature(mode: AutopilotMode) -> f64 {
     match mode {
-        AutopilotMode::Similar => 0.55,
-        AutopilotMode::Familiar => 0.45,
-        AutopilotMode::Discovery => 1.1,
+        AutopilotMode::Similar => 0.38,
+        AutopilotMode::Familiar => 0.32,
+        AutopilotMode::Discovery => 1.0,
     }
+}
+
+fn softmax_top_k(mode: AutopilotMode) -> usize {
+    match mode {
+        AutopilotMode::Similar => 6,
+        AutopilotMode::Familiar => 5,
+        AutopilotMode::Discovery => 12,
+    }
+}
+
+/// Returns `true` when two distinct genre families are soft-adjacent (e.g. `electronic` and `pop`,
+/// or `rnb` and `hiphop`) so cross-overs incur only a gentle penalty rather than a hard vibe clash.
+pub const fn are_adjacent_genre_families(a: GenreFamily, b: GenreFamily) -> bool {
+    matches!(
+        (a, b),
+        (GenreFamily::Electronic, GenreFamily::Pop)
+            | (GenreFamily::Pop, GenreFamily::Electronic)
+            | (GenreFamily::Electronic, GenreFamily::Chill)
+            | (GenreFamily::Chill, GenreFamily::Electronic)
+            | (GenreFamily::Rock, GenreFamily::Pop)
+            | (GenreFamily::Pop, GenreFamily::Rock)
+            | (GenreFamily::Rock, GenreFamily::Metal)
+            | (GenreFamily::Metal, GenreFamily::Rock)
+            | (GenreFamily::Rnb, GenreFamily::Pop)
+            | (GenreFamily::Pop, GenreFamily::Rnb)
+            | (GenreFamily::Rnb, GenreFamily::Hiphop)
+            | (GenreFamily::Hiphop, GenreFamily::Rnb)
+            | (GenreFamily::Jazz, GenreFamily::Chill)
+            | (GenreFamily::Chill, GenreFamily::Jazz)
+            | (GenreFamily::Jazz, GenreFamily::Rnb)
+            | (GenreFamily::Rnb, GenreFamily::Jazz)
+            | (GenreFamily::Pop, GenreFamily::Latin)
+            | (GenreFamily::Latin, GenreFamily::Pop)
+            | (GenreFamily::Rock, GenreFamily::Country)
+            | (GenreFamily::Country, GenreFamily::Rock)
+    )
 }
 
 /// Classifies a free-text SoundCloud genre string into a canonical genre family, returning `None`
@@ -499,6 +533,30 @@ pub fn classify_genre_family(genre: Option<&str>) -> Option<GenreFamily> {
             .is_some_and(|compiled| compiled.is_match(&padded))
         {
             return Some(*family);
+        }
+    }
+    None
+}
+
+/// Classifies a track into a canonical genre family by checking its `genre` string first and
+/// falling back to its normalized `tags` when `genre` is empty, neutral, or unrecognized.
+pub fn classify_track_genre_family(
+    genre: Option<&str>,
+    tags: Option<&[String]>,
+) -> Option<GenreFamily> {
+    if let Some(raw) = genre {
+        let normalized = collapse_words(&strip_diacritics(raw));
+        if !normalized.is_empty() && spoken_genre_re().is_some_and(|re| re.is_match(&normalized)) {
+            return None;
+        }
+    }
+    if let Some(fam) = classify_genre_family(genre) {
+        return Some(fam);
+    }
+    let raw_tags = tags?;
+    for tag in raw_tags {
+        if let Some(fam) = classify_genre_family(Some(tag.as_str())) {
+            return Some(fam);
         }
     }
     None
@@ -1171,7 +1229,7 @@ where
             let log_plays = track.plays.map(|p| (p as f64 + 1.0).log10());
             CoherentFeatures {
                 artist: key_of(track),
-                family: classify_genre_family(track.genre.as_deref()),
+                family: classify_track_genre_family(track.genre.as_deref(), track.tags.as_deref()),
                 tags,
                 script: detect_track_script(&track.title, &track.artist),
                 log_plays,
@@ -1298,6 +1356,7 @@ fn sample_softmax_index<R: FnMut() -> f64>(
     eligible_indices: &[usize],
     scores: &[f64],
     temperature: f64,
+    top_k: usize,
     rng: &mut R,
 ) -> usize {
     let Some(&first) = eligible_indices.first() else {
@@ -1306,7 +1365,7 @@ fn sample_softmax_index<R: FnMut() -> f64>(
     if temperature <= 0.0 || eligible_indices.len() <= 1 {
         return first;
     }
-    let top_len = eligible_indices.len().min(SOFTMAX_TOP_K);
+    let top_len = eligible_indices.len().min(top_k);
     let top = &eligible_indices[..top_len];
     if top.len() <= 1 {
         return first;
@@ -1440,9 +1499,14 @@ where
                 }
                 seed_genres.insert(g);
             }
-            if let Some(fam) = classify_genre_family(Some(genre.as_str())) {
-                seed_families.insert(fam);
-            }
+        }
+        let fam = if is_v3 {
+            classify_track_genre_family(st.genre.as_deref(), st.tags.as_deref())
+        } else {
+            classify_genre_family(st.genre.as_deref())
+        };
+        if let Some(fam) = fam {
+            seed_families.insert(fam);
         }
         if let Some(tags) = &st.tags {
             for tag in tags {
@@ -1603,9 +1667,37 @@ where
         matches
     };
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SeedKey {
+        TrackId(u64),
+        ListIndex(usize),
+    }
+
+    struct SeedGroupStats {
+        best_rank: usize,
+        best_weighted_rrf: f64,
+        list_count: usize,
+    }
+
+    let canonical_seed_key = |seed_index: usize| -> SeedKey {
+        let explicit_id = opts.seed_ids.get(seed_index).copied();
+        if let Some(id) = is_valid_track_id(explicit_id) {
+            return SeedKey::TrackId(id);
+        }
+        let track_id = opts.seed_tracks.get(seed_index).map(|t| t.id);
+        if let Some(id) = is_valid_track_id(track_id) {
+            return SeedKey::TrackId(id);
+        }
+        SeedKey::ListIndex(seed_index)
+    };
+
     struct PreparedEntry {
         entry: Entry,
         cand_family: Option<GenreFamily>,
+        has_family_match: bool,
+        is_adjacent_family: bool,
+        hard_genre_mismatch: bool,
+        seed_groups: HashMap<SeedKey, SeedGroupStats>,
         tag_matches: usize,
         script_mismatch: bool,
         is_outlier: bool,
@@ -1614,23 +1706,73 @@ where
     let mut prepared: Vec<PreparedEntry> = candidate_entries
         .into_iter()
         .map(|entry| {
-            let cand_family = classify_genre_family(entry.track.genre.as_deref());
+            let cand_family = if is_v3 {
+                classify_track_genre_family(
+                    entry.track.genre.as_deref(),
+                    entry.track.tags.as_deref(),
+                )
+            } else {
+                classify_genre_family(entry.track.genre.as_deref())
+            };
             let tag_matches = count_tag_matches(&entry.track);
             let cand_script = detect_track_script(&entry.track.title, &entry.track.artist);
             let script_mismatch = dominant_seed_script.is_some_and(|seed_script| {
                 cand_script != TrackScript::Mixed && cand_script != seed_script
             });
-            let single_seed_rank_20_plus =
-                entry.seed_ranks.len() == 1 && entry.seed_ranks.values().any(|&rank| rank >= 20);
             let has_family_match = cand_family.is_some_and(|fam| seed_families.contains(&fam));
+            let is_adjacent_family = !has_family_match
+                && cand_family.is_some_and(|fam| {
+                    !seed_families.is_empty()
+                        && seed_families
+                            .iter()
+                            .any(|&sf| are_adjacent_genre_families(fam, sf))
+                });
+            let hard_genre_mismatch = is_v3
+                && cand_family.is_some()
+                && !seed_families.is_empty()
+                && !has_family_match
+                && !is_adjacent_family;
+
+            let mut seed_groups: HashMap<SeedKey, SeedGroupStats> = HashMap::new();
+            if is_v3 {
+                for (&seed_index, &rank) in &entry.seed_ranks {
+                    let key = canonical_seed_key(seed_index);
+                    let weight = opts.seed_weights.get(seed_index).copied().unwrap_or(1.0);
+                    let weighted_rrf = weight * (42.0 / (12.0 + rank as f64));
+                    seed_groups
+                        .entry(key)
+                        .and_modify(|group| {
+                            if rank < group.best_rank {
+                                group.best_rank = rank;
+                            }
+                            if weighted_rrf > group.best_weighted_rrf {
+                                group.best_weighted_rrf = weighted_rrf;
+                            }
+                            group.list_count += 1;
+                        })
+                        .or_insert(SeedGroupStats {
+                            best_rank: rank,
+                            best_weighted_rrf: weighted_rrf,
+                            list_count: 1,
+                        });
+                }
+            }
+
+            let single_unique_seed_low_rank = is_v3
+                && seed_groups.len() == 1
+                && seed_groups.values().any(|group| group.best_rank >= 18);
             let is_outlier = is_v3
-                && single_seed_rank_20_plus
+                && single_unique_seed_low_rank
                 && !has_family_match
                 && tag_matches == 0
-                && script_mismatch;
+                && (script_mismatch || hard_genre_mismatch);
             PreparedEntry {
                 entry,
                 cand_family,
+                has_family_match,
+                is_adjacent_family,
+                hard_genre_mismatch,
+                seed_groups,
                 tag_matches,
                 script_mismatch,
                 is_outlier,
@@ -1656,6 +1798,10 @@ where
             let PreparedEntry {
                 entry,
                 cand_family,
+                has_family_match,
+                is_adjacent_family,
+                hard_genre_mismatch,
+                seed_groups,
                 tag_matches,
                 script_mismatch,
                 ..
@@ -1668,13 +1814,21 @@ where
                 .unwrap_or_default();
 
             let mut rrf = 0.0;
-            let rrf_num = if is_v3 { 42.0 } else { 12.0 };
-            for (&seed_index, &rank) in &entry.seed_ranks {
-                let weight = opts.seed_weights.get(seed_index).copied().unwrap_or(1.0);
-                rrf += weight * (rrf_num / (12.0 + rank as f64));
-            }
-            let co_occurrence =
-                (entry.seed_ranks.len().saturating_sub(1) as f64) * if is_v3 { 1.8 } else { 2.5 };
+            let co_occurrence = if is_v3 {
+                for group in seed_groups.values() {
+                    rrf += group.best_weighted_rrf;
+                    if group.list_count >= 2 {
+                        rrf += 0.35;
+                    }
+                }
+                (seed_groups.len().saturating_sub(1) as f64) * 1.8
+            } else {
+                for (&seed_index, &rank) in &entry.seed_ranks {
+                    let weight = opts.seed_weights.get(seed_index).copied().unwrap_or(1.0);
+                    rrf += weight * (12.0 / (12.0 + rank as f64));
+                }
+                (entry.seed_ranks.len().saturating_sub(1) as f64) * 2.5
+            };
 
             let playability_bonus = if opts.prefer_full_playable {
                 playability_score(track.playability, opts.scoring_version)
@@ -1684,10 +1838,14 @@ where
 
             let mut genre_tag_score = 0.0;
             if is_v3 {
+                if has_family_match {
+                    genre_tag_score += 0.8;
+                } else if is_adjacent_family {
+                    genre_tag_score -= 0.5;
+                } else if hard_genre_mismatch {
+                    genre_tag_score -= 2.2;
+                }
                 if let Some(fam) = cand_family {
-                    if seed_families.contains(&fam) {
-                        genre_tag_score += 0.8;
-                    }
                     if let Some(&w) = opts.penalized_genre_families.get(fam.as_str()) {
                         if w.is_finite() && w > 0.0 {
                             genre_tag_score -= (w * 0.6).min(1.5);
@@ -1728,7 +1886,7 @@ where
 
             if tag_matches > 0 {
                 genre_tag_score += if is_v3 {
-                    (tag_matches as f64 * 0.3).min(0.6)
+                    (tag_matches as f64 * 0.4).min(1.2)
                 } else {
                     (tag_matches as f64 * 0.4).min(0.8)
                 };
@@ -1814,9 +1972,11 @@ where
             let mut popularity_penalty = 0.0;
             if is_v3 {
                 if let (Some(seed_med), Some(plays)) = (seed_median_log_plays, track.plays) {
-                    let gap = ((plays as f64 + 1.0).log10() - seed_med).abs();
-                    if gap > 2.0 {
-                        popularity_penalty = -((gap - 2.0) * 0.75).min(1.5);
+                    let diff = (plays as f64 + 1.0).log10() - seed_med;
+                    if diff > 1.3 {
+                        popularity_penalty = -((diff - 1.3) * 0.9).min(2.0);
+                    } else if diff < -2.0 {
+                        popularity_penalty = -((-diff - 2.0) * 0.75).min(1.5);
                     }
                 }
             }
@@ -1939,7 +2099,13 @@ where
 
         let idx = if is_v3 {
             let scores: Vec<f64> = pool.iter().map(|c| c.score).collect();
-            sample_softmax_index(&eligible, &scores, temperature, &mut rng)
+            sample_softmax_index(
+                &eligible,
+                &scores,
+                temperature,
+                softmax_top_k(opts.mode),
+                &mut rng,
+            )
         } else {
             eligible.first().copied().unwrap_or(0)
         };
@@ -2478,7 +2644,7 @@ mod tests {
         );
         assert_eq!(
             sampled.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![5, 1, 2, 4, 3, 7]
+            vec![5, 2, 1, 8, 4, 3]
         );
 
         let legacy_opts = RankAutopilotOptions {
@@ -2849,11 +3015,11 @@ mod tests {
         );
         assert_eq!(
             later_batch.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![11, 13, 14, 10]
+            vec![11, 12, 13, 10]
         );
         assert_eq!(
             first_batch.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![10, 12, 13, 11]
+            vec![10, 12, 11, 13]
         );
     }
 
@@ -3002,8 +3168,8 @@ mod tests {
             .find(|r| r.track.id == 2)
             .unwrap()
             .breakdown;
-        assert!((trap_bd.genre_tag - -0.8).abs() < 1e-9);
-        assert_eq!(house_bd.genre_tag, 0.0);
+        assert!((trap_bd.genre_tag - -0.7).abs() < 1e-9);
+        assert!((house_bd.genre_tag - -2.2).abs() < 1e-9);
 
         let mut capped_fams = HashMap::new();
         capped_fams.insert("hiphop".to_string(), 10.0);
@@ -3020,7 +3186,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!((capped[0].breakdown.genre_tag - -1.4).abs() < 1e-9);
+        assert!((capped[0].breakdown.genre_tag - -1.3).abs() < 1e-9);
     }
 
     #[test]
@@ -3126,5 +3292,278 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn v3_vibe_protection_fortuna812_yupi_vs_madk1d_matches_ts_parity() {
+        assert_eq!(
+            classify_track_genre_family(
+                Some("Other"),
+                Some(&["digicore".to_string(), "2025".to_string()])
+            ),
+            Some(GenreFamily::Pop)
+        );
+        assert_eq!(
+            classify_track_genre_family(
+                None,
+                Some(&["вичуха".to_string(), "coldwave".to_string()])
+            ),
+            Some(GenreFamily::Electronic)
+        );
+        assert_eq!(
+            classify_track_genre_family(
+                Some(""),
+                Some(&["постпанк".to_string(), "шугейз".to_string()])
+            ),
+            Some(GenreFamily::Rock)
+        );
+        assert_eq!(
+            classify_track_genre_family(
+                Some("None"),
+                Some(&["emo rap".to_string(), "plugg".to_string()])
+            ),
+            Some(GenreFamily::Hiphop)
+        );
+        assert_eq!(
+            classify_track_genre_family(Some("Podcast"), Some(&["hyperpop".to_string()])),
+            None
+        );
+
+        assert!(are_adjacent_genre_families(
+            GenreFamily::Electronic,
+            GenreFamily::Pop
+        ));
+        assert!(are_adjacent_genre_families(
+            GenreFamily::Pop,
+            GenreFamily::Electronic
+        ));
+        assert!(are_adjacent_genre_families(
+            GenreFamily::Rnb,
+            GenreFamily::Hiphop
+        ));
+        assert!(!are_adjacent_genre_families(
+            GenreFamily::Hiphop,
+            GenreFamily::Pop
+        ));
+        assert!(!are_adjacent_genre_families(
+            GenreFamily::Hiphop,
+            GenreFamily::Rock
+        ));
+        assert!(!are_adjacent_genre_families(
+            GenreFamily::Hiphop,
+            GenreFamily::Electronic
+        ));
+
+        let with_meta = |id: u64,
+                         artist: &str,
+                         title: &str,
+                         genre: Option<&str>,
+                         tags: &[&str],
+                         plays: u64,
+                         likes: u64| {
+            let mut t = make_track(id, artist, title);
+            t.genre = genre.map(str::to_string);
+            t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+            t.plays = Some(plays);
+            t.likes = Some(likes);
+            t
+        };
+
+        let seed_a = with_meta(
+            1001,
+            "Fortuna812",
+            "glitter glitch",
+            Some("Other"),
+            &["hyperpop", "glitchcore", "underground"],
+            15_000,
+            1_200,
+        );
+        let seed_b = with_meta(
+            1002,
+            "юпи",
+            "осколки",
+            Some(""),
+            &["постпанк", "шугейз", "underground"],
+            25_000,
+            2_000,
+        );
+
+        let madk1d_viral = with_meta(
+            2001,
+            "madk1d",
+            "вирусный рэп",
+            Some("Hip-Hop & Rap"),
+            &["plugg"],
+            20_000_000,
+            400_000,
+        );
+        let adjacent_witch_house = with_meta(
+            2002,
+            "кристалл",
+            "холод",
+            Some("Witch House"),
+            &["вичуха", "underground"],
+            18_000,
+            1_500,
+        );
+        let same_seed_digi = with_meta(
+            2003,
+            "nyx812",
+            "pixel tears",
+            Some("Other"),
+            &["digicore", "hyperpop"],
+            12_000,
+            900,
+        );
+        let low_rank_hard_outlier = with_meta(
+            2004,
+            "Random Rapper",
+            "Андерграунд бит",
+            Some("Other"),
+            &["андеграунд рэп"],
+            20_000,
+            1_000,
+        );
+        let true_co_match = with_meta(
+            2005,
+            "тени лета",
+            "стекло",
+            Some("Other"),
+            &["постпанк", "hyperpop", "underground"],
+            22_000,
+            1_800,
+        );
+
+        let related_fillers_a: Vec<Track> = (0..15)
+            .map(|i| {
+                with_meta(
+                    3001 + i,
+                    &format!("FillerA {i}"),
+                    &format!("ТрекA {i}"),
+                    Some("Pop"),
+                    &[],
+                    20_000,
+                    1_000,
+                )
+            })
+            .collect();
+        let station_fillers_a: Vec<Track> = (0..17)
+            .map(|i| {
+                with_meta(
+                    3101 + i,
+                    &format!("FillerS {i}"),
+                    &format!("ТрекS {i}"),
+                    Some("Pop"),
+                    &[],
+                    20_000,
+                    1_000,
+                )
+            })
+            .collect();
+
+        let mut list0 = vec![
+            madk1d_viral.clone(),
+            adjacent_witch_house,
+            true_co_match.clone(),
+        ];
+        list0.extend(related_fillers_a);
+        list0.push(low_rank_hard_outlier.clone());
+
+        let mut list1 = vec![same_seed_digi, madk1d_viral];
+        list1.extend(station_fillers_a);
+        list1.push(low_rank_hard_outlier);
+
+        let list2 = vec![true_co_match];
+
+        let ranked = rank_autopilot_candidates_detailed(
+            &[list0, list1, list2],
+            &RankAutopilotOptions {
+                seed_ids: vec![1001, 1001, 1002],
+                seed_weights: vec![1.2, 1.38, 1.0],
+                seed_tracks: vec![seed_a.clone(), seed_a.clone(), seed_b],
+                temperature: Some(0.0),
+                limit: 40,
+                ..Default::default()
+            },
+        );
+
+        let ids: Vec<u64> = ranked.iter().map(|r| r.track.id).collect();
+        assert!(!ids.contains(&2004));
+        assert_eq!(ids[0], 2005);
+        assert!(
+            ids.iter().position(|&id| id == 2003).unwrap()
+                < ids.iter().position(|&id| id == 2001).unwrap()
+        );
+        assert!(
+            ids.iter().position(|&id| id == 2002).unwrap()
+                < ids.iter().position(|&id| id == 2001).unwrap()
+        );
+
+        let mad_bd = ranked
+            .iter()
+            .find(|r| r.track.id == 2001)
+            .unwrap()
+            .breakdown;
+        let expected_mad_rrf = 1.38 * (42.0 / 13.0) + 0.35;
+        let seed_median = 15_001.0_f64.log10();
+        let expected_mad_pop = -((20_000_001.0_f64.log10() - seed_median - 1.3) * 0.9).min(2.0);
+        assert!((mad_bd.rrf - expected_mad_rrf).abs() < 1e-9);
+        assert_eq!(mad_bd.co_occurrence, 0.0);
+        assert!((mad_bd.genre_tag - -2.2).abs() < 1e-9);
+        assert!((mad_bd.popularity_penalty - expected_mad_pop).abs() < 1e-9);
+        assert_eq!(mad_bd.script_penalty, 0.0);
+
+        let co_bd = ranked
+            .iter()
+            .find(|r| r.track.id == 2005)
+            .unwrap()
+            .breakdown;
+        assert!((co_bd.co_occurrence - 1.8).abs() < 1e-9);
+        assert!((co_bd.genre_tag - 2.0).abs() < 1e-9);
+
+        let witch_bd = ranked
+            .iter()
+            .find(|r| r.track.id == 2002)
+            .unwrap()
+            .breakdown;
+        assert!((witch_bd.genre_tag - -0.1).abs() < 1e-9);
+
+        let softmax_pool: Vec<Track> = (0..12)
+            .map(|i| {
+                with_meta(
+                    4001 + i,
+                    &format!("PoolArtist {i}"),
+                    &format!("PoolSong {i}"),
+                    Some("Pop"),
+                    &[],
+                    20_000,
+                    500,
+                )
+            })
+            .collect();
+        let similar_picks = rank_autopilot_candidates_with(
+            std::slice::from_ref(&softmax_pool),
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed_a.clone()],
+                mode: AutopilotMode::Similar,
+                limit: 1,
+                ..Default::default()
+            },
+            primary_artist_key,
+            || 0.99,
+        );
+        let discovery_picks = rank_autopilot_candidates_with(
+            &[softmax_pool],
+            &RankAutopilotOptions {
+                seed_tracks: vec![seed_a],
+                mode: AutopilotMode::Discovery,
+                limit: 1,
+                ..Default::default()
+            },
+            primary_artist_key,
+            || 0.99,
+        );
+        assert!(similar_picks[0].id <= 4006);
+        assert!(discovery_picks[0].id > 4006);
     }
 }

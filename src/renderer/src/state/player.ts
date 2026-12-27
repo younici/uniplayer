@@ -3,7 +3,7 @@ import type { PlayerSnapshot, RepeatMode } from "@shared/ipc";
 import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
-import { AUTOPILOT_REJECTED_TTL_MS, classifyGenreFamily, isAlteredVersion, normalizeAutopilotTags, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
+import { AUTOPILOT_REJECTED_TTL_MS, classifyTrackGenreFamily, isAlteredVersion, normalizeAutopilotTags, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
 import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
@@ -208,7 +208,7 @@ function penalizeAutopilotFeatures(track: Track, genreWeight: number, tagWeight:
   if (prov && prov.seedIds.length > 0) {
     applySeedMultiplier(prov.seedIds, 0.6);
   }
-  const family = prov?.genreFamily ?? classifyGenreFamily(track.genre);
+  const family = prov?.genreFamily ?? classifyTrackGenreFamily(track.genre, track.tags);
   if (family && genreWeight > 0) {
     penalizedGenreFamilies.set(family, (penalizedGenreFamilies.get(family) ?? 0) + genreWeight);
   }
@@ -919,10 +919,26 @@ export const player = {
     if (cur && autoFrom >= 0 && index >= autoFrom) {
       if (pos < 25) {
         consecutiveAutopilotFastSkips++;
-        penalizeAutopilotFeatures(cur, 0.5, 0.5);
+        penalizeAutopilotFeatures(cur, 1.0, 0.75);
         const artistKeyVal = primaryArtistKey(cur);
         if (artistKeyVal && !isLocalTrack(cur.id)) {
           skippedArtists.set(artistKeyVal, (skippedArtists.get(artistKeyVal) ?? 0) + 1);
+          const { queue } = get();
+          let prunedNext = false;
+          const prunedTracks: Track[] = [];
+          const nextQueue = queue.filter((t, i) => {
+            if (i > index && i >= autoFrom && !manual.has(t) && primaryArtistKey(t) === artistKeyVal) {
+              if (i === index + 1) prunedNext = true;
+              prunedTracks.push(t);
+              return false;
+            }
+            return true;
+          });
+          if (prunedTracks.length > 0) {
+            rememberRerolled(prunedTracks);
+            if (prunedNext) engine.clearPrefetch();
+            set({ queue: nextQueue, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
+          }
         }
         recordAutopilotOutcome(cur.id, "skip<25s");
         rememberRerolled([cur]);

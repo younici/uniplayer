@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Playability, Track } from "../../../shared/types.ts";
 import {
+  areAdjacentGenreFamilies,
   classifyGenreFamily,
+  classifyTrackGenreFamily,
   detectTrackScript,
   orderBatchCoherently,
   pickWeightedAutopilotSeeds,
@@ -260,7 +262,7 @@ test("v3 golden parity vectors: deterministic softmax sampling, capped artist bo
   assert.deepEqual(item5.seedIds, [100, 101]);
   assert.ok(Math.abs(item5.breakdown.coOccurrence - 1.8) < 1e-9);
 
-  // Golden Vector 2: seeded LCG softmax sampling with default similar temperature (0.55).
+  // Golden Vector 2: seeded LCG softmax sampling with default similar temperature (0.38).
   const sampled = rankAutopilotCandidates([candidates1, candidates2], {
     recentIds: new Set(),
     recentTitleKeys: new Set(),
@@ -274,7 +276,7 @@ test("v3 golden parity vectors: deterministic softmax sampling, capped artist bo
   });
   assert.deepEqual(
     sampled.map((t) => t.id),
-    [5, 1, 2, 4, 3, 7],
+    [5, 2, 1, 8, 4, 3],
   );
 
   // Golden Vector 3: v2 legacy scoring preserves original weights for A/B comparison.
@@ -490,11 +492,11 @@ test("v3 isFirstBatch halves softmax temperature and orderBatchCoherently chains
   });
   assert.deepEqual(
     laterBatch.map((t) => t.id),
-    [11, 13, 14, 10],
+    [11, 12, 13, 10],
   );
   assert.deepEqual(
     firstBatch.map((t) => t.id),
-    [10, 12, 13, 11],
+    [10, 12, 11, 13],
   );
 });
 
@@ -604,9 +606,10 @@ test("Step 2.4: penalizedGenreFamilies and penalizedTags reduce v3 genreTag scor
   });
   const trapBd = penalized.find((r) => r.track.id === 1)!.breakdown;
   const houseBd = penalized.find((r) => r.track.id === 2)!.breakdown;
-  // Trap track had +0.8 (family) + 0.3 (tag match) = +1.1, minus 1.2 (fam penalty) - 0.7 (tag penalty) = -0.8.
-  assert.ok(Math.abs(trapBd.genreTag - -0.8) < 1e-9);
-  assert.equal(houseBd.genreTag, 0);
+  // Trap track had +0.8 (family) + 0.4 (tag match) = +1.2, minus 1.2 (fam penalty) - 0.7 (tag penalty) = -0.7.
+  assert.ok(Math.abs(trapBd.genreTag - -0.7) < 1e-9);
+  // House (electronic) vs Trap (hiphop) is a hard genre mismatch (-2.2).
+  assert.ok(Math.abs(houseBd.genreTag - -2.2) < 1e-9);
 
   // Capping check: huge penalties cap at -1.5 (genre family) and -1.0 (tags).
   const capped = rankAutopilotCandidatesDetailed([[trapTrack]], {
@@ -620,8 +623,8 @@ test("Step 2.4: penalizedGenreFamilies and penalizedTags reduce v3 genreTag scor
     temperature: 0,
     limit: 1,
   });
-  // +1.1 - 1.5 - 1.0 = -1.4
-  assert.ok(Math.abs(capped[0]!.breakdown.genreTag - -1.4) < 1e-9);
+  // +1.2 - 1.5 - 1.0 = -1.3
+  assert.ok(Math.abs(capped[0]!.breakdown.genreTag - -1.3) < 1e-9);
 });
 
 test("Step 2.7: getAutopilotTrackDebugSummary formats compact dev tooltip from latest telemetry pick", () => {
@@ -747,4 +750,155 @@ test("Step 2.6: maxSeeds=5 mixes decaying profile and fresh weights with NaN gua
   assert.equal(nanPlayed[0]?.id, 10);
   assert.equal(nanPlayed[0]?.weight, 0.65);
   assert.equal(Number.isFinite(nanPlayed[0]!.weight), true);
+});
+
+test("v3 vibe protection: dedupes same-seed related+station, penalizes hard genre mismatch and viral hubs (Fortuna812/Юпи vs madk1d)", () => {
+  // 1. Tag-assisted classification and expanded subgenre rules.
+  assert.equal(classifyTrackGenreFamily("Other", ["digicore", "2025"]), "pop");
+  assert.equal(classifyTrackGenreFamily(null, ["вичуха", "coldwave"]), "electronic");
+  assert.equal(classifyTrackGenreFamily("", ["постпанк", "шугейз"]), "rock");
+  assert.equal(classifyTrackGenreFamily("None", ["emo rap", "plugg"]), "hiphop");
+  assert.equal(classifyTrackGenreFamily("Podcast", ["hyperpop"]), null);
+
+  // 2. Soft-adjacent symmetry vs hard vibe clash.
+  assert.equal(areAdjacentGenreFamilies("electronic", "pop"), true);
+  assert.equal(areAdjacentGenreFamilies("pop", "electronic"), true);
+  assert.equal(areAdjacentGenreFamilies("rnb", "hiphop"), true);
+  assert.equal(areAdjacentGenreFamilies("hiphop", "pop"), false);
+  assert.equal(areAdjacentGenreFamilies("hiphop", "rock"), false);
+  assert.equal(areAdjacentGenreFamilies("hiphop", "electronic"), false);
+
+  const seedA = makeTrack(1001, "Fortuna812", "glitter glitch", {
+    genre: "Other",
+    tags: ["hyperpop", "glitchcore", "underground"],
+    plays: 15_000,
+    likes: 1_200,
+  });
+  const seedB = makeTrack(1002, "юпи", "осколки", {
+    genre: "",
+    tags: ["постпанк", "шугейз", "underground"],
+    plays: 25_000,
+    likes: 2_000,
+  });
+
+  // Viral rap track appearing in BOTH related(seedA) and track-station(seedA).
+  const madk1dViral = makeTrack(2001, "madk1d", "вирусный рэп", {
+    genre: "Hip-Hop & Rap",
+    tags: ["plugg"],
+    plays: 20_000_000,
+    likes: 400_000,
+  });
+  // Soft-adjacent electronic track (witch house) with shared underground tag.
+  const adjacentWitchHouse = makeTrack(2002, "кристалл", "холод", {
+    genre: "Witch House",
+    tags: ["вичуха", "underground"],
+    plays: 18_000,
+    likes: 1_500,
+  });
+  // Tag-classified digicore/hyperpop match from track-station(seedA).
+  const sameSeedDigi = makeTrack(2003, "nyx812", "pixel tears", {
+    genre: "Other",
+    tags: ["digicore", "hyperpop"],
+    plays: 12_000,
+    likes: 900,
+  });
+  // Same-script low-rank hard genre mismatch present in BOTH lists for seedA (best rank 18 >= 18).
+  const lowRankHardOutlier = makeTrack(2004, "Random Rapper", "Андерграунд бит", {
+    genre: "Other",
+    tags: ["андеграунд рэп"],
+    plays: 20_000,
+    likes: 1_000,
+  });
+  // True co-occurring match across distinct seeds (seedA + seedB) with 3 matching tags (cap 1.2).
+  const trueCoMatch = makeTrack(2005, "тени лета", "стекло", {
+    genre: "Other",
+    tags: ["постпанк", "hyperpop", "underground"],
+    plays: 22_000,
+    likes: 1_800,
+  });
+
+  const relatedFillersA = Array.from({ length: 15 }, (_, i) =>
+    makeTrack(3001 + i, `FillerA ${i}`, `ТрекA ${i}`, { genre: "Pop", plays: 20_000, likes: 1_000 }),
+  );
+  const stationFillersA = Array.from({ length: 17 }, (_, i) =>
+    makeTrack(3101 + i, `FillerS ${i}`, `ТрекS ${i}`, { genre: "Pop", plays: 20_000, likes: 1_000 }),
+  );
+
+  // List 0 = related(seedA), List 1 = track-station(seedA), List 2 = related(seedB).
+  const list0 = [madk1dViral, adjacentWitchHouse, trueCoMatch, ...relatedFillersA, lowRankHardOutlier];
+  const list1 = [sameSeedDigi, madk1dViral, ...stationFillersA, lowRankHardOutlier];
+  const list2 = [trueCoMatch];
+
+  const ranked = rankAutopilotCandidatesDetailed([list0, list1, list2], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedIds: [1001, 1001, 1002],
+    seedWeights: [1.2, 1.38, 1.0],
+    seedTracks: [seedA, seedA, seedB],
+    temperature: 0,
+    limit: 40,
+  });
+
+  const ids = ranked.map((r) => r.track.id);
+  // Same-script low-rank hard-genre outlier (even across 2 lists of the SAME seedA at rank 18/19) is gated out!
+  assert.equal(ids.includes(2004), false);
+
+  // True co-occurring match ranks #1, digicore & witch house outrank viral madk1d.
+  assert.equal(ids[0], 2005);
+  assert.ok(ids.indexOf(2003) < ids.indexOf(2001));
+  assert.ok(ids.indexOf(2002) < ids.indexOf(2001));
+
+  // Verify exact math on madk1dViral (id 2001):
+  // - RRF = max(1.2*(42/12), 1.38*(42/13)) + 0.35 = 4.458461538... + 0.35 = 4.808461538...
+  // - coOccurrence = 0 (only 1 unique seed: 1001)
+  // - genreTag = -2.2 (hard genre mismatch: hiphop vs pop/rock)
+  // - popularityPenalty = -min(2.0, ((log10(20_000_001) - median([log10(15_001), log10(25_001)])) - 1.3) * 0.9)
+  const madBd = ranked.find((r) => r.track.id === 2001)!.breakdown;
+  const expectedMadRrf = 1.38 * (42 / 13) + 0.35;
+  const seedMedian = Math.log10(15_001);
+  const expectedMadPop = -Math.min(2.0, (Math.log10(20_000_001) - seedMedian - 1.3) * 0.9);
+  assert.ok(Math.abs(madBd.rrf - expectedMadRrf) < 1e-9);
+  assert.equal(madBd.coOccurrence, 0);
+  assert.ok(Math.abs(madBd.genreTag - -2.2) < 1e-9);
+  assert.ok(Math.abs(madBd.popularityPenalty - expectedMadPop) < 1e-9);
+  assert.equal(madBd.scriptPenalty, 0);
+
+  // Verify trueCoMatch (id 2005): coOccurrence across 2 unique seeds = 1.8, genreTag = 0.8 + 1.2 = 2.0.
+  const coBd = ranked.find((r) => r.track.id === 2005)!.breakdown;
+  assert.ok(Math.abs(coBd.coOccurrence - 1.8) < 1e-9);
+  assert.ok(Math.abs(coBd.genreTag - 2.0) < 1e-9);
+
+  // Verify adjacentWitchHouse (id 2002): soft-adjacent (-0.5) + 1 tag (+0.4) = -0.1.
+  const witchBd = ranked.find((r) => r.track.id === 2002)!.breakdown;
+  assert.ok(Math.abs(witchBd.genreTag - -0.1) < 1e-9);
+
+  // Verify mode-aware softmaxTopK + tighter default temperatures (similar vs discovery).
+  const softmaxPool = Array.from({ length: 12 }, (_, i) =>
+    makeTrack(4001 + i, `PoolArtist ${i}`, `PoolSong ${i}`, { genre: "Pop", plays: 20_000 }),
+  );
+  const similarPicks = rankAutopilotCandidates([softmaxPool], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seedA],
+    mode: "similar",
+    rng: () => 0.99,
+    limit: 1,
+  });
+  const discoveryPicks = rankAutopilotCandidates([softmaxPool], {
+    recentIds: new Set(),
+    recentTitleKeys: new Set(),
+    tailArtists: [],
+    skippedArtists: new Map(),
+    seedTracks: [seedA],
+    mode: "discovery",
+    rng: () => 0.99,
+    limit: 1,
+  });
+  // With rng=0.99, similar picks within top 6 (rank <= 5), while discovery can reach top 12 (rank > 5).
+  assert.ok(similarPicks[0]!.id <= 4006);
+  assert.ok(discoveryPicks[0]!.id > 4006);
 });
