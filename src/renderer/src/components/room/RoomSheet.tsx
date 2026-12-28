@@ -53,6 +53,7 @@ export default function RoomSheet() {
       if (errorCode(e) === "subscription") {
         toast(t.errSubscription);
         shut();
+        useUi.getState().closeFull();
         setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "premium");
         go("settings", { name: "settings" });
       } else {
@@ -82,6 +83,7 @@ export default function RoomSheet() {
             className="text-text underline underline-offset-2"
             onClick={() => {
               shut();
+              useUi.getState().closeFull();
               go("inbox", { name: "inbox" });
             }}
           >
@@ -125,7 +127,7 @@ export default function RoomSheet() {
           <Toggle on={together} onChange={setTogether} label={t.startTogether} />
         </div>
       )}
-      <div className="flex items-center justify-end gap-2 px-3 pb-1 pt-3">
+      <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-1 pt-3">
         <button type="button" onClick={shut} className="s-btn">
           {t.cancel}
         </button>

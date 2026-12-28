@@ -10,7 +10,7 @@ export default function Toast() {
       role="status"
       aria-live="polite"
       aria-atomic="true"
-      className="pointer-events-none fixed bottom-[96px] left-1/2 z-[90] max-w-[calc(100vw-24px)] -translate-x-1/2 max-md:bottom-[calc(134px+var(--sab,env(safe-area-inset-bottom,0px)))]"
+      className="toast-host pointer-events-none fixed bottom-[96px] left-1/2 z-[90] max-w-[calc(100vw-24px)] -translate-x-1/2"
     >
       <AnimatePresence>
         {toast && (

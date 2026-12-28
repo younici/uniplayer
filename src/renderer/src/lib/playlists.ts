@@ -2,7 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import type { Page, Playlist } from "@shared/types";
 import { queryClient, usePlaylists } from "@/api/queries";
 import { useSettings } from "@/state/settings";
-import { call } from "./sky";
+import { call, errorCode } from "./sky";
+
+const MAX_PLAYLIST_TRACKS = 500;
 
 /**
  * Own playlists, made and changed in the app and kept on this computer (main's local-playlists.ts, ids starting with
@@ -39,7 +41,7 @@ function refresh(id?: string) {
  * Liked: ♥-ed here, or liked by the account on SoundCloud (and not un-♥-ed here).
  */
 export function usePlaylistLike(p: Playlist | undefined): { liked: boolean; toggle: () => Promise<boolean> } {
-  const saved = useQuery({ queryKey: ["savedPlaylists"], queryFn: () => call("data:savedPlaylists") });
+  const saved = useQuery({ queryKey: ["savedPlaylists"], queryFn: () => call("data:savedPlaylists"), networkMode: "always" });
   const mine = usePlaylists("me", !!p && !isLocal(p.id));
   const liked = !!p && (!!saved.data?.includes(p.id) || !!mine.data?.pages.some((pg) => pg.items.some((x) => x.id === p.id && x.relation === "liked")));
   const toggle = async () => {
@@ -59,10 +61,37 @@ function repin(id: string, change: Partial<{ title: string }> | null) {
   save({ pinnedPlaylists: change ? pinnedPlaylists.map((x) => (x.id === id ? { ...x, ...change } : x)) : pinnedPlaylists.filter((x) => x.id !== id) });
 }
 
+/** Creates one local playlist and refreshes the library. */
 export async function createPlaylist(title: string, trackIds: number[] = []): Promise<Playlist> {
   const p = await call("data:createPlaylist", title, trackIds);
   refresh();
   return p;
+}
+
+/** Stores distinct tracks in order and reports what was saved, including when a later part fails. */
+export async function savePlaylistParts(title: string, trackIds: readonly number[]) {
+  const ids = [...new Set(trackIds)];
+  const parts = Math.ceil(ids.length / MAX_PLAYLIST_TRACKS);
+  const playlists: Playlist[] = [];
+  let lastNotFound: unknown = null;
+  for (let part = 0; part < parts; part++) {
+    const start = part * MAX_PLAYLIST_TRACKS;
+    try {
+      playlists.push(await call("data:createPlaylist", parts > 1 ? `${title} ${part + 1}` : title, ids.slice(start, start + MAX_PLAYLIST_TRACKS)));
+    } catch (err) {
+      // There can still be tracks in later parts even if this part has none available.
+      if (errorCode(err) === "not_found") {
+        lastNotFound = err;
+        continue;
+      }
+      if (!playlists.length) throw err;
+      break;
+    }
+  }
+  if (!playlists.length && lastNotFound) throw lastNotFound;
+  if (playlists.length) refresh();
+  const saved = playlists.reduce((total, p) => total + p.trackCount, 0);
+  return { playlists, saved, skipped: ids.length - saved };
 }
 
 export async function addToPlaylist(id: string, trackId: number) {

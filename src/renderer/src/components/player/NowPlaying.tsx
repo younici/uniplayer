@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { artwork, isLocalTrack, type Lyrics, type Track } from "@shared/types";
 import { analyser, currentTime } from "@/audio/engine";
 import { useT } from "@/i18n";
+import { registerBackHandler } from "@/lib/androidBack";
 import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { duration } from "@/lib/format";
@@ -244,17 +245,16 @@ function MobileStage({
   const go = useNav((s) => s.go);
   const close = useUi((s) => s.closeFull);
   const white = useSettings((s) => s.prefs.spectrum.color === "white");
-  const look = useSettings((s) => s.prefs.spectrum);
-  const rays = look.place === "cover" || look.place === "both";
   const box = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState(240);
+  const [size, setSize] = useState(0);
 
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
     const fit = () => {
       const { width, height } = el.getBoundingClientRect();
-      setSize(Math.round(Math.max(170, Math.min(340, width - 48, height - 255))));
+      // Measure the grid cell left after the controls and insets have taken their actual space.
+      setSize(Math.max(0, Math.floor(Math.min(360, width * 0.9, height * 0.88))));
     };
     fit();
     const ro = new ResizeObserver(fit);
@@ -263,14 +263,13 @@ function MobileStage({
   }, []);
 
   const repeatLabel = repeat === "off" ? t.repeatOff : repeat === "all" ? t.repeatAll : t.repeatOne;
-  const haloMarginY = Math.round(size * (rays ? 0.14 : 0.06));
 
   return (
-    <div ref={box} className="flex h-full min-h-0 w-full flex-col items-center justify-center px-5 pb-2">
-      <div style={{ margin: `${haloMarginY}px 0` }}>
-        <Halo track={track} size={size} />
+    <div className="m-stage">
+      <div ref={box} className="m-stage-cover">
+        {size > 0 && <Halo track={track} size={size} />}
       </div>
-      <div className="np-ui flex w-full max-w-[400px] items-end gap-3">
+      <div className="m-stage-title np-ui flex items-center gap-1">
         <div className="min-w-0 flex-1">
           <p className="np-title truncate text-[20px] font-semibold leading-tight tracking-[-0.015em] text-text" title={track.title}>
             {track.title}
@@ -289,9 +288,9 @@ function MobileStage({
         <LikeButton track={track} white={white} />
         <AddToPlaylistButton track={track} />
       </div>
-      <div className="np-ui mt-3 w-full max-w-[400px]">
+      <div className="m-stage-seek np-ui">
         {showRemote ? (
-          <div className="flex h-[34px] items-center">
+          <div className="flex h-11 items-center">
             <input
               type="range"
               min={0}
@@ -305,16 +304,16 @@ function MobileStage({
             />
           </div>
         ) : sound ? (
-          <Waveform key={sound.id} track={sound} height={34} white={white} />
+          <Waveform key={sound.id} track={sound} height={44} white={white} />
         ) : (
-          <div className="h-[34px]" />
+          <div className="h-11" />
         )}
         <div className="mt-1 flex justify-between">
           <Elapsed override={showRemote ? remotePos : undefined} />
           <span className="font-type text-xs tabular-nums text-muted">{duration((durationS || 0) * 1000)}</span>
         </div>
       </div>
-      <div className="np-ui mt-2 flex w-full max-w-[400px] items-center justify-between">
+      <div className="m-stage-controls np-ui flex items-center justify-between">
         <IconButton icon="shuffle" label={t.shuffle} on={shuffle && !inRoom} aria-pressed={shuffle && !inRoom} disabled={inRoom} onClick={onShuffle} className="h-10 w-10" />
         <IconButton icon="prev" label={t.previous} disabled={roomMember} onClick={onPrev} className="h-11 w-11" />
         <button type="button" onClick={onToggle} aria-label={active ? t.pause : t.play} title={active ? t.pause : t.play} className="s-pp h-[56px] w-[56px]">
@@ -323,7 +322,7 @@ function MobileStage({
         <IconButton icon="next" label={t.next} disabled={roomMember} onClick={onNext} className="h-11 w-11" />
         <IconButton icon={repeat === "one" ? "repeatOne" : "repeat"} label={repeatLabel} on={repeat !== "off" && !inRoom} disabled={inRoom} onClick={onRepeat} className="h-10 w-10" />
       </div>
-      <div className="np-ui w-full max-w-[400px]">
+      <div className="m-stage-volume np-ui">
         <FullVolume width="100%" volume={volume} muted={muted} onSetVolume={onSetVolume} onToggleMute={onToggleMute} />
       </div>
     </div>
@@ -553,7 +552,7 @@ function SweepLines({ lines, remotePos, onSeek, mobile = false }: { lines: NonNu
   }, [at, fast]);
 
   return (
-    <div ref={box} onWheel={() => (userScroll.current = Date.now())} className={`np-lines relative h-full overflow-y-auto ${mobile ? "pr-0" : "pr-10"}${fast ? " fast" : ""}`} data-keys-own>
+    <div ref={box} onTouchMove={() => (userScroll.current = Date.now())} onWheel={() => (userScroll.current = Date.now())} className={`np-lines relative h-full overflow-y-auto ${mobile ? "pr-0" : "pr-10"}${fast ? " fast" : ""}`} data-keys-own>
       <div className="h-[40%]" />
       {lines.map((l, i) => {
         const d = Math.abs(i - at);
@@ -706,11 +705,13 @@ function useResting(on: boolean) {
 function StudioFull() {
   const t = useT();
   const mobile = useIsMobile();
+  const fullOpen = useUi((s) => s.fullOpen);
   const close = useUi((s) => s.closeFull);
   const tab = useUi((s) => s.fullTab);
   const setTab = useUi((s) => s.setFullTab);
   const appearance = useUi((s) => s.appearance);
   const setAppearance = useUi((s) => s.setAppearance);
+  const [queueOptions, setQueueOptions] = useState(false);
   const [mobileView, setMobileView] = useState<"player" | "lyrics" | "queue">(() => (useReviewing.getState().item ? "lyrics" : "player"));
   const localTrack = useCurrentTrack();
   const localSound = useStreamTrack(localTrack);
@@ -749,18 +750,6 @@ function StudioFull() {
   const shuffle = shownRemote ? shownRemote.shuffle : localShuffle;
   const durationS = showRemote ? remoteDurationS : localDurationS;
 
-  // Esc leaves the full screen player, unless something on top of it takes the key: a menu, a sheet or a dialog
-  // closes itself on the same press (its element is still in the page while this runs), and a text field keeps it
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable='true']")) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
-      close();
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [close]);
   const canSend = useSocial((s) => !!s.status?.profile);
   const openSend = useSocial((s) => s.openSend);
   const words = useShownLyrics(track);
@@ -768,14 +757,73 @@ function StudioFull() {
   // looking for the words by hand (for this track only)
   const [searchFor, setSearchFor] = useState<number | null>(null);
   const searching = !!track && searchFor === track.id;
+  // in a listening room: who's here (the queue tab shows the room)
+  const listeners = useRoom((s) => s.room?.members ?? null);
+  const searchVisible = searching && (mobile ? mobileView === "lyrics" : tab === "lyrics");
+  const queueOptionsVisible = mobile && mobileView === "queue" && !listeners && !showRemote && queueOptions;
+
+  // Android Back stack: unwind manual lyrics search -> autopilot panel -> sub-view -> full player.
+  useLayoutEffect(() => {
+    if (!fullOpen || !searchVisible) return;
+    const unregister = registerBackHandler(50, () => {
+      unregister();
+      setSearchFor(null);
+      return true;
+    });
+    return unregister;
+  }, [fullOpen, searchVisible]);
+
+  useLayoutEffect(() => {
+    if (!fullOpen || !queueOptionsVisible) return;
+    const unregister = registerBackHandler(45, () => {
+      unregister();
+      setQueueOptions(false);
+      return true;
+    });
+    return unregister;
+  }, [fullOpen, queueOptionsVisible]);
+
+  useLayoutEffect(() => {
+    if (!fullOpen || !mobile || mobileView === "player") return;
+    const unregister = registerBackHandler(40, () => {
+      unregister();
+      setMobileView("player");
+      return true;
+    });
+    return unregister;
+  }, [fullOpen, mobile, mobileView]);
+
+  useLayoutEffect(() => {
+    if (!fullOpen) return;
+    const unregister = registerBackHandler(30, () => {
+      unregister();
+      close();
+      return true;
+    });
+    return unregister;
+  }, [fullOpen, close]);
+
+  // Esc leaves the full screen player, unless something on top of it takes the key: a menu, a sheet or a dialog
+  // closes itself on the same press (its element is still in the page while this runs), and a text field keeps it
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      if (searchVisible) setSearchFor(null);
+      else if (queueOptionsVisible) setQueueOptions(false);
+      else if (mobile && mobileView !== "player") setMobileView("player");
+      else close();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [close, mobile, mobileView, queueOptionsVisible, searchVisible]);
   const right = !!track && (tab === "queue" || (tab === "lyrics" && (hasLyrics || searching)));
   const label = (id: FullTab) => (id === "lyrics" ? t.lyrics : id === "queue" ? t.queue : t.visualizer);
   // the sound along the bottom (Spectrum settings) takes room from the stage
   const spec = useSettings((s) => s.prefs.spectrum);
   const bottomBand = spec.place === "bottom" || spec.place === "both";
   const [specOpen, setSpecOpen] = useState(false);
-  // in a listening room: who's here (the queue tab shows the room)
-  const listeners = useRoom((s) => s.room?.members ?? null);
   // nothing to read here (the visualizer, a track without words) and nobody touching: the buttons fade back
   const restingOn = useSettings((s) => s.prefs.restingPlayer);
   const resting = useResting(!mobile && restingOn && !!track && !specOpen && (tab === "visualizer" || (tab === "lyrics" && !hasLyrics && !searching)));
@@ -819,7 +867,7 @@ function StudioFull() {
         <header className="m-np-top">
           <button
             type="button"
-            className="s-ib s-glass !h-10 !w-10 shrink-0"
+            className="s-ib s-glass !h-11 !w-11 shrink-0"
             onClick={close}
             aria-label={t.fullPlayerClose}
             title={t.fullPlayerClose}
@@ -850,7 +898,7 @@ function StudioFull() {
             {listeners && (
               <button
                 type="button"
-                className="s-btn s-glass !h-10 shrink-0 !px-2.5"
+                className="s-btn s-glass !h-11 !min-w-11 shrink-0 !px-2.5"
                 onClick={() => {
                   setMobileView("queue");
                   setTab("queue");
@@ -865,7 +913,7 @@ function StudioFull() {
             {canSend && track && !isLocalTrack(track.id) && (
               <button
                 type="button"
-                className="s-ib s-glass !h-10 !w-10 shrink-0"
+                className="s-ib s-glass !h-11 !w-11 shrink-0"
                 onClick={() => openSend(track)}
                 aria-label={t.sendToFriends}
                 title={t.sendToFriends}
@@ -875,7 +923,7 @@ function StudioFull() {
             )}
             <button
               type="button"
-              className={`s-ib s-glass relative !h-10 !w-10 shrink-0 ${remoteActive || connectOpen ? "on" : ""}`}
+              className={`s-ib s-glass relative !h-11 !w-11 shrink-0 ${remoteActive || connectOpen ? "on" : ""}`}
               onClick={() => setConnectOpen(true)}
               aria-label={t.connectDevices}
               title={t.connectDevices}
@@ -892,7 +940,7 @@ function StudioFull() {
             <MobileStage {...stageProps} />
           ) : (
             <>
-              <div className="mx-3 mb-2 flex shrink-0 items-center gap-2.5 rounded-[var(--r2,10px)] bg-white/[0.06] px-2.5 py-2">
+              <div className="m-current mx-3 mb-1 flex shrink-0 items-center gap-2 rounded-[var(--r2,10px)] bg-white/[0.06] px-2 py-1">
                 <span className="h-10 w-10 shrink-0 overflow-hidden rounded-[6px] bg-white/10">
                   {track.artworkUrl && <img src={artwork(track.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
                 </span>
@@ -900,25 +948,37 @@ function StudioFull() {
                   <span className="block truncate text-[13px] font-semibold text-text">{track.title}</span>
                   <span className="block truncate text-[11.5px] text-muted">{track.artist}</span>
                 </span>
+                {mobileView === "queue" && !listeners && !showRemote && (
+                  <button
+                    type="button"
+                    className={`m-np-icon${queueOptions ? " on" : ""}`}
+                    aria-label={t.autopilot}
+                    aria-expanded={queueOptions}
+                    aria-controls="mobile-autopilot"
+                    onClick={() => setQueueOptions((open) => !open)}
+                  >
+                    <Icon name="radio" size={19} />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onToggle}
                   aria-label={active ? t.pause : t.play}
                   title={active ? t.pause : t.play}
-                  className="s-pp h-10 w-10 shrink-0"
+                  className="s-pp h-11 w-11 shrink-0"
                 >
                   <Icon name={active ? "pause" : "play"} size={18} />
                 </button>
               </div>
               {mobileView === "queue" ? (
-                <>
-                  <div className="s-fullq flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-2">{listeners ? <RoomPanel /> : <QueueList showActions />}</div>
+                <div className="m-queue min-h-0 flex-1 overflow-y-auto px-3 pb-2">
                   {!listeners && !showRemote && (
-                    <div className="mx-3 mt-1 shrink-0">
+                    <div id="mobile-autopilot" hidden={!queueOptions}>
                       <AutopilotControls />
                     </div>
                   )}
-                </>
+                  {listeners ? <RoomPanel /> : <QueueList showActions />}
+                </div>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col">
                   {searching ? (
@@ -996,7 +1056,7 @@ function StudioFull() {
               onClick={() => setMobileView("player")}
             >
               <Icon name="disc" size={17} />
-              <span>{t.nowPlaying}</span>
+              <span>{t.playerTab}</span>
             </button>
             <button
               type="button"

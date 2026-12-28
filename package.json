@@ -1,7 +1,7 @@
 {
   "name": "uniplayer",
   "productName": "UniPlayer",
-  "version": "4.3.4",
+  "version": "4.3.5",
   "private": true,
   "description": "UniPlayer Music — a SoundCloud desktop and Android music player",
   "author": "younici",
@@ -18,7 +18,8 @@
     "start": "vite preview --config vite.tauri.config.ts",
     "stats": "node scripts/stats.mjs",
     "icon": "node scripts/make-icon.mjs",
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node --test \"src/**/*.test.ts\"",
+    "test:mobile": "node scripts/mobile-smoke.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -27,7 +28,6 @@
     "@fontsource/rubik-wet-paint": "5.3.0",
     "@fontsource/space-grotesk": "5.3.0",
     "@fontsource/special-elite": "5.3.0",
-    "@huggingface/transformers": "4.3.1",
     "@tailwindcss/vite": "4.3.3",
     "@tanstack/react-query": "5.104.2",
     "@tanstack/react-virtual": "3.14.19",
@@ -35,16 +35,13 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
-    "electron": "44.7.2",
-    "electron-builder": "26.15.3",
-    "electron-updater": "6.8.9",
-    "electron-vite": "6.0.0",
     "eslint": "10.12.0",
     "eslint-plugin-react-hooks": "7.1.1",
     "framer-motion": "14.2.0",
     "globals": "17.13.0",
     "hash-wasm": "4.12.0",
     "hls.js": "1.7.3",
+    "playwright": "1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "sharp": "0.35.5",
@@ -55,8 +52,6 @@
     "zustand": "5.0.15"
   },
   "dependencies": {
-    "mediabunny": "^1.62.1",
-    "music-metadata": "12.2.1",
-    "onnxruntime-node": "1.30.0"
+    "mediabunny": "^1.62.1"
   }
 }

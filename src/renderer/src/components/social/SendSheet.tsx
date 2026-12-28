@@ -71,6 +71,7 @@ export default function SendSheet() {
                   className="text-text underline underline-offset-2"
                   onClick={() => {
                     shut();
+                    useUi.getState().closeFull();
                     open("inbox", { name: "inbox" });
                   }}
                 >
@@ -104,7 +105,7 @@ export default function SendSheet() {
               );
             })}
           </div>
-          <div className="flex items-center justify-end gap-2 px-3 pb-1 pt-3">
+          <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-1 pt-3">
             {single && (
               <button type="button" onClick={() => void call("clipboard:write", single.permalinkUrl).then(() => toast(t.linkCopied))} className="s-btn">
                 <Icon name="copy" size={15} />

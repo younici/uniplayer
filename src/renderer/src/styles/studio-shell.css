@@ -554,6 +554,9 @@ html[data-activity="blurred"] .s-eq i {
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
   font-size: 13px;
 }
+.toast-host > .s-pop {
+  position: relative;
+}
 .s-knob {
   padding: 7px 8px 3px;
 }

@@ -1,5 +1,6 @@
 import { artwork, type Track } from "@shared/types";
 import type { Look, Prefs } from "@shared/ipc";
+import { shouldAutoLite } from "@shared/platform";
 import { usePlayer } from "@/state/player";
 import { useSettings } from "@/state/settings";
 
@@ -237,13 +238,14 @@ function applySurface(hex: string) {
 const saverLooks = new WeakMap<Look, Look>();
 
 /**
- * The look as shown: Memory saver (Settings → App) draws on the processor, so it keeps the effects light and shows the
- * cover where the liquid background (a canvas redrawn all the time) would be. The same object for the same settings,
- * so it can be selected from the store.
+ * The look as shown: Memory saver (Settings → App) and auto-lite platforms (Android WebView, Linux WebKitGTK) keep
+ * effects light and show the cover where the liquid background (a continuous WebGL canvas) would be. The same object
+ * for the same settings, so it can be selected from the store.
  */
 export function shownLook(prefs: Prefs): Look {
   const look = prefs.look;
-  if (!prefs.memorySaver || (look.lite && look.bg !== "liquid")) return look;
+  const light = prefs.memorySaver || shouldAutoLite();
+  if (!light || (look.lite && look.bg !== "liquid")) return look;
   let shown = saverLooks.get(look);
   if (!shown) saverLooks.set(look, (shown = { ...look, lite: true, bg: look.bg === "liquid" ? "cover" : look.bg }));
   return shown;

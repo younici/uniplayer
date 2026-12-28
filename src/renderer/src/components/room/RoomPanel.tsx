@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { RoomItem } from "@shared/social";
 import { useT, dateLocale } from "@/i18n";
 import { createPlaylist } from "@/lib/playlists";
+import { useIsMobile } from "@/lib/useMobile";
 import { ask } from "@/state/dialog";
 import { room, useRoom, useRoomSheet } from "@/state/room";
 import { useSettings } from "@/state/settings";
@@ -28,14 +29,13 @@ function Row({ item, who, children }: { item: RoomItem & { list?: { title: strin
   );
 }
 
-const small = "grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.08] hover:text-text";
-
 /**
  * The room in the place of the queue: who's in it (the host first), what's going on (paused by…, waiting for everyone),
  * suggestions for the host, the queue everyone sees, what played (and saving it as a playlist), leaving.
  */
 export default function RoomPanel() {
   const t = useT();
+  const mobile = useIsMobile();
   const r = useRoom((s) => s.room);
   const me = useRoom((s) => s.me);
   const connected = useRoom((s) => s.connected);
@@ -43,6 +43,10 @@ export default function RoomPanel() {
   const autopilot = useSettings((s) => s.prefs.autopilot);
   const [saving, setSaving] = useState(false);
   if (!r) return null;
+  const small = mobile
+    ? "grid h-11 w-11 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.08] hover:text-text"
+    : "grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.08] hover:text-text";
+  const reveal = mobile ? "" : " opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100";
   const host = r.host === me;
   const name = (code: string) => (code === me ? t.roomYou : r.members.find((m) => m.code === code)?.name || code);
   const members = [...r.members].sort((a, b) => (a.code === r.host ? -1 : b.code === r.host ? 1 : 0));
@@ -86,7 +90,7 @@ export default function RoomPanel() {
       <div className="mb-2 flex items-center gap-2 px-1">
         <Icon name="users" size={16} className="text-[var(--accent,var(--glow))]" />
         <b className="text-[13px] font-semibold text-text">{t.listenTogether}</b>
-        <button type="button" onClick={() => void leave()} className="ml-auto rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.06] hover:text-text">
+        <button type="button" onClick={() => void leave()} className={`ml-auto rounded-md text-[11.5px] text-muted hover:bg-white/[0.06] hover:text-text ${mobile ? "min-h-11 min-w-11 px-3" : "px-2 py-1"}`}>
           {t.roomLeave}
         </button>
       </div>
@@ -97,23 +101,31 @@ export default function RoomPanel() {
             <Avatar name={m.name} code={m.code} size={20} />
             <span className="max-w-[7.5rem] truncate text-[11.5px] text-text">{name(m.code)}</span>
             {m.code === r.host && <span className="text-[10px] uppercase tracking-wider text-[var(--accent,var(--glow))]">{t.roomHost}</span>}
-            {/* the host hands the room over: a crown on the others, shown on hover */}
+            {/* the host hands the room over: a crown on the others, always visible on touch and shown on hover on desktop */}
             {host && m.code !== me && (
               <button
                 type="button"
                 onClick={() => room.handOver(m.code)}
                 aria-label={t.roomMakeHost(name(m.code))}
                 title={t.roomMakeHost(name(m.code))}
-                className="-mr-1.5 grid h-5 w-5 place-items-center rounded-full text-muted opacity-0 hover:bg-white/[0.1] hover:text-text focus-visible:opacity-100 group-hover/m:opacity-100"
+                className={
+                  mobile
+                    ? "-mr-1 grid h-11 w-11 place-items-center rounded-full text-muted hover:bg-white/[0.1] hover:text-text"
+                    : "-mr-1.5 grid h-5 w-5 place-items-center rounded-full text-muted opacity-0 hover:bg-white/[0.1] hover:text-text focus-visible:opacity-100 group-hover/m:opacity-100"
+                }
               >
-                <Icon name="crown" size={12} />
+                <Icon name="crown" size={mobile ? 15 : 12} />
               </button>
             )}
           </li>
         ))}
         {host && (
           <li>
-            <button type="button" onClick={() => useRoomSheet.setState({ open: true })} className="flex h-[24px] items-center gap-1 rounded-full border border-dashed border-white/20 px-2.5 text-[11.5px] text-muted hover:text-text">
+            <button
+              type="button"
+              onClick={() => useRoomSheet.setState({ open: true })}
+              className={`flex items-center gap-1 rounded-full border border-dashed border-white/20 px-2.5 text-[11.5px] text-muted hover:text-text ${mobile ? "min-h-11" : "h-[24px]"}`}
+            >
               <Icon name="plus" size={12} />
               {t.roomInvite}
             </button>
@@ -162,11 +174,11 @@ export default function RoomPanel() {
                   {host && (
                     <>
                       {i > 0 && (
-                        <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.roomMoveUp} title={t.roomMoveUp} onClick={() => room.move(q.uid, i - 1)}>
+                        <button type="button" className={`${small}${reveal}`} aria-label={t.roomMoveUp} title={t.roomMoveUp} onClick={() => room.move(q.uid, i - 1)}>
                           <Icon name="back" size={14} className="rotate-90" />
                         </button>
                       )}
-                      <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.remove(q.uid)}>
+                      <button type="button" className={`${small}${reveal}`} aria-label={t.remove} title={t.remove} onClick={() => room.remove(q.uid)}>
                         <Icon name="close" size={14} />
                       </button>
                     </>
@@ -183,7 +195,7 @@ export default function RoomPanel() {
               <h3 className="min-w-0 truncate text-[10.5px] uppercase tracking-wider text-[var(--s-dim,var(--muted))]">{t.roomFromList(r.list.title)}</h3>
               <span className="shrink-0 text-[10.5px] text-muted">{t.roomListLeft(r.list.left)}</span>
               {host && (
-                <button type="button" onClick={() => room.listClear()} className="ml-auto shrink-0 text-[11px] text-muted hover:text-text">
+                <button type="button" onClick={() => room.listClear()} className={`ml-auto shrink-0 text-[11px] text-muted hover:text-text ${mobile ? "min-h-11 px-2" : ""}`}>
                   {t.roomListClear}
                 </button>
               )}
@@ -192,7 +204,7 @@ export default function RoomPanel() {
               {r.list.next.map((q) => (
                 <Row key={q.uid} item={q} who="">
                   {host && (
-                    <button type="button" className={`${small} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`} aria-label={t.remove} title={t.remove} onClick={() => room.listRemove(q.uid)}>
+                    <button type="button" className={`${small}${reveal}`} aria-label={t.remove} title={t.remove} onClick={() => room.listRemove(q.uid)}>
                       <Icon name="close" size={14} />
                     </button>
                   )}
@@ -207,7 +219,7 @@ export default function RoomPanel() {
           <section className="mb-2">
             <div className="mb-1 flex items-center px-1">
               <h3 className="text-[10.5px] uppercase tracking-wider text-[var(--s-dim,var(--muted))]">{t.roomPlayed}</h3>
-              <button type="button" disabled={saving} onClick={() => void save()} className="ml-auto text-[11px] text-muted hover:text-text disabled:opacity-50">
+              <button type="button" disabled={saving} onClick={() => void save()} className={`ml-auto text-[11px] text-muted hover:text-text disabled:opacity-50 ${mobile ? "min-h-11 px-2" : ""}`}>
                 {t.roomSavePlaylist}
               </button>
             </div>

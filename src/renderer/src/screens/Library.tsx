@@ -6,14 +6,11 @@ import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
 import { useT, numberLocale } from "@/i18n";
-import { AUTOPILOT_REJECTED_TTL_MS, isAlteredVersion, normalizeTrackKey, primaryArtistKey, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
-import { getAutopilotScoringVersion, recordAutopilotPick } from "@/lib/autopilot-telemetry";
 import { useVisibleTracks } from "@/lib/hidden";
-import { call } from "@/lib/sky";
+import { startStation } from "@/lib/stations";
 import { useAuth } from "@/state/auth";
-import { useLikes } from "@/state/likes";
 import { useNav } from "@/state/nav";
-import { canPlay, inRoom, player, recordAutopilotProvenance, useCurrentTrack } from "@/state/player";
+import { useCurrentTrack } from "@/state/player";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
 import Login from "./Login";
@@ -21,98 +18,26 @@ import Login from "./Login";
 /** Albums from the library (own and liked). */
 export function Albums() {
   const t = useT();
-  const status = useAuth((s) => s.status);
-  // albums ♥-ed here show signed out too
   const q = usePlaylists("me");
   const albums = useMemo(() => (q.data?.pages.flatMap((p) => p.items) ?? []).filter((p) => p.isAlbum), [q.data]);
-  if (!status) return <Loading />;
+  const hasMore = !!q.hasNextPage && !q.isFetchNextPageError;
   return (
     <Screen label={t.albums}>
       <ScreenTitle meta={albums.length ? String(albums.length) : undefined}>{t.albums.toLowerCase()}</ScreenTitle>
       {q.isPending ? (
         <Loading />
-      ) : q.isError && !albums.length ? (
+      ) : q.isError && !q.data ? (
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
-      ) : albums.length ? (
-        <PlaylistGrid playlists={albums} hasMore={q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
+      ) : albums.length || q.hasNextPage ? (
+        <>
+          <PlaylistGrid playlists={albums} hasMore={hasMore} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
+          {q.isFetchNextPageError && <ErrorState compact error={q.error} onRetry={() => void q.fetchNextPage()} />}
+        </>
       ) : (
-        <EmptyState caption={q.hasNextPage ? t.loadingMore : t.noAlbums} />
+        <EmptyState caption={t.noAlbums} />
       )}
     </Screen>
   );
-}
-
-/** Start a station: the seed track, then ranked tracks like it; the autopilot keeps it going after that. */
-export async function startStation(seed: Track) {
-  const [related, stationTracks] = await Promise.all([
-    call("data:related", seed.id),
-    call("data:trackStation", seed.id).catch(() => [] as Track[]),
-  ]);
-  void call("history:recordStation", seed).catch(() => undefined);
-  const { history, prefs, autopilotRejected } = useSettings.getState();
-  const recentHistory = history.slice(0, 150);
-  const recentIds = new Set<number>([seed.id, ...recentHistory.map((t) => t.id)]);
-  const recentTitleKeys = new Set<string>(
-    [seed, ...recentHistory].map((t) => normalizeTrackKey(t.artist, t.title)).filter(Boolean),
-  );
-  const familiarArtists = new Set(recentHistory.map(primaryArtistKey).filter(Boolean));
-  const cutoff = Date.now() - AUTOPILOT_REJECTED_TTL_MS;
-  const rejectedIds = new Set<number>(
-    (autopilotRejected ?? []).filter((e) => e.at >= cutoff).map((e) => e.id),
-  );
-  const relatedCandidates = related.filter(canPlay);
-  const stationCandidates = stationTracks.filter(canPlay);
-  const seedLists: Track[][] = [];
-  const seedWeights: number[] = [];
-  const seedTracks: Track[] = [];
-  if (relatedCandidates.length) {
-    seedLists.push(relatedCandidates);
-    seedWeights.push(1.1);
-    seedTracks.push(seed);
-  }
-  if (stationCandidates.length) {
-    seedLists.push(stationCandidates);
-    seedWeights.push(1.15 * 1.1);
-    seedTracks.push(seed);
-  }
-  const scoringVersion = getAutopilotScoringVersion();
-  const detailedPicks = seedLists.length
-    ? rankAutopilotCandidatesDetailed(seedLists, {
-        recentIds,
-        recentTitleKeys,
-        tailArtists: [primaryArtistKey(seed)],
-        skippedArtists: new Map(),
-        seedIds: seedTracks.map((t) => t.id),
-        seedWeights,
-        seedTracks,
-        likedIds: useLikes.getState().ids,
-        familiarArtists,
-        rejectedIds,
-        mode: prefs.autopilotMode,
-        scoringVersion,
-        isFirstBatch: true,
-        anchorDurationMs: seed.durationMs,
-        anchorAltered: isAlteredVersion(seed.title),
-        keyOf: primaryArtistKey,
-        preferFullPlayable: true,
-        maxPerArtist: 1,
-        limit: 12,
-      })
-    : [];
-  const picks = detailedPicks.map((item) => item.track);
-  player.playFrom([seed, ...picks], 0, { kind: "station", seedId: seed.id }, { autoFrom: picks.length ? 1 : -1 });
-  if (detailedPicks.length && !inRoom()) {
-    recordAutopilotProvenance(detailedPicks);
-    for (const pick of detailedPicks) {
-      recordAutopilotPick({
-        trackId: pick.track.id,
-        scoringVersion,
-        seedIds: pick.seedIds,
-        genreFamily: pick.genreFamily,
-        breakdown: pick.breakdown,
-      });
-    }
-  }
 }
 
 /** Stations: endless music from a track (the one playing, or one played lately). */

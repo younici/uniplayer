@@ -285,11 +285,11 @@ html[data-design="studio"] header.panel .display-heading {
 html[data-design="studio"] .scribble-ring {
   display: none;
 }
-html[data-design="studio"] nav button[aria-current="page"] {
+html[data-design="studio"] nav:not(.m-tabs) button[aria-current="page"] {
   position: relative;
   background: rgba(255, 255, 255, 0.07);
 }
-html[data-design="studio"] nav button[aria-current="page"]::before {
+html[data-design="studio"] nav:not(.m-tabs) button[aria-current="page"]::before {
   content: "";
   position: absolute;
   left: -8px;

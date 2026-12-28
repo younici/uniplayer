@@ -230,12 +230,19 @@ export default function Waveform({ track, height = 44, big = false, white = fals
     return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * durationS;
   };
 
+  const cancelDrag = () => {
+    drag.current = null;
+    setHover(null);
+    kick.current();
+  };
   const onPointerDown = (e: PointerEvent) => {
+    if (!e.isPrimary || e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     drag.current = timeAt(e.clientX);
     kick.current();
   };
   const onPointerMove = (e: PointerEvent) => {
+    if (!e.isPrimary) return;
     const at = timeAt(e.clientX);
     setHover(at);
     if (drag.current !== null) {
@@ -244,10 +251,9 @@ export default function Waveform({ track, height = 44, big = false, white = fals
     }
   };
   const onPointerUp = (e: PointerEvent) => {
-    if (drag.current === null) return;
+    if (!e.isPrimary || drag.current === null) return;
     player.seek(timeAt(e.clientX));
-    drag.current = null;
-    kick.current();
+    cancelDrag();
   };
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -269,11 +275,13 @@ export default function Waveform({ track, height = 44, big = false, white = fals
       aria-valuemax={Math.round(durationS)}
       aria-valuenow={wholeSec}
       aria-valuetext={`${fmt(wholeSec * 1000)} / ${fmt(durationS * 1000)}`}
-      className="group relative w-full cursor-pointer touch-none rounded-sm"
+      className="group relative w-full cursor-pointer touch-pan-y rounded-sm"
       style={{ height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={cancelDrag}
+      onLostPointerCapture={cancelDrag}
       onPointerLeave={() => setHover(null)}
       onKeyDown={onKey}
     >

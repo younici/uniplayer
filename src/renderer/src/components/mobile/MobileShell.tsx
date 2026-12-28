@@ -248,6 +248,8 @@ function LibraryPills({ section }: { section: Section }) {
   const pills: { section: Section; route: Route; label: string }[] = [
     { section: "likes", route: { name: "likes" }, label: t.likes },
     { section: "playlists", route: { name: "playlists" }, label: t.playlists },
+    { section: "albums", route: { name: "albums" }, label: t.albums },
+    { section: "following", route: { name: "following" }, label: t.following },
     { section: "stations", route: { name: "stations" }, label: t.stations },
     { section: "history", route: { name: "history" }, label: t.history },
     { section: "local", route: { name: "local" }, label: t.localMusic },
@@ -353,7 +355,7 @@ export default function MobileShell({ children }: { children: ReactNode }) {
           <Tab
             active={section === "settings"}
             icon="settings"
-            label={t.settings}
+            label={t.settingsTab}
             dot={hasUpdate}
             section="settings"
             route={{ name: "settings" }}

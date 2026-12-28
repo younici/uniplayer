@@ -1,42 +1,37 @@
 import { useEffect, useMemo } from "react";
-import type { QueueSource } from "@shared/types";
-import { useSearchTracks } from "@/api/queries";
-import TrackList from "@/components/tracks/TrackList";
+import { useSearchSuggestions } from "@/api/queries";
+import { CatalogPlaylists, CatalogTracks, CatalogUsers, SearchLibrary } from "@/components/search/SearchResults";
 import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
-import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
+import Tabs from "@/components/ui/Tabs";
 import { useT } from "@/i18n";
 import { looksLikeLink } from "@/lib/links";
 import { useSettings } from "@/state/settings";
 import { useViewState } from "@/state/viewState";
 
-const HISTORY = 12;
+type SearchTab = "tracks" | "playlists" | "albums" | "users" | "library";
 
-/** Track search backed by the title bar search box. A pasted soundcloud.com link opens directly from the title bar. */
+/** Catalog and on-device library search backed by the title bar search box. */
 export default function Search() {
   const t = useT();
   const [text, setText] = useViewState("text", "");
   const [query, setQuery] = useViewState("query", "");
-  const q = useSearchTracks(query);
-  const tracks = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
-  const cursor = q.data?.pages[q.data.pages.length - 1]?.next ?? null;
-  const source = useMemo<QueueSource>(() => ({ kind: "search", query, cursor }), [query, cursor]);
+  const [tab, setTab] = useViewState<SearchTab>("tab", "tracks");
+  const trimmed = query.trim();
 
   const history = useSettings((s) => s.searchHistory);
   const saveSettings = useSettings((s) => s.save);
 
-  // a search that found something goes to the recent searches
-  const found = q.isSuccess && tracks.length > 0;
-  useEffect(() => {
-    if (!found || query.length < 2) return;
-    const { searchHistory } = useSettings.getState();
-    if (searchHistory[0]?.toLowerCase() === query.toLowerCase()) return;
-    saveSettings({ searchHistory: [query, ...searchHistory.filter((h) => h.toLowerCase() !== query.toLowerCase())].slice(0, HISTORY) });
-  }, [found, query, saveSettings]);
+  const suggestions = useSearchSuggestions(trimmed, tab !== "library" && !looksLikeLink(text));
+  const chips = useMemo(() => {
+    const clean = trimmed.toLowerCase();
+    return (suggestions.data ?? []).filter((item) => item.trim().toLowerCase() !== clean).slice(0, 6);
+  }, [suggestions.data, trimmed]);
 
   // Focus the title bar search input when arriving on Search with an empty query.
   useEffect(() => {
-    if (!query.trim()) {
+    if (!trimmed) {
       document.querySelector<HTMLInputElement>("input[data-titlebar-search], [data-titlebar-search] input")?.focus();
     }
     // Run only on mount so typing doesn't pull focus unexpectedly.
@@ -45,19 +40,30 @@ export default function Search() {
 
   useEffect(() => {
     if (looksLikeLink(text)) return;
-    const timer = window.setTimeout(() => setQuery(text.trim()), 350);
+    const next = text.trim();
+    const timer = window.setTimeout(() => setQuery(next), next ? 350 : 0);
     return () => window.clearTimeout(timer);
   }, [text, setQuery]);
 
   const pick = (h: string) => {
     setText(h);
-    setQuery(h);
+    setQuery(h.trim());
   };
+
+  const tabs: [SearchTab, string][] = [
+    ["tracks", t.tracksTab],
+    ["playlists", t.playlists],
+    ["albums", t.albums],
+    ["users", t.profiles],
+    ["library", t.library],
+  ];
+
+  const switchToLibrary = () => setTab("library");
 
   return (
     <Screen label={t.search}>
       <ScreenTitle>{t.search}</ScreenTitle>
-      {query.length < 2 && !text.trim() && history.length > 0 ? (
+      {trimmed.length < 2 && !text.trim() && history.length > 0 ? (
         <section aria-label={t.recentSearches} className="max-w-xl">
           <div className="mb-2 flex items-center justify-between">
             <h2 className="text-xs font-medium uppercase tracking-wider text-muted">{t.recentSearches}</h2>
@@ -85,16 +91,37 @@ export default function Search() {
             ))}
           </ul>
         </section>
-      ) : query.length < 2 ? (
+      ) : trimmed.length < 2 ? (
         <EmptyState caption={t.emptySearch} />
-      ) : q.isPending ? (
-        <Loading />
-      ) : q.isError && !tracks.length ? (
-        <ErrorState error={q.error} onRetry={() => void q.refetch()} />
-      ) : !tracks.length ? (
-        <EmptyState caption={t.noResults} />
       ) : (
-        <TrackList tracks={tracks} source={source} hasMore={q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} label={t.search} />
+        <>
+          <Tabs options={tabs} value={tab} onChange={setTab} label={t.search} className="mb-4" />
+          {tab !== "library" && chips.length > 0 && (
+            <div className="mb-4 flex flex-wrap gap-2">
+              {chips.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => pick(item)}
+                  className="rounded-full border border-[var(--card-edge)] bg-[var(--card)] px-3 py-1 text-xs text-muted transition-colors hover:text-text"
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
+          )}
+          {tab === "tracks" ? (
+            <CatalogTracks query={trimmed} genre="" length="any" onLibrary={switchToLibrary} />
+          ) : tab === "playlists" ? (
+            <CatalogPlaylists query={trimmed} albums={false} onLibrary={switchToLibrary} />
+          ) : tab === "albums" ? (
+            <CatalogPlaylists query={trimmed} albums={true} onLibrary={switchToLibrary} />
+          ) : tab === "users" ? (
+            <CatalogUsers query={trimmed} onLibrary={switchToLibrary} />
+          ) : (
+            <SearchLibrary query={trimmed} genre="" length="any" />
+          )}
+        </>
       )}
     </Screen>
   );

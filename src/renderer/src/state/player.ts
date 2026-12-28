@@ -397,6 +397,7 @@ export const inRoom = () => !!remote;
 
 /** The sleep timer's end: pause, or in a room, leave it rather than pause everyone. */
 export function fallAsleep() {
+  cancelPendingSkip();
   if (remote) remote.sleep();
   else engine.pause();
 }
@@ -437,6 +438,20 @@ export function holdTrack(): () => void {
 
 /** bumped on every start: a substitute found late for a track that is no longer current is not played */
 let starts = 0;
+/** bumped on explicit user/transfer/room playback transitions so async callers (e.g. stations) can discard stale results */
+let playIntent = 0;
+/** Monotonic playback-intent generation for cancelling superseded async starts such as station lookups. */
+export const playbackGeneration = () => playIntent;
+let skipTimer = 0;
+
+/** Cancels any pending automatic skip from a failed playback attempt. */
+function cancelPendingSkip() {
+  if (skipTimer) {
+    window.clearTimeout(skipTimer);
+    skipTimer = 0;
+  }
+}
+
 /** false while resolving a substitute before engine.load() replaces the previous track's audio element */
 let trackLoadedInEngine = false;
 const currentPlaybackPosition = () => (trackLoadedInEngine ? engine.currentTime() : usePosition.getState().position);
@@ -444,6 +459,7 @@ const currentPlaybackPosition = () => (trackLoadedInEngine ? engine.currentTime(
 function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {}) {
   const track = get().queue[index];
   if (!track) return;
+  cancelPendingSkip();
   topUpController.cancelRetry();
   const gen = ++starts;
   trackLoadedInEngine = false;
@@ -475,9 +491,7 @@ function start(index: number, opts: { autoplay?: boolean; startAt?: number } = {
       set({ status: "error", error: "unavailable" });
       // not a silent skip: it plays on SoundCloud itself
       useUi.getState().noteSkipped(track);
-      window.clearTimeout(skipTimer);
-      // in a room: quiet here until the room's next track
-      if (!remote) skipTimer = window.setTimeout(() => void advance(true), 600);
+      scheduleSkip(600);
       return;
     }
     prefetchNextSub();
@@ -667,7 +681,16 @@ function nextIndex(from: number, wrap: boolean) {
 
 // ---- engine → store -----------------------------------------------------------------------------------------------
 
-let skipTimer = 0;
+// A delayed skip belongs to one failed attempt. Manual changes and rooms own their own timeline.
+function scheduleSkip(delay: number) {
+  cancelPendingSkip();
+  if (remote) return;
+  const attempt = starts;
+  skipTimer = window.setTimeout(() => {
+    skipTimer = 0;
+    if (starts === attempt && !remote && get().status === "error") void advance(true);
+  }, delay);
+}
 
 engine.bindEngine({
   loading: () => set({ status: "loading" }),
@@ -756,10 +779,8 @@ engine.bindEngine({
     set({ status: "error", error: code });
     // a track SoundCloud won't stream to us (DRM, region): skip it; network trouble waits for "retry" (in a room it
     // just stays quiet here until the room's next track)
-    if (!remote && (code === "unavailable" || code === "not_found")) {
-      window.clearTimeout(skipTimer);
-      skipTimer = window.setTimeout(() => void advance(true), 1200);
-    }
+    cancelPendingSkip();
+    if (code === "unavailable" || code === "not_found") scheduleSkip(1200);
   },
 });
 
@@ -812,8 +833,18 @@ export const player = {
   playFrom(tracks: Track[], index: number, source: QueueSource, opts?: { autoFrom?: number }) {
     const target = tracks[index];
     if (!target) return;
-    if (remote) return remote.playFrom(tracks, index, source);
-    if (connectActions.isRemoteControlling() && sendRemotePlayTrack(tracks, index)) return;
+    if (remote) {
+      cancelPendingSkip();
+      playIntent++;
+      return remote.playFrom(tracks, index, source);
+    }
+    if (connectActions.isRemoteControlling() && sendRemotePlayTrack(tracks, index)) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
+      return;
+    }
+    playIntent++;
     rebuild++;
     topUpController.cancelRetry();
     engine.clearPrefetch();
@@ -835,10 +866,17 @@ export const player = {
   /** The Shuffle button of a list: shuffle on, a random first track from the whole list when it's known. */
   async shuffleFrom(tracks: Track[], source: QueueSource) {
     // in a room: the whole list in a random order
-    if (remote) return remote.playFrom(tracks, 0, source, true);
+    if (remote) {
+      cancelPendingSkip();
+      playIntent++;
+      return remote.playFrom(tracks, 0, source, true);
+    }
     if (connectActions.isRemoteControlling()) {
       const pool = tracks.filter((t) => playable(t) && !isLocalTrack(t.id));
       if (!pool.length) return;
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
       const shuffledPool = balancedShuffle(pool, {
         keyOf: artistKey,
         idOf: (t) => t.id,
@@ -851,6 +889,9 @@ export const player = {
       return;
     }
     const gen = ++rebuild;
+    cancelPendingSkip();
+    starts++;
+    playIntent++;
     topUpController.cancelRetry();
     set({ shuffle: true });
     let first = balancedShuffle(tracks.filter(playable), {
@@ -878,6 +919,9 @@ export const player = {
   jumpTo(index: number) {
     if (remote) return;
     if (connectActions.isRemoteControlling()) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
       const pb = useConnect.getState().state.playback;
       const rq = pb?.queue ?? [];
       const rt = rq[index];
@@ -890,6 +934,7 @@ export const player = {
       return;
     }
     if (playable(get().queue[index])) {
+      playIntent++;
       consecutiveAutopilotFastSkips = 0;
       recordCompleted(currentTrack(), false);
       start(index);
@@ -899,8 +944,10 @@ export const player = {
     if (remote) return remote.toggle();
     const { status, index } = get();
     if (index < 0) return;
-    if (status === "playing" || status === "loading") engine.pause();
-    else if (status === "error" || !trackLoadedInEngine) start(index, { startAt: usePosition.getState().position });
+    if (status === "playing" || status === "loading") {
+      cancelPendingSkip();
+      engine.pause();
+    } else if (status === "error" || !trackLoadedInEngine) start(index, { startAt: usePosition.getState().position });
     else engine.play();
   },
   play() {
@@ -910,8 +957,14 @@ export const player = {
     if (status === "error" || !trackLoadedInEngine) start(index, { startAt: usePosition.getState().position });
     else engine.play();
   },
-  pause: () => (remote ? remote.pause() : engine.pause()),
+  pause() {
+    cancelPendingSkip();
+    if (remote) return remote.pause();
+    engine.pause();
+  },
   next() {
+    cancelPendingSkip();
+    playIntent++;
     if (remote) return remote.next();
     const { autoFrom, index } = get();
     const cur = currentTrack();
@@ -965,6 +1018,8 @@ export const player = {
   },
   /** Back to the start if more than 3 s in, otherwise the previous playable track. */
   prev() {
+    cancelPendingSkip();
+    playIntent++;
     if (remote) return remote.prev();
     const { index, queue } = get();
     if (currentPlaybackPosition() > 3) {
@@ -1062,11 +1117,16 @@ export const player = {
   /** Replaces the queue and playback options from a Connect transfer without re-shuffling the incoming order. */
   applyTransfer(queue: Track[], index: number, opts: { position: number; playing: boolean; volume: number; muted: boolean; shuffle: boolean; repeat: RepeatMode }) {
     if (remote) return;
+    cancelPendingSkip();
+    playIntent++;
     const v = Math.max(0, Math.min(1, opts.volume));
     set({ volume: v, muted: opts.muted, shuffle: opts.shuffle, repeat: opts.repeat });
     engine.setVolume(v, opts.muted);
     saveVolume();
     if (!queue.length || index < 0 || index >= queue.length) {
+      starts++;
+      rebuild++;
+      topUpController.cancelRetry();
       engine.pause();
       return;
     }
@@ -1154,6 +1214,9 @@ export const player = {
     recordAutopilotOutcome(target.id, "disliked");
     consecutiveAutopilotFastSkips = 0;
     if (queueIndex === index) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
       clearUpcomingAutopilotTail();
       void advance(false);
       return;
@@ -1188,6 +1251,7 @@ export const player = {
   },
   clearUpcoming() {
     if (remote) return;
+    cancelPendingSkip();
     rebuild++;
     cancelRetryAndSettle();
     engine.clearPrefetch();
@@ -1252,6 +1316,9 @@ export const roomPlayer = {
   /** In a room from now on: what played before is kept, to come back to after. */
   enter(r: Remote) {
     if (!remote) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
       const s = get();
       beforeRoom = { queue: s.queue, index: s.index, source: s.source, original: s.original, pending: s.pending, autoFrom: s.autoFrom, shuffle: s.shuffle, repeat: s.repeat, position: engine.currentTime() };
     }
@@ -1261,6 +1328,9 @@ export const roomPlayer = {
   /** Out of the room: back to what played before (paused where it was). */
   leave() {
     if (!remote) return;
+    cancelPendingSkip();
+    starts++;
+    playIntent++;
     remote = null;
     engine.setRate(1);
     const b = beforeRoom;

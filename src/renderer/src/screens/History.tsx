@@ -13,7 +13,7 @@ import { useUi } from "@/state/ui";
 import { useNav } from "@/state/nav";
 import { call, on } from "@/lib/sky";
 import { artwork, type ListeningHistory } from "@shared/types";
-import { startStation } from "./Library";
+import { startStation } from "@/lib/stations";
 
 const SOURCE = { kind: "static" } as const;
 type TabKind = "tracks" | "playlists" | "stations";
@@ -32,6 +32,7 @@ export default function History() {
   const q = useQuery({
     queryKey: ["history"],
     queryFn: () => call("history:get"),
+    networkMode: "always",
   });
 
   useEffect(() => {

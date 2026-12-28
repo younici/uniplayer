@@ -89,6 +89,7 @@ export default function ConnectSheet() {
 
   const openSettings = () => {
     close();
+    useUi.getState().closeFull();
     setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "account");
     useNav.getState().open("settings", { name: "settings" });
   };
@@ -105,7 +106,7 @@ export default function ConnectSheet() {
           onClick={close}
           aria-label={t.close}
           title={t.close}
-          className="grid h-7 w-7 place-items-center rounded-md text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px]"
+          className="modal-close grid h-7 w-7 place-items-center rounded-md text-muted hover:bg-[var(--row-hover)] hover:text-text focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-[-2px]"
         >
           <Icon name="close" size={15} />
         </button>
@@ -114,7 +115,7 @@ export default function ConnectSheet() {
       {!state.connected ? (
         <div className="px-4 pb-2 pt-1">
           <p className="text-[13px] leading-snug text-muted">{t.connectSignInHint}</p>
-          <div className="mt-4 flex items-center justify-end gap-2">
+          <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
             <button type="button" onClick={close} className="s-btn">
               {t.close}
             </button>

@@ -1,12 +1,40 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { registerBackHandler } from "@/lib/androidBack";
 
 const FOCUSABLE =
   'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 function getFocusable(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.getClientRects().length > 0);
+}
+
+interface ModalEntry {
+  id: number;
+  priority: number;
+}
+
+const openModals: ModalEntry[] = [];
+let nextModalId = 0;
+
+/** Extracts numeric z-index from a Tailwind z-index class so stacked modals order by visual layer. */
+function modalPriority(zClass: string): number {
+  const bracket = /z-\[(\d+)\]/.exec(zClass);
+  if (bracket) return Number(bracket[1]);
+  const plain = /\bz-(\d+)\b/.exec(zClass);
+  if (plain) return Number(plain[1]);
+  return 70;
+}
+
+function topModal(): ModalEntry | undefined {
+  let best: ModalEntry | undefined;
+  for (const m of openModals) {
+    if (!best || m.priority > best.priority || (m.priority === best.priority && m.id > best.id)) {
+      best = m;
+    }
+  }
+  return best;
 }
 
 export interface ModalProps {
@@ -23,7 +51,7 @@ export interface ModalProps {
 }
 
 /**
- * Shared Studio dialog portal with backdrop dismiss, Escape handling, focus trapping, and focus restoration.
+ * Shared Studio dialog portal with backdrop dismiss, LIFO Escape/Back handling, focus trapping, and focus restoration.
  * Respects reduced motion via the root `<MotionConfig reducedMotion="user">`.
  */
 export function Modal({
@@ -37,13 +65,30 @@ export function Modal({
 }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  const priority = modalPriority(zClass);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
 
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (!dismissible) {
+      // Blocking dialogs consume Android Back without closing anything underneath.
+      return registerBackHandler(priority, () => true);
+    }
+    const unregister = registerBackHandler(priority, () => {
+      unregister();
+      onCloseRef.current();
+      return true;
+    });
+    return unregister;
+  }, [open, dismissible, priority]);
+
   useEffect(() => {
     if (!open) return;
+    const entry: ModalEntry = { id: ++nextModalId, priority };
+    openModals.push(entry);
     const panel = panelRef.current;
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
@@ -53,10 +98,13 @@ export function Modal({
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (topModal()?.id !== entry.id) return;
       if (e.key === "Escape") {
-        if (!dismissible) return;
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (!dismissible) return;
+        const idx = openModals.indexOf(entry);
+        if (idx >= 0) openModals.splice(idx, 1);
         onCloseRef.current();
         return;
       }
@@ -84,18 +132,20 @@ export function Modal({
 
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      const idx = openModals.indexOf(entry);
+      if (idx >= 0) openModals.splice(idx, 1);
       window.removeEventListener("keydown", onKeyDown);
       if (prev && (!panel || !panel.contains(prev)) && prev.isConnected) {
         prev.focus();
       }
     };
-  }, [open, dismissible]);
+  }, [open, dismissible, priority]);
 
   return createPortal(
     <AnimatePresence>
       {open && (
         <motion.div
-          className={`fixed inset-0 ${zClass} grid place-items-center bg-black/55 px-3 pt-[calc(12px+var(--sat,env(safe-area-inset-top,0px)))] pb-[calc(12px+var(--sab,env(safe-area-inset-bottom,0px)))] backdrop-blur-[2px]`}
+          className={`modal-scrim fixed inset-0 ${zClass} grid place-items-center bg-black/55 backdrop-blur-[2px]`}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -114,7 +164,7 @@ export function Modal({
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.96 }}
             transition={{ duration: 0.12, ease: "easeOut" }}
-            className={`s-pop max-h-[calc(100dvh-24px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] overflow-y-auto rounded-lg shadow-[0_24px_60px_rgba(0,0,0,0.55)] outline-none ${className}`}
+            className={`s-pop overflow-y-auto rounded-lg shadow-[0_24px_60px_rgba(0,0,0,0.55)] outline-none ${className}`}
           >
             {children}
           </motion.div>

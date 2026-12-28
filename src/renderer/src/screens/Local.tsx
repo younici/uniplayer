@@ -1,6 +1,7 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useState, type DragEvent } from "react";
 import type { QueueSource } from "@shared/types";
+import { localTrackKey, useLocalTracks } from "@/api/queries";
 import ListFilter, { useListFilter } from "@/components/tracks/ListFilter";
 import TrackList from "@/components/tracks/TrackList";
 import { MarkerButton, PaperButton } from "@/components/ui/Buttons";
@@ -8,12 +9,12 @@ import Icon from "@/components/ui/Icon";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { EmptyState, Loading } from "@/components/ui/States";
 import { useT } from "@/i18n";
+import { useVisibleTracks } from "@/lib/hidden";
 import { call } from "@/lib/sky";
-import { player } from "@/state/player";
+import { canPlay, player } from "@/state/player";
 import { useUi } from "@/state/ui";
 
 const SOURCE: QueueSource = { kind: "static" };
-export const localKey = ["local-tracks"] as const;
 
 /**
  * Music from this computer: files added here (or dropped onto the page) play like any track and go into playlists,
@@ -23,9 +24,11 @@ export default function Local() {
   const t = useT();
   const client = useQueryClient();
   const toast = useUi((s) => s.showToast);
-  const q = useQuery({ queryKey: localKey, queryFn: () => call("local:list") });
+  const q = useLocalTracks();
   const tracks = q.data ?? [];
   const f = useListFilter("local", tracks, SOURCE, { hasMore: false, loadingMore: false });
+  const visible = useVisibleTracks(f.tracks);
+  const firstPlayable = visible.findIndex(canPlay);
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -35,7 +38,7 @@ export default function Local() {
       const n = await run();
       if (n) {
         toast(t.localAdded(n));
-        await client.invalidateQueries({ queryKey: localKey });
+        await client.invalidateQueries({ queryKey: localTrackKey });
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -67,10 +70,10 @@ export default function Local() {
         <ScreenTitle meta={tracks.length ? t.tracks(tracks.length) : undefined}>{t.localMusic.toLowerCase()}</ScreenTitle>
         <p className="-mt-2 mb-4 max-w-xl text-sm text-muted">{t.localHint}</p>
         <div className="mb-5 flex flex-wrap gap-3">
-          <MarkerButton disabled={!f.tracks.length} onClick={() => player.playFrom(f.tracks, 0, SOURCE)}>
+          <MarkerButton disabled={firstPlayable < 0} onClick={() => player.playFrom(visible, firstPlayable, SOURCE)}>
             <Icon name="play" size={18} /> {t.playAll}
           </MarkerButton>
-          <PaperButton disabled={!f.tracks.length} onClick={() => player.shuffleFrom(f.tracks, SOURCE)}>
+          <PaperButton disabled={firstPlayable < 0} onClick={() => player.shuffleFrom(visible, SOURCE)}>
             <Icon name="shuffle" size={18} /> {t.shuffleAll}
           </PaperButton>
           <PaperButton disabled={busy} onClick={() => void added(() => call("local:add", false))}>
@@ -86,8 +89,8 @@ export default function Local() {
           <EmptyState caption={t.localEmpty} />
         ) : (
           <>
-            <ListFilter f={f} count={f.tracks.length} />
-            {f.tracks.length ? <TrackList tracks={f.tracks} source={f.source} label={t.localMusic} /> : <EmptyState caption={t.nothingFound} />}
+            <ListFilter f={f} count={visible.length} />
+            {visible.length ? <TrackList tracks={visible} source={f.source} label={t.localMusic} /> : <EmptyState caption={t.nothingFound} />}
           </>
         )}
       </div>

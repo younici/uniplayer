@@ -36,6 +36,7 @@ export const en = {
   localNoSend: "Files on this device can't be sent because your friends don't have them",
   roomNoLocal: "Files on this device can't play in a room because nobody else has them",
   search: "Search",
+  settingsTab: "Settings",
   settings: "Settings",
   // settings
   secPlayback: "Playback",
@@ -808,6 +809,10 @@ export const en = {
   addToQueue: "Add to queue",
   remove: "Remove",
   clearQueue: "Clear",
+  queueSearch: "Search queue",
+  queueMove: "Move track",
+  moveDown: "Move down",
+  playerTab: "Player",
   nowPlaying: "Now playing",
   nothingPlaying: "Nothing playing",
   seek: "Seek",
@@ -858,6 +863,8 @@ export const en = {
   emptySearch: "type to search tracks",
   noResults: "nothing found",
   searchPlaceholder: "Search tracks",
+  searchOffline: "Offline: SoundCloud search needs a connection.",
+  searchLibrary: "Search your library",
 
   // importing playlists from other services
   importTitle: "Import",
@@ -1034,6 +1041,8 @@ export const en = {
   upInstallNow: "Install update",
   upDownloadingAuto: (p: number) => `Downloading & installing… ${p}%`,
   upAutoHint: "Tap once to download the update and restart automatically.",
+
+  playlistSaveSummary: (saved: number, parts: number, skipped: number) => `${saved} ${saved === 1 ? "track" : "tracks"} saved in ${parts} ${parts === 1 ? "playlist" : "playlists"}${skipped ? `. ${skipped} ${skipped === 1 ? "track was" : "tracks were"} skipped` : ""}`,
 
   // offline playlists
   offlineDownload: "Download",

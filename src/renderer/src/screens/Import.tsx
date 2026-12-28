@@ -6,7 +6,7 @@ import Tabs from "@/components/ui/Tabs";
 import { Screen, ScreenTitle } from "@/components/ui/Screen";
 import { errorText, useT } from "@/i18n";
 import { duration } from "@/lib/format";
-import { call } from "@/lib/sky";
+import { call, errorCode } from "@/lib/sky";
 import { missingText, refLink, pauseImport, pickedIds, pickImport, resetImport, resumeImport, saveImport, startImport, useImport, type ImportRow } from "@/state/import";
 import { useNav } from "@/state/nav";
 import { player } from "@/state/player";
@@ -198,12 +198,17 @@ function Results() {
     if (saving || !picked) return;
     setSaving(true);
     try {
-      const p = await saveImport(name.trim() || title || t.importDefaultName);
-      toast(t.importSaved(picked));
+      const { playlists, saved, skipped } = await saveImport(name.trim() || title || t.importDefaultName);
+      const p = playlists[0];
+      if (!p) {
+        toast(t.playlistFailed);
+        return;
+      }
+      toast(t.playlistSaveSummary(saved, playlists.length, skipped));
       resetImport();
       go({ name: "playlist", id: p.id });
     } catch (err) {
-      toast(err instanceof Error && err.message ? err.message : t.playlistFailed);
+      toast(errorCode(err) === "not_found" ? t.playlistFailed : err instanceof Error && err.message ? err.message : t.playlistFailed);
     } finally {
       setSaving(false);
     }

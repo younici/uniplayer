@@ -12,13 +12,14 @@ import { EmptyState, ErrorState, Loading } from "@/components/ui/States";
 import { useT } from "@/i18n";
 import { ask } from "@/state/dialog";
 import { duration } from "@/lib/format";
+import { useVisibleTracks } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { togglePin } from "@/lib/links";
 import { canEdit, copyPlaylist, deletePlaylist, isLocal, usePlaylistLike } from "@/lib/playlists";
 import { useUi } from "@/state/ui";
 import { useNav } from "@/state/nav";
 import { useSettings } from "@/state/settings";
-import { player, usePlayer } from "@/state/player";
+import { canPlay, player, usePlayer } from "@/state/player";
 import { room, useRoom } from "@/state/room";
 import { useSocial } from "@/state/social";
 import { formatBytes, useOffline } from "@/state/offline";
@@ -31,11 +32,13 @@ export default function Playlist({ id }: { id: string }) {
   const tracks = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
   const cursor = q.data?.pages[q.data.pages.length - 1]?.next ?? null;
   const source = useMemo<QueueSource>(() => ({ kind: "playlist", playlistId: id, cursor }), [id, cursor]);
-  const f = useListFilter(`playlist:${id}`, tracks, source, { hasMore: !!q.hasNextPage, loadingMore: q.isFetchingNextPage, loadMore: () => void q.fetchNextPage() });
+  const hasMore = !!q.hasNextPage && !q.isFetchNextPageError;
+  const f = useListFilter(`playlist:${id}`, tracks, source, { hasMore, loadingMore: q.isFetchingNextPage, loadMore: () => void q.fetchNextPage() });
+  const visible = useVisibleTracks(f.tracks);
   const offlineEntry = useOffline((s) => s.byPlaylistId[id]);
   const p = meta.data ?? offlineEntry?.playlist;
   const pinned = useSettings((s) => s.pinnedPlaylists.some((x) => x.id === id));
-  const firstPlayable = Math.max(0, f.tracks.findIndex((x) => x.playability === "ok" || x.playability === "preview"));
+  const firstPlayable = visible.findIndex(canPlay);
   const toast = useUi((s) => s.showToast);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -150,10 +153,10 @@ export default function Playlist({ id }: { id: string }) {
               </div>
             )}
             <div className="mt-4 flex flex-wrap gap-2 sm:gap-3">
-              <MarkerButton disabled={!f.tracks.length} onClick={() => player.playFrom(f.tracks, firstPlayable, f.source)}>
+              <MarkerButton disabled={firstPlayable < 0} onClick={() => player.playFrom(visible, firstPlayable, f.source)}>
                 <Icon name="play" size={18} /> {t.playAll}
               </MarkerButton>
-              <PaperButton disabled={!f.tracks.length} onClick={() => player.shuffleFrom(f.tracks, f.source)}>
+              <PaperButton disabled={firstPlayable < 0} onClick={() => player.shuffleFrom(visible, f.source)}>
                 <Icon name="shuffle" size={18} /> {t.shuffleAll}
               </PaperButton>
               {p && !local && (
@@ -178,7 +181,7 @@ export default function Playlist({ id }: { id: string }) {
                 </PaperButton>
               )}
               {member && !editing && (
-                <PaperButton disabled={!f.tracks.length} onClick={() => void room.suggestList(f.tracks, f.source).catch(() => toast(t.roomFailed))}>
+                <PaperButton disabled={firstPlayable < 0} onClick={() => void room.suggestList(visible, f.source).catch(() => toast(t.roomFailed))}>
                   <Icon name="users" size={16} /> {t.roomSuggestList}
                 </PaperButton>
               )}
@@ -207,16 +210,17 @@ export default function Playlist({ id }: { id: string }) {
         <Loading />
       ) : q.isError && !tracks.length ? (
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
-      ) : !tracks.length ? (
+      ) : !tracks.length && !hasMore ? (
         <EmptyState caption={own ? t.playlistEmpty : t.emptyPlaylists} />
       ) : (
         <>
-      <ListFilter f={f} count={f.tracks.length} playlist />
-      {f.tracks.length ? (
-        <TrackList tracks={f.tracks} source={f.source} hasMore={!f.active && q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} label={p?.title ?? t.playlist} />
-      ) : (
-        <EmptyState caption={f.loadingAll ? t.loadingAll : t.nothingFound} />
-      )}
+          <ListFilter f={f} count={visible.length} playlist />
+          {visible.length || (!f.active && hasMore) ? (
+            <TrackList tracks={visible} source={f.source} hasMore={!f.active && hasMore} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} label={p?.title ?? t.playlist} />
+          ) : (
+            <EmptyState caption={f.loadingAll ? t.loadingAll : t.nothingFound} />
+          )}
+          {q.isFetchNextPageError && <ErrorState compact error={q.error} onRetry={() => void q.fetchNextPage()} />}
         </>
       )}
     </Screen>

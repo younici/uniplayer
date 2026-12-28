@@ -879,6 +879,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // Closing the sign-in window must destroy it so its waiting command can finish.
+                if window.label() != "main" {
+                    return;
+                }
                 if let Some(state) = window.try_state::<AppState>() {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if state.runtime.settings.get().prefs.close_to_tray {

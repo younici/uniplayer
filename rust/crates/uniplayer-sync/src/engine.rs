@@ -30,8 +30,8 @@ use crate::crypto::{
     open_legacy_backup, random_bytes, seal_doc,
 };
 use crate::docs::{
-    FollowShape, LYRICS_SHARDS, LikesShape, ListShape, LyricEntry, empty_doc, follows_changes,
-    follows_from, friend_from, history_changes, history_from, history_sync_view,
+    FollowShape, LYRICS_SHARDS, LikesShape, ListItemShape, ListShape, LyricEntry, empty_doc,
+    follows_changes, follows_from, friend_from, history_changes, history_from, history_sync_view,
     is_valid_playlist_id, likes_changes, likes_from, list_key, lyrics_changes, lyrics_from,
     lyrics_shard, playlist_changes, playlist_from, sc_token_from, secrets_changes,
 };
@@ -362,6 +362,48 @@ fn is_empty_doc(doc: &Doc) -> bool {
     })
 }
 
+fn is_local_track_key(key: &str) -> bool {
+    key.parse::<u64>().is_ok_and(is_local_track)
+}
+
+/// Re-inserts local-only tracks (`is_local_track`) from `local_items` into `remote_items`
+/// at their original positions relative to surviving neighboring remote tracks.
+fn merge_local_playlist_items(
+    mut remote_items: Vec<ListItemShape>,
+    local_items: &[ListItemShape],
+) -> Vec<ListItemShape> {
+    remote_items.retain(|i| !is_local_track(i.id));
+    if !local_items.iter().any(|i| is_local_track(i.id)) {
+        return remote_items;
+    }
+    let remote_ids: BTreeSet<u64> = remote_items.iter().map(|i| i.id).collect();
+    let mut leading: Vec<ListItemShape> = Vec::new();
+    let mut after_remote: BTreeMap<u64, Vec<ListItemShape>> = BTreeMap::new();
+    let mut last_surviving_remote: Option<u64> = None;
+
+    for item in local_items {
+        if is_local_track(item.id) {
+            match last_surviving_remote {
+                Some(anchor) => after_remote.entry(anchor).or_default().push(item.clone()),
+                None => leading.push(item.clone()),
+            }
+        } else if remote_ids.contains(&item.id) {
+            last_surviving_remote = Some(item.id);
+        }
+    }
+
+    let mut merged = Vec::with_capacity(remote_items.len() + local_items.len());
+    merged.extend(leading);
+    for item in remote_items {
+        let id = item.id;
+        merged.push(item);
+        if let Some(attached) = after_remote.remove(&id) {
+            merged.extend(attached);
+        }
+    }
+    merged
+}
+
 struct Creds {
     vault: String,
     dek: Zeroizing<[u8; 32]>,
@@ -444,6 +486,17 @@ struct BroughtCounts {
     likes: u64,
     playlists: u64,
     lyrics: u64,
+}
+
+#[derive(Serialize)]
+struct PlaylistsBackup {
+    lists: Vec<ListShape>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricsBackup {
+    by_track: BTreeMap<String, LyricEntry>,
 }
 
 struct RunResetGuard<'a> {
@@ -1067,11 +1120,11 @@ impl SyncEngine {
 
         let seen = lock_unpoison(&self.dirty).snapshot();
         lock_unpoison(&self.status_fields).needs_update = false;
-        let (plans, new_clock_last) = self.build_plan(&creds);
+        let (plans, new_clock_last, skipped_future) = self.build_plan(&creds);
         self.write_plans(&creds, &plans).await?;
         lock_unpoison(&self.state).clock = new_clock_last;
 
-        let (brought, history_updated) = self.apply_plans(&plans, seen).await;
+        let (brought, history_updated) = self.apply_plans(&plans, seen, &skipped_future).await;
         let should_drop_key = {
             let mut st = lock_unpoison(&self.state);
             st.last_at = Some(now_ms_u64());
@@ -1609,7 +1662,7 @@ impl SyncEngine {
         }
     }
 
-    fn build_plan(&self, creds: &Creds) -> (Vec<Plan>, i64) {
+    fn build_plan(&self, creds: &Creds) -> (Vec<Plan>, i64, BTreeSet<String>) {
         let (tag, mut clock, offset, docs_snapshot, by_name) = {
             let st = lock_unpoison(&self.state);
             let mut by_name = BTreeMap::new();
@@ -1642,6 +1695,7 @@ impl SyncEngine {
             .saturating_sub(TOMB_DAYS.saturating_mul(86_400_000))
             .saturating_mul(1000);
         let mut needs_update = false;
+        let mut skipped_future = BTreeSet::new();
         let mut plans = Vec::new();
 
         type ChangeBuilder<'a> =
@@ -1659,6 +1713,7 @@ impl SyncEngine {
             if let Some(s) = server {
                 if s.get("v").and_then(value_as_i64).unwrap_or(0) > SCHEMA_V {
                     needs_update = true;
+                    skipped_future.insert(name.to_string());
                     return;
                 }
             }
@@ -1688,8 +1743,13 @@ impl SyncEngine {
             Some(likes_changes(&likes, shadow, &mut stamp, shadow.is_none()))
         });
 
-        // Own lyrics shards
-        let own = self.store.own_lyrics_data();
+        // Own lyrics shards (local-file lyrics stay local and are never uploaded).
+        let own: BTreeMap<String, LyricEntry> = self
+            .store
+            .own_lyrics_data()
+            .into_iter()
+            .filter(|(id, _)| !is_local_track_key(id))
+            .collect();
         let mut active_shards = BTreeSet::new();
         for id in own.keys() {
             active_shards.insert(lyrics_shard(id));
@@ -1824,7 +1884,7 @@ impl SyncEngine {
         if needs_update {
             lock_unpoison(&self.status_fields).needs_update = true;
         }
-        (plans, clock.last)
+        (plans, clock.last, skipped_future)
     }
 
     async fn write_plans(&self, creds: &Creds, plans: &[Plan]) -> Result<(), SyncError> {
@@ -2099,6 +2159,7 @@ impl SyncEngine {
         &self,
         plans: &[Plan],
         seen: (u64, u64, u64, u64, u64),
+        skipped_future: &BTreeSet<String>,
     ) -> (BroughtCounts, Option<ListeningHistory>) {
         let now_dirty = lock_unpoison(&self.dirty).snapshot();
         let mut brought = BroughtCounts {
@@ -2157,20 +2218,34 @@ impl SyncEngine {
                     continue;
                 };
                 if let Some(local_pl) = here.get(&pl.id) {
-                    let local_items = local_pl
-                        .items
-                        .iter()
-                        .filter(|i| is_local_track(i.id))
-                        .cloned();
-                    pl.items.extend(local_items);
+                    pl.items = merge_local_playlist_items(pl.items, &local_pl.items);
                 }
                 next.push(pl);
             }
+            if !skipped_future.is_empty() {
+                for local_pl in &current {
+                    if skipped_future.contains(&format!("pl:{}", local_pl.id)) {
+                        next.push(local_pl.clone());
+                    }
+                }
+            }
+            next.sort_by_key(|a| a.created);
             brought.playlists = (next.len() as u64).saturating_sub(here.len() as u64);
             let next_val = serde_json::to_value(&next).unwrap_or(Value::Null);
             let here_val = serde_json::to_value(&current).unwrap_or(Value::Null);
             if canon(&next_val) != canon(&here_val) {
-                next.sort_by_key(|a| a.created);
+                let next_by_id: BTreeMap<&str, &ListShape> =
+                    next.iter().map(|l| (l.id.as_str(), l)).collect();
+                let local_changed = current
+                    .iter()
+                    .any(|prev| next_by_id.get(prev.id.as_str()).copied() != Some(prev));
+                if local_changed {
+                    self.save_backup_snapshot(
+                        "local-playlists.json",
+                        PlaylistsBackup { lists: current },
+                    )
+                    .await;
+                }
                 self.store.apply_playlists(next);
             }
             settle(&list_plans);
@@ -2186,11 +2261,31 @@ impl SyncEngine {
             let before = current.len() as u64;
             let mut all = BTreeMap::new();
             for p in &lyrics_plans {
-                all.extend(lyrics_from(&doc_of(p)));
+                for (id, entry) in lyrics_from(&doc_of(p)) {
+                    if !is_local_track_key(&id) {
+                        all.insert(id, entry);
+                    }
+                }
+            }
+            for (id, entry) in &current {
+                if is_local_track_key(id)
+                    || (!skipped_future.is_empty()
+                        && skipped_future.contains(&format!("lyrics:{}", lyrics_shard(id))))
+                {
+                    all.insert(id.clone(), entry.clone());
+                }
             }
             let all_val = serde_json::to_value(&all).unwrap_or(Value::Null);
             let cur_val = serde_json::to_value(&current).unwrap_or(Value::Null);
             if canon(&all_val) != canon(&cur_val) {
+                let local_changed = current.iter().any(|(id, prev)| all.get(id) != Some(prev));
+                if local_changed {
+                    self.save_backup_snapshot(
+                        "lyrics-own.json",
+                        LyricsBackup { by_track: current },
+                    )
+                    .await;
+                }
                 self.store.apply_own_lyrics(all.clone());
             }
             brought.lyrics = (all.len() as u64).saturating_sub(before);
@@ -2267,6 +2362,56 @@ impl SyncEngine {
         false
     }
 
+    async fn save_backup_snapshot<T: Serialize + Send + 'static>(
+        &self,
+        file_name: &str,
+        payload: T,
+    ) {
+        let Some(data_dir) = self.state_path.parent() else {
+            return;
+        };
+        if data_dir.as_os_str().is_empty() {
+            return;
+        }
+        let path = data_dir.join("sync-backups").join(file_name);
+        let file_name_owned = file_name.to_string();
+        let join = tokio::task::spawn_blocking(move || {
+            let bytes = match serde_json::to_vec(&payload) {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(
+                        file = %file_name_owned,
+                        error = %err,
+                        "sync: failed to serialize backup snapshot"
+                    );
+                    return;
+                }
+            };
+            if let Err(err) = write_file_atomic(
+                &path,
+                &bytes,
+                &AtomicWriteOptions {
+                    mode: None,
+                    backup: false,
+                },
+            ) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "sync: failed to write backup snapshot"
+                );
+            }
+        })
+        .await;
+        if let Err(err) = join {
+            tracing::warn!(
+                file = file_name,
+                error = %err,
+                "sync: backup snapshot task failed"
+            );
+        }
+    }
+
     fn save_state(&self) {
         let bytes = {
             let st = lock_unpoison(&self.state);
@@ -2302,8 +2447,13 @@ pub fn encode_key_hex(key: &[u8; 32]) -> Zeroizing<String> {
 mod tests {
     use super::*;
     use uniplayer_store::{MemoryVault, StoreError};
+    use uniplayer_types::LOCAL_TRACK_BASE;
 
-    struct DummySyncStore;
+    #[derive(Default)]
+    struct DummySyncStore {
+        lists: Mutex<Vec<ListShape>>,
+        lyrics: Mutex<BTreeMap<String, LyricEntry>>,
+    }
 
     #[async_trait]
     impl SyncStore for DummySyncStore {
@@ -2316,20 +2466,24 @@ mod tests {
         fn merge_likes(&self, _likes: LikesShape) {}
 
         fn playlists_data(&self) -> Vec<ListShape> {
-            Vec::new()
+            lock_unpoison(&self.lists).clone()
         }
 
-        fn apply_playlists(&self, _lists: Vec<ListShape>) {}
+        fn apply_playlists(&self, lists: Vec<ListShape>) {
+            *lock_unpoison(&self.lists) = lists;
+        }
 
         fn rename_playlist_id(&self, _old_id: &str, _new_id: &str) {}
 
         fn import_local_playlists_json(&self, _json: &str) {}
 
         fn own_lyrics_data(&self) -> BTreeMap<String, LyricEntry> {
-            BTreeMap::new()
+            lock_unpoison(&self.lyrics).clone()
         }
 
-        fn apply_own_lyrics(&self, _lyrics: BTreeMap<String, LyricEntry>) {}
+        fn apply_own_lyrics(&self, lyrics: BTreeMap<String, LyricEntry>) {
+            *lock_unpoison(&self.lyrics) = lyrics;
+        }
 
         fn merge_own_lyrics(&self, _lyrics: BTreeMap<String, LyricEntry>) {}
 
@@ -2407,8 +2561,287 @@ mod tests {
             },
             Arc::new(HttpClientFactory::new(None)),
             secrets,
-            Arc::new(DummySyncStore),
+            Arc::new(DummySyncStore::default()),
         )
+    }
+
+    fn sync_fixture(dir: &tempfile::TempDir) -> (SyncEngine, Creds) {
+        let engine = make_engine(
+            dir.path().join("sync-state.json"),
+            Arc::new(MemoryVault::default()),
+        );
+        let creds = Creds {
+            vault: String::new(),
+            dek: Zeroizing::new([0; 32]),
+            headers: Vec::new(),
+            write: None,
+        };
+        (engine, creds)
+    }
+
+    fn playlist(n: u64, ids: &[u64]) -> ListShape {
+        ListShape {
+            id: format!("local-{n:016x}"),
+            title: format!("List {n}"),
+            items: ids
+                .iter()
+                .map(|&id| ListItemShape {
+                    id,
+                    duration_ms: 5000,
+                    artwork_url: None,
+                })
+                .collect(),
+            created: n,
+            from: None,
+        }
+    }
+
+    fn lyric(text: &str) -> LyricEntry {
+        LyricEntry {
+            text: text.into(),
+            at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_schemas_preserve_skipped_lists_and_shards_but_apply_supported_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, creds) = sync_fixture(&dir);
+        let kept = playlist(1, &[1, LOCAL_TRACK_BASE, 2]);
+        let removed = playlist(2, &[3]);
+        let lists = vec![kept.clone(), removed.clone()];
+        let lyrics = BTreeMap::from([
+            ("1".into(), lyric("keep")),
+            ("17".into(), lyric("same shard")),
+            ("2".into(), lyric("remove")),
+        ]);
+        engine.store.apply_playlists(lists.clone());
+        engine.store.apply_own_lyrics(lyrics.clone());
+        for (kind, name) in [
+            ("playlist", format!("pl:{}", kept.id)),
+            ("lyrics", "lyrics:1".into()),
+        ] {
+            let mut future = empty_doc(kind, &name);
+            future.insert("v".into(), (SCHEMA_V + 1).into());
+            engine.mark_written(&doc_id(&creds.dek, &name), &name, future, 1);
+        }
+        let deleted_name = format!("pl:{}", removed.id);
+        let mut deleted = empty_doc("playlist", &deleted_name);
+        deleted.insert(
+            "deleted".into(),
+            serde_json::json!({"v": true, "at": 10000, "by":"other"}),
+        );
+        engine.mark_written(
+            &doc_id(&creds.dek, &deleted_name),
+            &deleted_name,
+            deleted,
+            1,
+        );
+        let mut shard = empty_doc("lyrics", "lyrics:2");
+        shard.insert(
+            "byTrack".into(),
+            serde_json::json!({"2":{"text":null,"at":10000,"by":"other"}}),
+        );
+        engine.mark_written(&doc_id(&creds.dek, "lyrics:2"), "lyrics:2", shard, 1);
+
+        let (plans, _, skipped_future) = engine.build_plan(&creds);
+        let _ = engine
+            .apply_plans(&plans, (0, 0, 0, 0, 0), &skipped_future)
+            .await;
+        assert!(lock_unpoison(&engine.status_fields).needs_update);
+        assert_eq!(engine.store.playlists_data(), [kept]);
+        assert_eq!(
+            engine.store.own_lyrics_data(),
+            BTreeMap::from([
+                ("1".into(), lyric("keep")),
+                ("17".into(), lyric("same shard"))
+            ])
+        );
+        let backups = dir.path().join("sync-backups");
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(backups.join(file)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read("local-playlists.json"),
+            serde_json::json!({"lists": lists})
+        );
+        assert_eq!(
+            read("lyrics-own.json"),
+            serde_json::json!({"byTrack": lyrics})
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_sync_preserves_mixed_track_order_without_uploading_local_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, creds) = sync_fixture(&dir);
+        let mixed = playlist(1, &[1, LOCAL_TRACK_BASE, 2, LOCAL_TRACK_BASE + 1, 3]);
+        engine.store.apply_playlists(vec![mixed.clone()]);
+        let lyrics = BTreeMap::from([(LOCAL_TRACK_BASE.to_string(), lyric("private"))]);
+        engine.store.apply_own_lyrics(lyrics.clone());
+        for _ in 0..2 {
+            let (plans, _, skipped_future) = engine.build_plan(&creds);
+            for p in &plans {
+                if p.kind == "playlist" {
+                    assert_eq!(playlist_from(&p.merged).unwrap(), playlist(1, &[1, 2, 3]));
+                }
+                engine.mark_written(&p.id, &p.name, p.merged.clone(), 1);
+            }
+            let _ = engine
+                .apply_plans(&plans, (0, 0, 0, 0, 0), &skipped_future)
+                .await;
+            assert_eq!(engine.store.playlists_data(), std::slice::from_ref(&mixed));
+            assert_eq!(engine.store.own_lyrics_data(), lyrics);
+            assert!(!plans.iter().any(|p| p.kind == "lyrics"));
+        }
+        assert!(!dir.path().join("sync-backups").exists());
+    }
+
+    #[tokio::test]
+    async fn additive_sync_adds_remote_entries_without_creating_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, creds) = sync_fixture(&dir);
+        let local_pl = playlist(1, &[1]);
+        let local_lyrics = BTreeMap::from([("1".into(), lyric("local"))]);
+        engine.store.apply_playlists(vec![local_pl.clone()]);
+        engine.store.apply_own_lyrics(local_lyrics.clone());
+
+        let remote_pl = playlist(2, &[20]);
+        let remote_pl_name = format!("pl:{}", remote_pl.id);
+        let remote_pl_doc = playlist_changes(
+            Some(&remote_pl),
+            None,
+            || Stamp {
+                at: 5_000,
+                by: "other".into(),
+            },
+            true,
+        )
+        .unwrap();
+        engine.mark_written(
+            &doc_id(&creds.dek, &remote_pl_name),
+            &remote_pl_name,
+            remote_pl_doc,
+            1,
+        );
+
+        let mut remote_lyrics_doc = empty_doc("lyrics", "lyrics:3");
+        remote_lyrics_doc.insert(
+            "byTrack".into(),
+            serde_json::json!({ "3": { "text": "remote", "at": 5_000, "by": "other" } }),
+        );
+        engine.mark_written(
+            &doc_id(&creds.dek, "lyrics:3"),
+            "lyrics:3",
+            remote_lyrics_doc,
+            1,
+        );
+
+        let (plans, _, skipped_future) = engine.build_plan(&creds);
+        let _ = engine
+            .apply_plans(&plans, (0, 0, 0, 0, 0), &skipped_future)
+            .await;
+
+        assert_eq!(engine.store.playlists_data(), vec![local_pl, remote_pl]);
+        assert_eq!(
+            engine.store.own_lyrics_data(),
+            BTreeMap::from([
+                ("1".into(), lyric("local")),
+                (
+                    "3".into(),
+                    LyricEntry {
+                        text: "remote".into(),
+                        at: 5,
+                    }
+                ),
+            ])
+        );
+        assert!(!dir.path().join("sync-backups").exists());
+    }
+
+    #[tokio::test]
+    async fn in_place_modifying_sync_creates_backup_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, creds) = sync_fixture(&dir);
+        let local_pl = playlist(1, &[1]);
+        let local_lyrics = BTreeMap::from([("1".into(), lyric("before"))]);
+        engine.store.apply_playlists(vec![local_pl.clone()]);
+        engine.store.apply_own_lyrics(local_lyrics.clone());
+
+        // Settle the initial local state so shadow matches local before the remote edits arrive.
+        let (initial_plans, _, initial_skipped) = engine.build_plan(&creds);
+        for p in &initial_plans {
+            engine.mark_written(&p.id, &p.name, p.merged.clone(), 1);
+        }
+        let _ = engine
+            .apply_plans(&initial_plans, (0, 0, 0, 0, 0), &initial_skipped)
+            .await;
+        assert!(!dir.path().join("sync-backups").exists());
+
+        let pl_name = format!("pl:{}", local_pl.id);
+        let pl_id = doc_id(&creds.dek, &pl_name);
+        let prev_pl_doc = initial_plans
+            .iter()
+            .find(|p| p.name == pl_name)
+            .unwrap()
+            .merged
+            .clone();
+        let mut updated_pl = playlist(1, &[1, 2]);
+        updated_pl.title = "List 1 Renamed".into();
+        let pl_delta = playlist_changes(
+            Some(&updated_pl),
+            Some(&prev_pl_doc),
+            || Stamp {
+                at: 50_000,
+                by: "other".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let updated_pl_doc = merge_docs(&prev_pl_doc, &pl_delta, None);
+        engine.mark_written(&pl_id, &pl_name, updated_pl_doc, 2);
+
+        let mut updated_lyrics_doc = empty_doc("lyrics", "lyrics:1");
+        updated_lyrics_doc.insert(
+            "byTrack".into(),
+            serde_json::json!({ "1": { "text": "after", "at": 50_000, "by": "other" } }),
+        );
+        engine.mark_written(
+            &doc_id(&creds.dek, "lyrics:1"),
+            "lyrics:1",
+            updated_lyrics_doc,
+            2,
+        );
+
+        let (plans, _, skipped_future) = engine.build_plan(&creds);
+        let _ = engine
+            .apply_plans(&plans, (0, 0, 0, 0, 0), &skipped_future)
+            .await;
+
+        assert_eq!(engine.store.playlists_data(), vec![updated_pl]);
+        assert_eq!(
+            engine.store.own_lyrics_data(),
+            BTreeMap::from([(
+                "1".into(),
+                LyricEntry {
+                    text: "after".into(),
+                    at: 50,
+                }
+            )])
+        );
+
+        let backups = dir.path().join("sync-backups");
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(backups.join(file)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read("local-playlists.json"),
+            serde_json::json!({ "lists": [local_pl] })
+        );
+        assert_eq!(
+            read("lyrics-own.json"),
+            serde_json::json!({ "byTrack": local_lyrics })
+        );
     }
 
     #[tokio::test]

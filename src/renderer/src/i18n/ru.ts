@@ -51,6 +51,7 @@ export const ru: Dict = {
   localNoSend: "Файл с устройства нельзя отправить: у друзей его нет",
   roomNoLocal: "Файлы с устройства не играют в комнате: больше ни у кого их нет",
   search: "Поиск",
+  settingsTab: "Настройки",
   settings: "Настройки",
   // settings
   secPlayback: "Воспроизведение",
@@ -831,6 +832,10 @@ export const ru: Dict = {
   addToQueue: "Добавить в очередь",
   remove: "Убрать",
   clearQueue: "Очистить",
+  queueSearch: "Поиск в очереди",
+  queueMove: "Переместить трек",
+  moveDown: "Ниже",
+  playerTab: "Плеер",
   nowPlaying: "Сейчас играет",
   nothingPlaying: "Ничего не играет",
   seek: "Перемотка",
@@ -882,6 +887,8 @@ export const ru: Dict = {
   emptySearch: "начните вводить, чтобы найти треки",
   noResults: "ничего не найдено",
   searchPlaceholder: "Поиск треков",
+  searchOffline: "Нет сети: поиск по SoundCloud требует подключения.",
+  searchLibrary: "Искать в медиатеке",
 
   // importing playlists from other services
   importTitle: "Импорт",
@@ -1058,6 +1065,8 @@ export const ru: Dict = {
   upInstallNow: "Установить обновление",
   upDownloadingAuto: (p: number) => `Скачиваем и устанавливаем… ${p}%`,
   upAutoHint: "Нажмите один раз, и приложение само скачает обновление и перезапустится.",
+
+  playlistSaveSummary: (saved: number, parts: number, skipped: number) => `Сохранено ${n(saved, "трек", "трека", "треков")} в ${n(parts, "плейлисте", "плейлистах", "плейлистах")}${skipped ? `. Пропущено ${n(skipped, "трек", "трека", "треков")}` : ""}`,
 
   // offline playlists
   offlineDownload: "Скачать",

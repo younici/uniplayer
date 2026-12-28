@@ -98,3 +98,23 @@
     animation: none;
   }
 }
+
+/* Auto-lite (Android WebView / Linux WebKitGTK): avoid per-line blur filters and filter transitions during lyric scroll. */
+html[data-auto-lite="true"][data-design] .np-line,
+html[data-auto-lite="true"] .np-line {
+  transition-property: color, opacity;
+}
+html[data-auto-lite="true"][data-design] .np-line.near,
+html[data-auto-lite="true"] .np-line.near {
+  filter: none;
+  opacity: 0.72;
+}
+html[data-auto-lite="true"][data-design] .np-line.far,
+html[data-auto-lite="true"] .np-line.far {
+  filter: none;
+  opacity: 0.48;
+}
+html[data-auto-lite="true"][data-design] .np-line:hover,
+html[data-auto-lite="true"] .np-line:hover {
+  opacity: 1;
+}

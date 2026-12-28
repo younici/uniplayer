@@ -753,7 +753,14 @@ test("Step 2.6: topUp requests up to 5 seeds, blends track-station into RRF, and
     },
   );
 
-  const blendOut = await blended.controller.topUp(true);
+  const prevRandom = Math.random;
+  Math.random = () => 0;
+  let blendOut;
+  try {
+    blendOut = await blended.controller.topUp(true);
+  } finally {
+    Math.random = prevRandom;
+  }
   assert.deepEqual(blendOut, { kind: "filled" });
   assert.equal(relCalls.length >= 5, true);
   assert.deepEqual(new Set(relCalls.slice(0, 5)), new Set([1, 2, 3, 4, 5]));

@@ -63,7 +63,7 @@ export default function InviteFloat() {
       {inv && (
         <motion.div
           key={`${inv.room}:${inv.at}`}
-          className="float-card paper-fill sketch sketch-thin fixed bottom-28 right-5 z-[60] w-[24rem] max-w-[90vw] rounded-md p-1.5 shadow-[0_18px_50px_rgba(0,0,0,0.5)]"
+          className="invite-float float-card paper-fill sketch sketch-thin fixed bottom-28 right-5 z-[60] w-[24rem] max-w-[90vw] rounded-md p-1.5 shadow-[0_18px_50px_rgba(0,0,0,0.5)]"
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 8, transition: { duration: 0.12 } }}

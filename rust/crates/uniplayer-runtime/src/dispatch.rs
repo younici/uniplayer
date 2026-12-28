@@ -19,6 +19,7 @@ use uniplayer_types::{
     AppErrorInfo, AppInfo, BgFileType, BgSource, ConnectCommand, ConnectPlayback, ErrorCode,
     HistoryPlaylistEntry, ImportItem, IpcResult, Look, MessageState, Page, Playlist, QueueSource,
     RoomOp, SearchKind, SocialTrack, SyncRequest, Track, UpdateStatus, UserIdOrMe, WsSort,
+    is_local_track,
 };
 
 use crate::events::channels;
@@ -251,13 +252,27 @@ impl UniPlayerRuntime {
                 )
             }
             "data:playlists" => {
-                let cursor = opt_str_arg(args, 0);
-                ok_json(
-                    self.provider
-                        .get_playlists(cursor.as_deref())
-                        .await
-                        .map_err(core_err)?,
-                )
+                let cursor = opt_str_arg(args, 0).filter(|s| !s.is_empty());
+                let remote = match self.provider.get_playlists(cursor.as_deref()).await {
+                    Ok(page) => page,
+                    Err(CoreError::Unauthorized(_) | CoreError::Offline(_)) if cursor.is_none() => {
+                        Page {
+                            items: Vec::new(),
+                            next: None,
+                        }
+                    }
+                    Err(err) => return Err(core_err(err)),
+                };
+                let mut items = Vec::new();
+                if cursor.is_none() {
+                    items = self.local_playlists.list();
+                    items.extend(self.local_likes.saved_playlists());
+                }
+                items.extend(self.local_likes.visible_playlists(remote.items));
+                ok_json(Page {
+                    items,
+                    next: remote.next,
+                })
             }
             "data:playlist" => {
                 let id: String = arg(args, 0)?;
@@ -270,10 +285,15 @@ impl UniPlayerRuntime {
                 } else {
                     match self.provider.get_playlist(&id).await {
                         Ok(pl) => ok_json(pl),
-                        Err(err) => match self.offline.get_playlist(&id) {
-                            Some(cached) => ok_json(cached),
-                            None => Err(core_err(err)),
-                        },
+                        Err(err) => {
+                            let cached = self.offline.get_playlist(&id).or_else(|| {
+                                self.local_likes
+                                    .saved_playlists()
+                                    .into_iter()
+                                    .find(|p| p.id == id)
+                            });
+                            ok_json(cached.ok_or_else(|| core_err(err))?)
+                        }
                     }
                 }
             }
@@ -514,12 +534,19 @@ impl UniPlayerRuntime {
             "data:setPlaylistSaved" => {
                 let playlist_id: String = arg(args, 0)?;
                 let saved: bool = arg(args, 1)?;
+                if is_local_playlist_id(&playlist_id) {
+                    return Err(bad_arg(
+                        "local playlists cannot be saved as liked playlists",
+                    ));
+                }
                 if saved {
-                    let playlist = self
-                        .provider
-                        .get_playlist(&playlist_id)
-                        .await
-                        .map_err(core_err)?;
+                    let playlist = match self.provider.get_playlist(&playlist_id).await {
+                        Ok(playlist) => playlist,
+                        Err(err) => self
+                            .offline
+                            .get_playlist(&playlist_id)
+                            .ok_or_else(|| core_err(err))?,
+                    };
                     self.local_likes
                         .set_playlist_saved(&playlist_id, Some(playlist));
                 } else {
@@ -547,15 +574,63 @@ impl UniPlayerRuntime {
             }
             "data:createPlaylist" => {
                 let title: String = arg(args, 0)?;
-                let track_ids: Vec<u64> = arg(args, 1)?;
-                let tracks = if track_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    self.provider
-                        .get_tracks(&track_ids)
-                        .await
-                        .map_err(core_err)?
-                };
+                let mut track_ids: Vec<u64> = arg(args, 1)?;
+                let mut seen = std::collections::HashSet::new();
+                track_ids.retain(|id| seen.insert(*id));
+                if track_ids.len() > uniplayer_library::MAX_PLAYLIST_TRACKS {
+                    return Err(bad_arg("too many tracks for one playlist"));
+                }
+                let mut local_by_id: std::collections::HashMap<u64, Track> =
+                    if track_ids.iter().any(|&id| is_local_track(id)) {
+                        self.local_tracks
+                            .list()
+                            .into_iter()
+                            .map(|track| (track.id, track))
+                            .collect()
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                let mut tracks = Vec::with_capacity(track_ids.len());
+                // The provider accepts at most 200 IDs, regardless of the playlist size.
+                for chunk in track_ids.chunks(200) {
+                    let mut by_id = std::collections::HashMap::new();
+                    let mut remote_ids = Vec::new();
+                    for &id in chunk {
+                        if is_local_track(id) {
+                            if let Some(track) = local_by_id.remove(&id) {
+                                by_id.insert(id, track);
+                            }
+                        } else {
+                            remote_ids.push(id);
+                        }
+                    }
+                    if !remote_ids.is_empty() {
+                        let (found, error) = match self.provider.get_tracks(&remote_ids).await {
+                            Ok(found) => (found, None),
+                            Err(CoreError::NotFound(_) | CoreError::Unavailable(_)) => {
+                                (Vec::new(), None)
+                            }
+                            Err(err) => (Vec::new(), Some(err)),
+                        };
+                        by_id.extend(found.into_iter().map(|track| (track.id, track)));
+                        let missing: Vec<_> = remote_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| !by_id.contains_key(id))
+                            .collect();
+                        if !missing.is_empty() {
+                            let cached = self.offline.get_cached_tracks(&missing);
+                            if let Some(err) = error.filter(|_| cached.len() < missing.len()) {
+                                return Err(core_err(err));
+                            }
+                            by_id.extend(cached.into_iter().map(|track| (track.id, track)));
+                        }
+                    }
+                    tracks.extend(chunk.iter().filter_map(|id| by_id.remove(id)));
+                }
+                if !track_ids.is_empty() && tracks.is_empty() {
+                    return Err(AppErrorInfo::new(ErrorCode::NotFound, "no tracks found"));
+                }
                 ok_json(self.local_playlists.create(&title, &tracks))
             }
             "data:copyPlaylist" => {

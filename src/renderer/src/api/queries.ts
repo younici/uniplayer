@@ -1,6 +1,8 @@
 import { QueryClient, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Page, Playlist, Track, User } from "@shared/types";
+import type { SearchKind } from "@shared/provider";
 import { call, SkyError } from "@/lib/sky";
+import { useAuth } from "@/state/auth";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -24,6 +26,7 @@ export const useLikes = (userId: number | "me", enabled = true) =>
     queryKey: ["likes", userId],
     queryFn: ({ pageParam }) => (userId === "me" ? call("data:likes", pageParam) : call("data:userLikes", userId, pageParam)),
     enabled,
+    networkMode: userId === "me" ? "always" : "online",
     ...pages,
   });
 
@@ -42,13 +45,18 @@ export const useUserTracks = (userId: number) =>
     ...pages,
   });
 
-export const usePlaylists = (userId: number | "me", enabled = true) =>
-  useInfiniteQuery({
-    queryKey: ["playlists", userId],
+/** Reads the local library even offline and reloads the remote pages when the account changes. */
+export function usePlaylists(userId: number | "me", enabled = true) {
+  const account = useAuth((s) => (userId === "me" ? s.status?.user?.id ?? s.status?.mode : undefined));
+  return useInfiniteQuery({
+    queryKey: ["playlists", userId, account],
     queryFn: ({ pageParam }) => (userId === "me" ? call("data:playlists", pageParam) : call("data:userPlaylists", userId, pageParam)),
     enabled,
+    networkMode: userId === "me" ? "always" : "online",
+    refetchOnReconnect: userId === "me" ? "always" : false,
     ...pages,
   });
+}
 
 export const useFollowings = (userId: number | "me", enabled = true) =>
   useInfiniteQuery({
@@ -58,24 +66,48 @@ export const useFollowings = (userId: number | "me", enabled = true) =>
     ...pages,
   });
 
-export const usePlaylist = (id: string) => useQuery({ queryKey: ["playlist", id], queryFn: () => call("data:playlist", id) });
+export const usePlaylist = (id: string) => useQuery({ queryKey: ["playlist", id], queryFn: () => call("data:playlist", id), networkMode: "always" });
 
 export const usePlaylistTracks = (id: string) =>
   useInfiniteQuery({
     queryKey: ["playlistTracks", id],
     queryFn: ({ pageParam }) => call("data:playlistTracks", id, pageParam),
+    networkMode: "always",
     ...pages,
   });
 
 export const useUser = (id: number) => useQuery({ queryKey: ["user", id], queryFn: () => call("data:user", id), staleTime: 5 * 60_000 });
 
-export const useSearchTracks = (query: string) =>
-  useInfiniteQuery({
-    queryKey: ["search", "tracks", query],
-    queryFn: async ({ pageParam }) => (await call("data:search", query, "tracks", pageParam)) as Page<Track>,
-    enabled: query.trim().length > 1,
+type SearchResults = { tracks: Track; playlists: Playlist; users: User };
+
+/** Pages the SoundCloud catalog using the active result type. */
+export const useSearch = <Kind extends SearchKind>(query: string, kind: Kind, enabled: boolean) => {
+  const trimmed = query.trim();
+  return useInfiniteQuery({
+    queryKey: ["search", kind, trimmed],
+    queryFn: async ({ pageParam }) => (await call("data:search", trimmed, kind, pageParam)) as Page<SearchResults[Kind]>,
+    enabled: enabled && trimmed.length >= 2,
     ...pages,
   });
+};
+
+/** The same on-device track list backs the library and local search. */
+export const useLocalTracks = (enabled = true) =>
+  useQuery({ queryKey: localTrackKey, queryFn: () => call("local:list"), enabled, networkMode: "always" });
+
+export const localTrackKey = ["local-tracks"] as const;
+
+/** Returns SoundCloud's suggestions for the current catalog query. */
+export const useSearchSuggestions = (query: string, enabled: boolean) => {
+  const trimmed = query.trim();
+  return useQuery({
+    queryKey: ["searchSuggestions", trimmed],
+    queryFn: () => call("data:suggest", trimmed),
+    enabled: enabled && trimmed.length >= 2,
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+};
 
 export const useTrackDetails = (id: number) => useQuery({ queryKey: ["track", id], queryFn: () => call("data:trackDetails", id), staleTime: 5 * 60_000 });
 

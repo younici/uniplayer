@@ -45,7 +45,7 @@ export default function Dialog() {
               />
             </label>
           )}
-          <div className="mt-5 flex justify-end gap-2">
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
             <button type="button" onClick={() => answer(null)} className="s-btn">
               {t.cancel}
             </button>

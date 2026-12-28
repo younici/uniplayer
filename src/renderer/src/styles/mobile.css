@@ -16,14 +16,21 @@
 
 /* ── Auto-lite mode (Android WebView & Linux WebKitGTK) ── */
 html[data-auto-lite="true"] .s-glass,
+html[data-auto-lite="true"][data-design="studio"] .panel:not(header),
+html[data-auto-lite="true"] .panel:not(header),
 html[data-auto-lite="true"] .m-mini,
 html[data-auto-lite="true"] .m-tabs,
 html[data-auto-lite="true"] .m-back,
 html[data-auto-lite="true"] .m-search,
 html[data-auto-lite="true"] .m-pill {
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   background: rgba(var(--glass-rgb, 18, 18, 22), max(var(--glass-a, 0.88), 0.9));
+}
+
+html[data-auto-lite="true"] .modal-scrim {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 html[data-auto-lite="true"] .m-pill.on {
@@ -35,19 +42,22 @@ html[data-auto-lite="true"] .s-pop,
 html[data-auto-lite="true"] .settings-card,
 html[data-auto-lite="true"] .float-card,
 html[data-auto-lite="true"] .skip-notice {
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   background: rgba(17, 17, 21, 0.96);
 }
 
-html[data-auto-lite="true"] .studio-media img,
-html[data-auto-lite="true"] .studio-media video {
+html[data-auto-lite="true"] .studio-field,
+html[data-auto-lite="true"] .studio-media {
   filter: none;
 }
 
 /* ── Mobile shell layout ── */
 .m-shell {
   display: flex;
+  container-type: inline-size;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
   flex-direction: column;
   height: 100%;
   width: 100%;
@@ -136,8 +146,8 @@ html[data-auto-lite="true"] .studio-media video {
   flex: 0 0 auto;
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   border-radius: 8px;
   background: transparent;
   border: 0;
@@ -161,7 +171,7 @@ html[data-auto-lite="true"] .studio-media video {
 
 .m-pill {
   flex: 0 0 auto;
-  min-height: 36px;
+  min-height: 44px;
   padding: 0 14px;
   border-radius: 999px;
   border: 0;
@@ -319,6 +329,7 @@ html[data-auto-lite="true"] .studio-media video {
 
 /* ── Bottom 5-tab bar ── */
 .m-tabs {
+  container-type: inline-size;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: stretch;
@@ -380,7 +391,7 @@ html[data-auto-lite="true"] .studio-media video {
 }
 
 .m-tab-label {
-  font-size: clamp(8.5px, 2.4vw, 10px);
+  font-size: clamp(9.5px, 3cqw, 11.5px);
   font-weight: 600;
   line-height: 1.15;
   letter-spacing: -0.02em;
@@ -399,11 +410,12 @@ html[data-auto-lite="true"] .studio-media video {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: calc(var(--sat) + 6px) calc(12px + var(--sar)) 6px calc(12px + var(--sal));
+  padding: calc(var(--sat) + 4px) calc(12px + var(--sar)) 4px calc(12px + var(--sal));
 }
 
 .m-np-body {
   position: relative;
+  padding-inline: var(--sal) var(--sar);
   z-index: 1;
   flex: 1 1 auto;
   min-height: 0;
@@ -445,8 +457,8 @@ html[data-design="studio"] .m-np-body .np-line,
   align-items: center;
   justify-content: center;
   gap: 2px;
-  height: 40px;
-  padding: 3px 4px;
+  height: 44px;
+  padding: 3px 1px;
   border-radius: var(--r2, 8px);
   color: var(--muted);
   background: transparent;
@@ -462,7 +474,7 @@ html[data-design="studio"] .m-np-body .np-line,
 
 .m-np-tab span {
   max-width: 100%;
-  font-size: clamp(9.5px, 2.5vw, 10.5px);
+  font-size: clamp(10px, 2.9cqw, 12px);
   font-weight: 600;
   line-height: 1.15;
   overflow: hidden;
@@ -471,9 +483,9 @@ html[data-design="studio"] .m-np-body .np-line,
 }
 
 .m-np-icon {
-  flex: 0 0 40px;
-  width: 40px;
-  height: 40px;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   border-radius: var(--r2, 8px);
@@ -487,5 +499,340 @@ html[data-design="studio"] .m-np-body .np-line,
 .m-np-icon.on {
   color: var(--text);
   background: var(--s-sel, rgba(255, 255, 255, 0.08));
+}
+
+
+/* The title and playback controls own their intrinsic height. The art can shrink
+   independently when navigation bars, a display cutout or large type take space. */
+.m-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(72px, 1fr) repeat(4, auto);
+  grid-template-areas: "cover" "title" "seek" "controls" "volume";
+  flex: 1;
+  min-height: 0;
+  width: min(100%, 460px);
+  margin: 0 auto;
+  padding: 0 clamp(12px, 5cqw, 24px) 4px;
+  row-gap: clamp(3px, 1vh, 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.m-stage-cover {
+  grid-area: cover;
+  display: grid;
+  place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-height: 0;
+  pointer-events: none;
+}
+.m-stage-title {
+  grid-area: title;
+  min-width: 0;
+}
+.m-stage-title > button,
+.m-stage-controls > button,
+.m-stage-volume button {
+  min-width: 44px;
+  min-height: 44px;
+}
+.m-stage-seek {
+  grid-area: seek;
+  align-self: center;
+}
+.m-stage-controls {
+  grid-area: controls;
+}
+.m-stage-volume {
+  grid-area: volume;
+}
+.m-stage-volume > div {
+  margin-top: 0;
+}
+.m-stage .s-vol {
+  min-width: 0;
+  height: 44px;
+  touch-action: pan-y;
+}
+.m-stage .s-vol::-webkit-slider-thumb {
+  width: 15px;
+  height: 15px;
+  opacity: 1;
+  margin-top: -6px;
+}
+.m-queue {
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
+}
+.m-queue .s-np {
+  display: none;
+}
+.m-queue > .s-lbl {
+  margin-top: 0;
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.m-queue > .s-lbl button,
+.m-queue [role="presentation"] button {
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 8px;
+}
+.m-queue .s-seg button {
+  min-height: 44px;
+}
+.m-queue .s-qi {
+  height: 52px;
+  gap: 5px;
+  padding-inline: 0;
+  touch-action: pan-y;
+}
+.m-queue .s-qi .t {
+  font-size: 14px;
+}
+.m-queue .s-qi .s {
+  font-size: 12px;
+}
+.m-queue .s-qi > .d {
+  display: none;
+}
+.m-queue .s-qi > .queue-actions {
+  display: flex;
+}
+.m-queue .queue-filter,
+.m-queue .m-move,
+.m-queue .s-qi > .queue-actions button {
+  width: 44px;
+  height: 44px;
+  padding-inline: 0;
+}
+
+@media (max-height: 620px) {
+  .m-stage {
+    row-gap: 2px;
+    padding-bottom: 0;
+  }
+  .m-stage-controls .s-pp {
+    width: 48px;
+    height: 48px;
+  }
+  .m-np-dock {
+    margin-bottom: calc(4px + var(--sab));
+  }
+}
+
+/* A short landscape WebView has room for two columns but not for five rows.
+   Keep the transport and both sliders reachable without scrolling. */
+@media (orientation: landscape) and (max-height: 620px) and (min-width: 500px) {
+  .m-stage {
+    grid-template-columns: minmax(0, 1fr) minmax(245px, 1.15fr);
+    grid-template-rows: minmax(60px, 1fr) auto minmax(48px, 1fr);
+    grid-template-areas: "cover seek" "cover controls" "title volume";
+    column-gap: clamp(12px, 4vw, 44px);
+    padding-inline: 14px;
+    width: min(100%, 920px);
+    align-items: center;
+  }
+  .m-stage-cover {
+    align-self: stretch;
+  }
+  .m-stage-title .np-title {
+    font-size: 16px;
+  }
+  .m-stage-title > div > button {
+    font-size: 12px;
+    margin-top: 0;
+  }
+  .m-np-dock {
+    padding-block: 1px;
+    margin-top: 0;
+  }
+  .m-np-tab {
+    flex-direction: row;
+    gap: 6px;
+  }
+}
+
+@container (min-width: 680px) {
+  .m-dock {
+    flex-direction: row;
+    align-items: stretch;
+  }
+  .m-mini {
+    flex: 1;
+    min-width: 0;
+  }
+  .m-tabs {
+    flex: 1.15;
+    min-width: 312px;
+  }
+  .m-top {
+    flex-direction: row;
+  }
+  .m-top-row:has(.m-search) {
+    flex: 1;
+  }
+  .m-pills {
+    min-width: 0;
+  }
+}
+
+@container (max-width: 355px) {
+  .m-dock {
+    padding-inline: 4px;
+  }
+  .m-np-dock {
+    margin-inline: calc(6px + var(--sal)) calc(6px + var(--sar));
+    padding-inline: 2px;
+  }
+  .m-tabs {
+    gap: 0;
+  }
+  .m-stage-title .np-title {
+    font-size: 17px;
+  }
+}
+
+/* Safe-area aware mobile positioning for floating overlays in both portrait and landscape (> 768px on Android). */
+.m-np .np-bottom-spectrum {
+  left: calc(12px + var(--sal));
+  right: calc(12px + var(--sar));
+  bottom: calc(72px + var(--sab));
+}
+
+html[data-platform="android"] .toast-host,
+html:has(.m-shell) .toast-host {
+  left: calc(12px + var(--sal));
+  right: calc(12px + var(--sar));
+  bottom: calc(144px + var(--sab));
+  max-width: none;
+  --tw-translate-x: 0;
+  --tw-translate-y: 0;
+  translate: 0 0;
+  transform: none;
+  display: flex;
+  justify-content: center;
+}
+html[data-platform="android"] .toast-host > *,
+html:has(.m-shell) .toast-host > * {
+  position: relative;
+  max-width: 100%;
+}
+
+html[data-platform="android"] .skip-notice-host,
+html:has(.m-shell) .skip-notice-host {
+  left: calc(12px + var(--sal));
+  right: calc(12px + var(--sar));
+  bottom: calc(144px + var(--sab));
+}
+html[data-platform="android"] .skip-notice-host .skip-notice,
+html:has(.m-shell) .skip-notice-host .skip-notice {
+  width: 100%;
+  max-width: 420px;
+  margin-left: auto;
+}
+html[data-platform="android"] .skip-notice button,
+html:has(.m-shell) .skip-notice button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+html[data-platform="android"] .invite-float,
+html:has(.m-shell) .invite-float {
+  left: calc(12px + var(--sal));
+  right: calc(12px + var(--sar));
+  bottom: calc(138px + var(--sab));
+  width: auto;
+  max-width: min(24rem, calc(100vw - 24px - var(--sal) - var(--sar)));
+  margin-left: auto;
+}
+
+@media (min-width: 820px) {
+  html[data-platform="android"] .toast-host,
+  html:has(.m-shell) .toast-host,
+  html[data-platform="android"] .skip-notice-host,
+  html:has(.m-shell) .skip-notice-host,
+  html[data-platform="android"] .invite-float,
+  html:has(.m-shell) .invite-float {
+    bottom: calc(80px + var(--sab));
+  }
+}
+
+html:has(.m-shell.full-open) .toast-host,
+html:has(.m-shell.full-open) .skip-notice-host,
+html:has(.m-shell.full-open) .invite-float {
+  bottom: calc(74px + var(--sab));
+}
+
+@media (max-height: 620px) {
+  .m-np .np-bottom-spectrum {
+    bottom: calc(60px + var(--sab));
+  }
+  html:has(.m-shell.full-open) .toast-host,
+  html:has(.m-shell.full-open) .skip-notice-host,
+  html:has(.m-shell.full-open) .invite-float {
+    bottom: calc(60px + var(--sab));
+  }
+}
+
+.modal-scrim {
+  padding: calc(12px + var(--sat)) calc(12px + var(--sar)) calc(12px + var(--sab)) calc(12px + var(--sal));
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.modal-scrim > [role="dialog"] {
+  position: relative;
+  max-height: 100%;
+  max-width: 100%;
+  overscroll-behavior: contain;
+}
+
+html[data-platform="android"] .modal-scrim .s-btn,
+html:has(.m-shell) .modal-scrim .s-btn {
+  height: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding-block: 8px;
+}
+html[data-platform="android"] .modal-scrim .modal-close,
+html:has(.m-shell) .modal-scrim .modal-close {
+  width: 44px;
+  height: 44px;
+}
+html[data-platform="android"] .modal-scrim [role="checkbox"],
+html:has(.m-shell) .modal-scrim [role="checkbox"],
+html[data-platform="android"] [role="menu"] [role="menuitem"],
+html:has(.m-shell) [role="menu"] [role="menuitem"] {
+  min-height: 44px;
+}
+
+/* The same sheet is used in a narrow desktop window and on Android tablets. */
+.m-shell .player-options,
+.m-shell ~ .player-options {
+  left: calc(10px + var(--sal)) !important;
+  right: calc(10px + var(--sar)) !important;
+  bottom: calc(74px + var(--sab)) !important;
+  width: auto;
+  max-width: 400px;
+  max-height: calc(100% - 88px - var(--sat) - var(--sab));
+  margin: 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (max-height: 620px) {
+  .m-shell .player-options,
+  .m-shell ~ .player-options {
+    bottom: calc(56px + var(--sab)) !important;
+    max-height: calc(100% - 68px - var(--sat) - var(--sab));
+  }
+}
+.player-options .s-seg {
+  flex-wrap: wrap;
+}
+.m-shell .player-options button,
+.m-shell ~ .player-options button,
+.m-shell .player-options input[type=range],
+.m-shell ~ .player-options input[type=range] {
+  height: auto;
+  min-height: 44px;
 }
 

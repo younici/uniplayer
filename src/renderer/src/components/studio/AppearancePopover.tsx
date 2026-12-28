@@ -1,7 +1,8 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { PREFS_DEFAULTS, type BackgroundKind, type Look } from "@shared/ipc";
 import { useT } from "@/i18n";
+import { registerBackHandler } from "@/lib/androidBack";
 import { onPalette, palette, type Palette } from "@/lib/look";
 import { call } from "@/lib/sky";
 import { useNav } from "@/state/nav";
@@ -55,13 +56,29 @@ export default function AppearancePopover() {
   const box = useRef<HTMLDivElement>(null);
   const set = (patch: Partial<Look>) => setPref("look", { ...useSettings.getState().prefs.look, ...patch });
 
+  useLayoutEffect(() => {
+    if (!where) return;
+    const unregister = registerBackHandler(60, () => {
+      unregister();
+      close(null);
+      return true;
+    });
+    return unregister;
+  }, [where, close]);
+
   useEffect(() => {
     if (!where) return;
     const away = (e: PointerEvent) => {
       const el = e.target as Element;
       if (!box.current?.contains(el) && !el.closest("[data-appearance-toggle]")) close(null);
     };
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && close(null);
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      close(null);
+    };
     window.addEventListener("pointerdown", away);
     window.addEventListener("keydown", esc);
     return () => {
@@ -96,7 +113,7 @@ export default function AppearancePopover() {
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 6, transition: { duration: 0.1 } }}
           transition={{ duration: 0.16, ease: "easeOut" }}
-          className="s-pop s-glass w-[312px] max-md:!left-3 max-md:!right-3 max-md:!bottom-[calc(78px+var(--sab,env(safe-area-inset-bottom,0px)))] max-md:mx-auto max-md:max-h-[calc(100dvh-150px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] max-md:w-auto max-md:max-w-[360px] max-md:overflow-y-auto"
+          className="s-pop player-options s-glass w-[312px]"
           style={where === "side" ? { left: 252, bottom: 100 } : { right: 14, bottom: 58 }}
           data-keys-own
         >
@@ -144,6 +161,7 @@ export default function AppearancePopover() {
               className="hover:text-text"
               onClick={() => {
                 close(null);
+                useUi.getState().closeFull();
                 // straight to the Appearance tab
                 setViewValue(JSON.stringify({ name: "settings" }), "settings:tab", "look");
                 open("settings", { name: "settings" });

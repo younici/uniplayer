@@ -22,14 +22,18 @@ export function PlaylistsView({ userId }: { userId: number | "me" }) {
   const t = useT();
   const q = usePlaylists(userId);
   const [filter, setFilter] = useViewState<PlaylistFilter>(`filter:${userId}`, "all");
-  const remote = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
+  const library = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
   const offlinePlaylists = useOffline((s) => s.playlists);
   const byPlaylistId = useOffline((s) => s.byPlaylistId);
   const all = useMemo(
-    () => (userId === "me" ? mergePlaylistsWithOffline(remote, offlinePlaylists) : remote),
-    [userId, remote, offlinePlaylists],
+    () => (userId === "me" ? mergePlaylistsWithOffline(library, offlinePlaylists) : library),
+    [userId, library, offlinePlaylists],
   );
-  const shown = useMemo(() => filterPlaylists(all, filter, byPlaylistId), [all, filter, byPlaylistId]);
+  // Download snapshots can outlive an unlike or an account change.
+  const shown = useMemo(
+    () => filterPlaylists(filter === "liked" || filter === "mine" ? library : all, filter, byPlaylistId),
+    [all, library, filter, byPlaylistId],
+  );
   const downloadedCount = useMemo(
     () => all.filter((p) => byPlaylistId[p.id]?.status === "downloaded").length,
     [all, byPlaylistId],
@@ -37,7 +41,8 @@ export function PlaylistsView({ userId }: { userId: number | "me" }) {
 
   if (q.isPending && !all.length) return <Loading />;
   if (q.isError && !all.length) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
-  if (!all.length) return <EmptyState caption={t.emptyPlaylists} />;
+  if (!all.length && !q.hasNextPage) return <EmptyState caption={t.emptyPlaylists} />;
+  const hasMore = filter !== "downloaded" && !!q.hasNextPage && !q.isFetchNextPageError;
   const filters: [PlaylistFilter, string][] = [
     ["all", t.all],
     ["mine", t.mine],
@@ -50,11 +55,11 @@ export function PlaylistsView({ userId }: { userId: number | "me" }) {
   return (
     <>
       <Tabs options={filters} value={filter} onChange={setFilter} className="mb-4" />
-      {q.isError && <ErrorState compact error={q.error} onRetry={() => void q.refetch()} />}
+      {q.isError && !q.isFetchNextPageError && <ErrorState compact error={q.error} onRetry={() => void q.refetch()} />}
       {filter === "downloaded" && !shown.length ? (
         <EmptyState caption={t.offlineEmpty} />
       ) : (
-        <PlaylistGrid playlists={shown} hasMore={filter !== "downloaded" && !!q.hasNextPage} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
+        <PlaylistGrid playlists={shown} hasMore={hasMore} loadingMore={q.isFetchingNextPage} onLoadMore={() => void q.fetchNextPage()} />
       )}
       {q.isFetchNextPageError && <ErrorState compact error={q.error} onRetry={() => void q.fetchNextPage()} />}
     </>
@@ -99,13 +104,12 @@ export default function Playlists() {
       toast(err instanceof Error && err.message ? err.message : t.playlistFailed);
     }
   };
-  if (!status) return <Loading />;
   return (
     <Screen label={t.playlists}>
       <div className="mb-2 flex flex-wrap items-center gap-3">
         <ScreenTitle>{t.playlists}</ScreenTitle>
         <div className="flex max-w-full flex-wrap items-center gap-2 sm:ml-auto">
-          {status.mode === "session" && status.user && (
+          {status?.mode === "session" && status.user && (
             <PaperButton title={t.moveFromSoundCloudHint} disabled={!!moving} onClick={() => void moveMine()}>
               {moving ? t.movingPlaylists(moving.done, moving.all) : t.moveFromSoundCloud}
             </PaperButton>

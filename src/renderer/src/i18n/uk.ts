@@ -51,6 +51,7 @@ export const uk: Dict = {
   localNoSend: "Файл із цього пристрою не надіслати: у друзів його немає",
   roomNoLocal: "Файли з цього пристрою не грають у кімнаті: більше ні в кого їх немає",
   search: "Пошук",
+  settingsTab: "Параметри",
   settings: "Налаштування",
   // settings
   secPlayback: "Відтворення",
@@ -831,6 +832,10 @@ export const uk: Dict = {
   addToQueue: "Додати в чергу",
   remove: "Прибрати",
   clearQueue: "Очистити",
+  queueSearch: "Пошук у черзі",
+  queueMove: "Перемістити трек",
+  moveDown: "Нижче",
+  playerTab: "Плеєр",
   nowPlaying: "Зараз грає",
   nothingPlaying: "Нічого не грає",
   seek: "Перемотка",
@@ -882,6 +887,8 @@ export const uk: Dict = {
   emptySearch: "почніть вводити, щоб знайти треки",
   noResults: "нічого не знайдено",
   searchPlaceholder: "Пошук треків",
+  searchOffline: "Немає мережі: пошук на SoundCloud потребує підключення.",
+  searchLibrary: "Шукати в медіатеці",
 
   // importing playlists from other services
   importTitle: "Імпорт",
@@ -1058,6 +1065,8 @@ export const uk: Dict = {
   upInstallNow: "Встановити оновлення",
   upDownloadingAuto: (p: number) => `Завантажуємо та встановлюємо… ${p}%`,
   upAutoHint: "Натисніть один раз, і застосунок сам завантажить оновлення та перезапуститься.",
+
+  playlistSaveSummary: (saved: number, parts: number, skipped: number) => `Збережено ${n(saved, "трек", "треки", "треків")} у ${n(parts, "плейлисті", "плейлистах", "плейлистах")}${skipped ? `. Пропущено ${n(skipped, "трек", "треки", "треків")}` : ""}`,
 
   // offline playlists
   offlineDownload: "Завантажити",

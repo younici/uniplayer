@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useRef, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, type CSSProperties } from "react";
 import type { SpectrumLook } from "@shared/ipc";
 import { analyser } from "@/audio/engine";
 import { useT } from "@/i18n";
+import { registerBackHandler } from "@/lib/androidBack";
 import { onPalette, palette } from "@/lib/look";
 import { usePlayingLoop } from "@/lib/playingLoop";
 import { useReducedMotion } from "@/lib/reduced-motion";
@@ -94,7 +95,7 @@ export function BottomSpectrum({ look }: { look: SpectrumLook }) {
   }, [look.style, look.color, look.mirror, look.height, reducedMotion]);
 
   return (
-    <div aria-hidden="true" className="pointer-events-none absolute inset-x-6 bottom-[60px] max-md:inset-x-3 max-md:bottom-[calc(72px+var(--sab,env(safe-area-inset-bottom,0px)))]" style={{ height: look.height }}>
+    <div aria-hidden="true" className="np-bottom-spectrum pointer-events-none absolute inset-x-6 bottom-[60px]" style={{ height: look.height }}>
       {!reducedMotion && <SpectrumTicker tick={() => draw(false)} idle={() => draw(true)} look={look} />}
       <canvas ref={canvas} className="block h-full w-full" />
     </div>
@@ -107,7 +108,21 @@ export function SpectrumPopover({ open, onClose }: { open: boolean; onClose: () 
   const look = useSettings((s) => s.prefs.spectrum);
   const setPref = useSettings((s) => s.setPref);
   const box = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   const set = (patch: Partial<SpectrumLook>) => setPref("spectrum", { ...useSettings.getState().prefs.spectrum, ...patch });
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const unregister = registerBackHandler(60, () => {
+      unregister();
+      onCloseRef.current();
+      return true;
+    });
+    return unregister;
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -115,7 +130,13 @@ export function SpectrumPopover({ open, onClose }: { open: boolean; onClose: () 
       const el = e.target as Element;
       if (!box.current?.contains(el) && !el.closest("[data-spectrum-toggle]")) onClose();
     };
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
     window.addEventListener("pointerdown", away);
     window.addEventListener("keydown", esc);
     return () => {
@@ -145,7 +166,7 @@ export function SpectrumPopover({ open, onClose }: { open: boolean; onClose: () 
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 6, transition: { duration: 0.1 } }}
           transition={{ duration: 0.16, ease: "easeOut" }}
-          className="s-pop s-glass w-[312px] max-md:!left-3 max-md:!right-3 max-md:!bottom-[calc(78px+var(--sab,env(safe-area-inset-bottom,0px)))] max-md:mx-auto max-md:max-h-[calc(100dvh-150px-var(--sat,env(safe-area-inset-top,0px))-var(--sab,env(safe-area-inset-bottom,0px)))] max-md:w-auto max-md:max-w-[360px] max-md:overflow-y-auto"
+          className="s-pop player-options s-glass w-[312px]"
           style={{ right: 14, bottom: 58 }}
           data-keys-own
         >

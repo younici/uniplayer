@@ -8,10 +8,12 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { queryClient } from "@/api/queries";
+import { initAndroidBack } from "@/lib/androidBack";
 import { initActivity, subscribeActivity } from "@/lib/activity";
 import { watchLyricsSync } from "@/lib/lyricsSync";
 import { initRoom, useRoom } from "@/state/room";
-import { initConnectStore } from "@/state/connect";
+import { initConnectStore, useConnect } from "@/state/connect";
+import { ask, useDialog } from "@/state/dialog";
 import { isAndroid, isMac } from "@shared/platform";
 import { initAnimationClock } from "@/lib/animClock";
 import { applyQuality } from "@/lib/quality";
@@ -42,6 +44,7 @@ async function boot() {
   const plat = window.sky?.platform ?? (isAndroid() ? "android" : isMac() ? "darwin" : "web");
   document.documentElement.dataset.platform = plat;
   initActivity();
+  initAndroidBack();
   watchLyricsSync();
   initRoom();
   initConnectStore();
@@ -64,8 +67,8 @@ async function boot() {
   initLikes();
   initOffline();
 
-  // development (or a profiling run from the sources): the stores, for driving the page from DevTools (window.__sc)
-  if (import.meta.env.DEV || location.search === "?sc-debug") Object.assign(window, { __sc: { player, usePlayer, useNav, useUi, useSettings, useSocial, useOffline, queryClient, call, useRoom, roomPlayer } });
+  // development (or a local smoke run): the stores, for driving the page from DevTools (window.__sc)
+  if (import.meta.env.DEV || (location.hostname === "127.0.0.1" && location.search === "?sc-debug")) Object.assign(window, { __sc: { player, usePlayer, useNav, useUi, useSettings, useSocial, useOffline, queryClient, call, useRoom, roomPlayer, useConnect, useDialog, ask } });
 
   createRoot(document.getElementById("root")!).render(
     <StrictMode>

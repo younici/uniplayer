@@ -1,7 +1,7 @@
 import { create } from "zustand";
-import type { AppErrorInfo, ImportItem, ImportService, Playlist, Track } from "@shared/types";
+import type { AppErrorInfo, ImportItem, ImportService, Track } from "@shared/types";
 import { tr as t } from "@/i18n";
-import { createPlaylist } from "@/lib/playlists";
+import { savePlaylistParts } from "@/lib/playlists";
 import { call, errorCode, SkyError } from "@/lib/sky";
 import { askCheck } from "./check";
 
@@ -41,9 +41,6 @@ export const useImport = create<ImportStore>(() => blank);
 
 const WORKERS = 2;
 const GAP_MS = 350;
-/** SoundCloud's own limit for a playlist (main's local-playlists) */
-const PLAYLIST_MAX = 500;
-
 /** bumped to stop the search that is running */
 let run = 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -138,15 +135,8 @@ export function pickedIds(rows: ImportRow[]): number[] {
 }
 
 /** The picked tracks as playlists on this computer: one, or several of 500 (SoundCloud's limit) for a longer list. */
-export async function saveImport(name: string): Promise<Playlist> {
-  const ids = pickedIds(useImport.getState().rows);
-  const parts = Math.ceil(ids.length / PLAYLIST_MAX);
-  let first: Playlist | null = null;
-  for (let p = 0; p < parts; p++) {
-    const made = await createPlaylist(parts > 1 ? `${name} ${p + 1}` : name, ids.slice(p * PLAYLIST_MAX, (p + 1) * PLAYLIST_MAX));
-    first ??= made;
-  }
-  return first!;
+export function saveImport(name: string) {
+  return savePlaylistParts(name, pickedIds(useImport.getState().rows));
 }
 
 /** A track link not read yet, as the link it came from. */

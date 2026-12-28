@@ -18,7 +18,7 @@ import { useSettings } from "@/state/settings";
 import { playShared, playSharedPlaylist, useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 import { useSourceLabel } from "@/components/studio/Queue";
-import { startStation } from "./Library";
+import { startStation } from "@/lib/stations";
 
 type Filter = "all" | "tracks" | "playlists" | "stations";
 const STATIC = { kind: "static" } as const;

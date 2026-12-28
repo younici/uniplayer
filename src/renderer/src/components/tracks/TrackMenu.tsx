@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { queryClient } from "@/api/queries";
 import { useT } from "@/i18n";
+import { registerBackHandler } from "@/lib/androidBack";
 import { canEdit, removeFromPlaylist } from "@/lib/playlists";
 import { call } from "@/lib/sky";
 import { useNav } from "@/state/nav";
@@ -22,9 +23,25 @@ interface MenuItem {
   danger?: boolean;
 }
 
+function safeInsets() {
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:fixed;inset:var(--sat,0px) var(--sar,0px) var(--sab,0px) var(--sal,0px);pointer-events:none;visibility:hidden";
+  document.body.appendChild(probe);
+  const cs = getComputedStyle(probe);
+  const insets = {
+    top: parseFloat(cs.top) || 0,
+    right: parseFloat(cs.right) || 0,
+    bottom: parseFloat(cs.bottom) || 0,
+    left: parseFloat(cs.left) || 0,
+  };
+  probe.remove();
+  return insets;
+}
+
 /**
  * The track context menu: right click (or the menu key / Shift+F10) on a track. A floating card at the pointer, kept
- * inside the window; ↑/↓ move, Enter picks, Esc or a click elsewhere closes.
+ * inside the window and safe-area insets; ↑/↓ move, Enter picks, Esc or a click elsewhere closes.
  */
 export default function TrackMenu() {
   const t = useT();
@@ -35,13 +52,28 @@ export default function TrackMenu() {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
 
-  // keep it inside the window
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const unregister = registerBackHandler(65, () => {
+      unregister();
+      close();
+      return true;
+    });
+    return unregister;
+  }, [menu, close]);
+
+  // keep it inside the window and safe-area insets
   useLayoutEffect(() => {
     if (!menu || !ref.current) return;
     const r = ref.current.getBoundingClientRect();
+    const s = safeInsets();
+    const minLeft = s.left + 8;
+    const maxLeft = Math.max(minLeft, window.innerWidth - r.width - s.right - 8);
+    const minTop = s.top + 8;
+    const maxTop = Math.max(minTop, window.innerHeight - r.height - s.bottom - 8);
     setPos({
-      left: Math.max(8, Math.min(menu.x, window.innerWidth - r.width - 8)),
-      top: Math.max(8, Math.min(menu.y, window.innerHeight - r.height - 8)),
+      left: Math.max(minLeft, Math.min(menu.x, maxLeft)),
+      top: Math.max(minTop, Math.min(menu.y, maxTop)),
     });
     ref.current.querySelector<HTMLButtonElement>("button")?.focus();
   }, [menu]);
@@ -194,7 +226,12 @@ export default function TrackMenu() {
   const visibleGroups = groups.filter((g) => g.length > 0);
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") return close();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     const buttons = [...(ref.current?.querySelectorAll("button") ?? [])];
@@ -214,7 +251,7 @@ export default function TrackMenu() {
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, transition: { duration: 0.08 } }}
           transition={{ duration: 0.12 }}
-          className="float-card paper-fill sketch sketch-thin fixed z-[60] max-h-[75dvh] min-w-56 max-w-80 overflow-y-auto rounded-md py-1.5 shadow-[4px_6px_0_rgba(0,0,0,0.5)]"
+          className="float-card paper-fill sketch sketch-thin fixed z-[60] max-h-[min(75dvh,calc(100dvh-16px-var(--sat,0px)-var(--sab,0px)))] min-w-56 max-w-[min(20rem,calc(100vw-16px-var(--sal,0px)-var(--sar,0px)))] overflow-y-auto rounded-md py-1.5 shadow-[4px_6px_0_rgba(0,0,0,0.5)]"
           style={{ ...pos, transformOrigin: "top left" }}
         >
           <div className="truncate px-3 pb-1.5 pt-0.5 font-type text-xs text-muted">{track?.title}</div>
