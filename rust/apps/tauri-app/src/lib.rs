@@ -748,11 +748,27 @@ pub fn run() {
             }
         });
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        tracing::error!(error = %err, "Tauri application exited with an error");
-        if let Ok(guard) = startup_logs_dir.lock() {
-            if let Some(dir) = guard.as_ref() {
-                append_crash_log(dir, &format!("TAURI STARTUP ERROR: {err}"));
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } = event
+                {
+                    show_main_window(app_handle);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (app_handle, event);
+            });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Tauri application exited with an error");
+            if let Ok(guard) = startup_logs_dir.lock() {
+                if let Some(dir) = guard.as_ref() {
+                    append_crash_log(dir, &format!("TAURI STARTUP ERROR: {err}"));
+                }
             }
         }
     }

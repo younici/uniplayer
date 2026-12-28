@@ -122,8 +122,8 @@ export default function StudioTitleBar() {
   const social = useSocial((s) => !!s.status?.available);
   const unread = useSocial((s) => unreadTotal(s.unread) + (s.friends?.incoming.length ?? 0));
   return (
-    <header className="s-tb">
-      <div className="s-brand">
+    <header className="s-tb" data-tauri-drag-region>
+      <div className="s-brand" data-tauri-drag-region>
         <img src={logo} alt="" draggable={false} />
         {t.appName}
       </div>
@@ -136,7 +136,7 @@ export default function StudioTitleBar() {
         </button>
       </div>
       <SearchBox />
-      <div className="ml-auto flex h-full items-center gap-1.5">
+      <div className="ml-auto flex h-full items-center gap-1.5" data-tauri-drag-region>
         <Status />
         {social && (
           <button type="button" className="s-ib s-glass !h-[30px] !w-[30px]" onClick={() => open("inbox", { name: "inbox" })} aria-label={t.inbox} title={t.inbox}>

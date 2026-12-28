@@ -1071,7 +1071,7 @@ function StudioFull() {
       className={`now-playing absolute inset-0 z-40 overflow-hidden${resting ? " resting" : ""}`}
     >
       <div className="absolute inset-0 bg-[rgba(4,4,7,0.22)]" />
-      <header className="s-ftb">
+      <header className="s-ftb" data-tauri-drag-region>
         {showRemote && remoteDevice ? (
           <button type="button" onClick={() => setConnectOpen(true)} className="s-from s-glass text-[var(--accent)] hover:underline">
             <span className={`inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--accent)] ${shownRemote?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
