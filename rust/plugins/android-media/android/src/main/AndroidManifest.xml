@@ -17,6 +17,12 @@
             </intent-filter>
         </service>
 
+        <activity
+            android:name="com.younici.uniplayer.media.SoundCloudSignInActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
         <provider
             android:name="com.younici.uniplayer.media.UniPlayerUpdateFileProvider"
             android:authorities="${applicationId}.uniplayer.updater.fileprovider"

@@ -116,6 +116,12 @@ class InstallApkArgs {
     var path: String = ""
 }
 
+@InvokeArg
+class OpenSoundCloudSignInArgs {
+    var prevToken: String? = null
+    var clearExisting: Boolean = true
+}
+
 /**
  * Tauri v2 Android plugin bridging `uniplayer-core` to:
  * 1. AndroidX Media3 / ExoPlayer (`UniPlayerMediaService`) via `MediaController`,
@@ -752,6 +758,30 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject("Failed to launch Custom Tab: ${err.message}")
             }
         }
+    }
+
+    @Command
+    fun openSoundCloudSignIn(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenSoundCloudSignInArgs::class.java)
+        val intent = Intent(activity, SoundCloudSignInActivity::class.java).apply {
+            if (!args.prevToken.isNullOrBlank()) {
+                putExtra(SoundCloudSignInActivity.EXTRA_PREV_TOKEN, args.prevToken)
+            }
+            putExtra(SoundCloudSignInActivity.EXTRA_CLEAR_EXISTING, args.clearExisting)
+        }
+        startActivityForResult(invoke, intent, "onSoundCloudSignInResult")
+    }
+
+    @ActivityCallback
+    private fun onSoundCloudSignInResult(invoke: Invoke, result: ActivityResult) {
+        val token = if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringExtra(SoundCloudSignInActivity.EXTRA_OAUTH_TOKEN)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        invoke.resolve(JSObject().apply { put("token", token) })
     }
 
     @Command

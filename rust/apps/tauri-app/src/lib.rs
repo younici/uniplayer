@@ -6,15 +6,15 @@ mod keyring_cipher;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod migration;
 mod platform;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod sc_auth;
 mod updater;
 
-use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rand::RngCore;
 use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::broadcast::error::RecvError;
 use uniplayer_core::{AudioBackend, AudioEvent, PlatformHost};
@@ -54,7 +54,12 @@ struct AppState {
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     window_visible: Arc<AtomicBool>,
     /// Active CSRF nonce expected on the next `uniplayer://signin` OAuth deep-link callback.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     active_oauth_nonce: Arc<Mutex<Option<String>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    browser_signin: Arc<sc_auth::BrowserSignInManager>,
+    #[cfg(target_os = "android")]
+    android_bridge: Option<Arc<android_bridge::AndroidMediaBridge<tauri::Wry>>>,
     #[cfg(target_os = "android")]
     android_audio: Option<Arc<ExternalAudioHandle>>,
 }
@@ -129,17 +134,6 @@ fn default_device_name() -> &'static str {
     {
         "Linux"
     }
-}
-
-/// Generates a 256-bit hex-encoded CSRF nonce for browser OAuth deep-link verification.
-fn generate_oauth_nonce() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 /// Forwards a renderer IPC invocation to [`UniPlayerRuntime`] using the shared `IpcResult` envelope.
@@ -217,12 +211,156 @@ async fn sky_invoke(
                 )));
             }
         }
+        "auth:window" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let res = sc_auth::sign_in_window(
+                    app.clone(),
+                    Arc::clone(&state.runtime),
+                    Arc::clone(&state.browser_signin),
+                )
+                .await;
+                return Ok(match res {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(val) => IpcResult::Ok(val),
+                        Err(err) => IpcResult::Err(AppErrorInfo::new(
+                            ErrorCode::Unknown,
+                            format!("failed to serialize auth status: {err}"),
+                        )),
+                    },
+                    Err(err) => IpcResult::Err(err),
+                });
+            }
+            #[cfg(target_os = "android")]
+            {
+                let Some(bridge) = state.android_bridge.clone() else {
+                    return Ok(IpcResult::Err(AppErrorInfo::new(
+                        ErrorCode::Unavailable,
+                        "Android sign-in bridge is not initialized",
+                    )));
+                };
+                let prev_token = state.runtime.auth.current_token();
+                let picked = tokio::task::spawn_blocking(move || {
+                    bridge.open_soundcloud_sign_in(prev_token.as_deref(), true)
+                })
+                .await;
+                let token = match picked {
+                    Ok(Ok(Some(raw))) => uniplayer_sc::parse_flexible_token(&raw).or_else(|| {
+                        let trimmed = raw.trim();
+                        uniplayer_sc::is_valid_token(trimmed).then(|| trimmed.to_string())
+                    }),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(err)) => {
+                        return Ok(IpcResult::Err(AppErrorInfo::new(
+                            err.code(),
+                            err.to_string(),
+                        )));
+                    }
+                    Err(err) => {
+                        return Ok(IpcResult::Err(AppErrorInfo::new(
+                            ErrorCode::Unavailable,
+                            format!("Android sign-in task failed: {err}"),
+                        )));
+                    }
+                };
+
+                let status_res = if let Some(tok) = token {
+                    match state.runtime.auth.set_token(&tok).await {
+                        Ok(status) => {
+                            state.runtime.emit_typed(channels::AUTH_CHANGED, &status);
+                            Ok(status)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    state.runtime.auth.status().await
+                };
+
+                return Ok(match status_res {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(val) => IpcResult::Ok(val),
+                        Err(err) => IpcResult::Err(AppErrorInfo::new(
+                            ErrorCode::Unknown,
+                            format!("failed to serialize auth status: {err}"),
+                        )),
+                    },
+                    Err(err) => IpcResult::Err(AppErrorInfo::new(err.code(), err.to_string())),
+                });
+            }
+            #[cfg(target_os = "ios")]
+            {
+                return Ok(IpcResult::Err(AppErrorInfo::new(
+                    ErrorCode::Unavailable,
+                    "interactive sign-in is not yet implemented on iOS",
+                )));
+            }
+        }
         "auth:browser" => {
-            let nonce = generate_oauth_nonce();
-            *lock_unpoison(&state.active_oauth_nonce) = Some(nonce);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                return Ok(
+                    match state
+                        .browser_signin
+                        .start(app.clone(), Arc::clone(&state.runtime))
+                        .await
+                    {
+                        Ok(()) => IpcResult::Ok(serde_json::Value::Null),
+                        Err(err) => IpcResult::Err(err),
+                    },
+                );
+            }
+            #[cfg(target_os = "android")]
+            {
+                if let Some(bridge) = state.android_bridge.clone() {
+                    let rt = Arc::clone(&state.runtime);
+                    let prev_token = rt.auth.current_token();
+                    tauri::async_runtime::spawn(async move {
+                        let picked = tokio::task::spawn_blocking(move || {
+                            bridge.open_soundcloud_sign_in(prev_token.as_deref(), true)
+                        })
+                        .await;
+                        if let Ok(Ok(Some(raw))) = picked {
+                            let token = uniplayer_sc::parse_flexible_token(&raw).or_else(|| {
+                                let trimmed = raw.trim();
+                                uniplayer_sc::is_valid_token(trimmed).then(|| trimmed.to_string())
+                            });
+                            if let Some(tok) = token {
+                                match rt.auth.set_token(&tok).await {
+                                    Ok(status) => rt.emit_typed(channels::AUTH_CHANGED, &status),
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "rejected Android sign-in token");
+                                        rt.emit(
+                                            channels::AUTH_BROWSER_REFUSED,
+                                            serde_json::Value::Null,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    return Ok(IpcResult::Ok(serde_json::Value::Null));
+                }
+                return Ok(IpcResult::Err(AppErrorInfo::new(
+                    ErrorCode::Unavailable,
+                    "Android sign-in bridge is not initialized",
+                )));
+            }
+            #[cfg(target_os = "ios")]
+            {
+                return Ok(IpcResult::Err(AppErrorInfo::new(
+                    ErrorCode::Unavailable,
+                    "browser sign-in is not yet implemented on iOS",
+                )));
+            }
         }
         "auth:browserCancel" => {
-            *lock_unpoison(&state.active_oauth_nonce) = None;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            state.browser_signin.stop();
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                *lock_unpoison(&state.active_oauth_nonce) = None;
+            }
+            return Ok(IpcResult::Ok(serde_json::Value::Null));
         }
         _ => {}
     }
@@ -659,6 +797,10 @@ pub fn run() {
 
             let window_visible = Arc::new(AtomicBool::new(true));
             let active_oauth_nonce = Arc::new(Mutex::new(None));
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let browser_signin = Arc::new(sc_auth::BrowserSignInManager::new(Arc::clone(
+                &active_oauth_nonce,
+            )));
 
             let rt_startup = Arc::clone(&runtime);
             let visible_startup = Arc::clone(&window_visible);
@@ -725,6 +867,10 @@ pub fn run() {
                 runtime,
                 window_visible,
                 active_oauth_nonce,
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                browser_signin,
+                #[cfg(target_os = "android")]
+                android_bridge,
                 #[cfg(target_os = "android")]
                 android_audio: android_audio_handle,
             });

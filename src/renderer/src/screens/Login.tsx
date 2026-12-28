@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { isAndroid } from "@shared/platform";
 import { errorText, useT } from "@/i18n";
 import { looksLikeLink, openLink } from "@/lib/links";
 import { errorCode } from "@/lib/sky";
@@ -9,6 +10,7 @@ import { setViewValue } from "@/state/viewState";
 /** Not signed in: SoundCloud sign-in, browser fallback, and collapsible options for token paste or public links. */
 export default function Login() {
   const t = useT();
+  const android = window.sky?.platform === "android" || isAndroid();
   const { status, browser, inAppBusy, loginInApp, loginWithToken, pasteToken, loginWithBrowser, cancelBrowser } = useAuth();
   const onSignIn = useNav((s) => s.route.name === "signin");
   // the sign-in page of its own (Sidebar, Settings): once signed in, on to the account's likes
@@ -28,6 +30,15 @@ export default function Login() {
     setError(null);
     try {
       await loginInApp();
+    } catch (err) {
+      setError(errorText(t, errorCode(err)));
+    }
+  };
+
+  const handleBrowser = async () => {
+    setError(null);
+    try {
+      await loginWithBrowser();
     } catch (err) {
       setError(errorText(t, errorCode(err)));
     }
@@ -87,25 +98,27 @@ export default function Login() {
           >
             {inAppBusy ? t.loginInAppBusy : t.loginInApp}
           </button>
-          <p className="text-xs leading-relaxed text-muted">{t.loginInAppHint}</p>
+          <p className="text-xs leading-relaxed text-muted">{android ? t.loginInAppHintAndroid : t.loginInAppHint}</p>
         </div>
 
-        <button
-          type="button"
-          disabled={inAppBusy || busy}
-          onClick={() => void loginWithBrowser()}
-          className="mt-3 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
-        >
-          {t.loginWithBrowser}
-        </button>
+        {!android && (
+          <button
+            type="button"
+            disabled={inAppBusy || busy}
+            onClick={() => void handleBrowser()}
+            className="mt-3 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-2 text-sm font-medium text-text transition-colors hover:bg-white/[0.09] disabled:opacity-60"
+          >
+            {t.loginWithBrowser}
+          </button>
+        )}
 
-        {browser !== "idle" && (
+        {!android && browser !== "idle" && (
           <div role="status" className="mt-4 w-full rounded-xl border border-white/10 bg-white/[0.04] p-3.5 text-center text-sm leading-relaxed text-text">
             <p>{browser === "refused" ? t.browserRefused : t.browserWaiting}</p>
             <div className="mt-3 flex justify-center gap-2">
               <button
                 type="button"
-                onClick={() => void loginWithBrowser()}
+                onClick={() => void handleBrowser()}
                 className="rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-text transition-colors hover:bg-white/[0.12]"
               >
                 {t.browserAgain}

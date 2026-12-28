@@ -833,6 +833,7 @@ export const en = {
   loginHint: "Your likes and playlists, without ads.",
   loginInApp: "Sign in to SoundCloud",
   loginInAppHint: "Opens SoundCloud right here and signs in automatically. For Google or Apple sign-in, use your browser below.",
+  loginInAppHintAndroid: "Opens SoundCloud right inside the app and signs in automatically.",
   loginInAppBusy: "Finish signing in inside SoundCloud…",
   loginWithBrowser: "Sign in with your browser",
   loginPasteToken: "Paste token",

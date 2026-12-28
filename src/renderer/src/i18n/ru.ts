@@ -857,6 +857,7 @@ export const ru: Dict = {
   loginHint: "Ваши лайки и плейлисты, без рекламы.",
   loginInApp: "Войти в SoundCloud",
   loginInAppHint: "Открывает SoundCloud прямо здесь и входит само. Для входа через Google или Apple используйте браузер ниже.",
+  loginInAppHintAndroid: "Открывает SoundCloud прямо в приложении и входит автоматически.",
   loginInAppBusy: "Завершите вход на странице SoundCloud…",
   loginWithBrowser: "Войти через браузер",
   loginPasteToken: "Вставить токен",

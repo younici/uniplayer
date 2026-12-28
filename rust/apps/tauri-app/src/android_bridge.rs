@@ -51,6 +51,21 @@ struct InstallApkResponse {
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct OpenSoundCloudSignInArgs<'a> {
+    prev_token: Option<&'a str>,
+    clear_existing: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenSoundCloudSignInResponse {
+    token: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct KeystoreKeyArgs<'a> {
     key: &'a str,
 }
@@ -268,6 +283,26 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
             .run_mobile_plugin::<serde_json::Value>("openCustomTab", OpenCustomTabArgs { url })
             .map(|_| ())
             .map_err(|err| CoreError::Other(format!("failed to open Custom Tab: {err}")))
+    }
+
+    /// Launches the dedicated Android WebView SoundCloud sign-in activity and returns the captured
+    /// `oauth_token` cookie, or `Ok(None)` when the user cancels.
+    pub fn open_soundcloud_sign_in(
+        &self,
+        prev_token: Option<&str>,
+        clear_existing: bool,
+    ) -> Result<Option<String>, CoreError> {
+        let resp = self
+            .plugin
+            .run_mobile_plugin::<OpenSoundCloudSignInResponse>(
+                "openSoundCloudSignIn",
+                OpenSoundCloudSignInArgs {
+                    prev_token,
+                    clear_existing,
+                },
+            )
+            .map_err(|err| CoreError::Other(format!("failed to open SoundCloud sign-in: {err}")))?;
+        Ok(resp.token)
     }
 
     /// Launches Android's package installer for a verified APK inside `cacheDir/updates/`.
