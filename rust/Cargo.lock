@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-audio"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "cpal",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-core"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-import"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "regex",
  "reqwest",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-library"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "lofty",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-lyrics"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "regex",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-match"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-net"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "reqwest",
  "serde",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-queue"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "rand 0.9.5",
  "regex",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-runtime"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-sc"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "regex",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-social"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-store"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-sync"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "uniplayer-types"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "serde",
  "serde_json",

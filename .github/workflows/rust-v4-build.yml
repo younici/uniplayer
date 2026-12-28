@@ -83,11 +83,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Initialize Android BEFORE `tauri icon` so Tauri populates `gen/android/app/src/main/res/mipmap-*`
-          # with UniPlayer's real icon instead of leaving Tauri's default placeholder icon.
+          # Initialize Android BEFORE `tauri icon`, then overwrite Android adaptive mipmaps with
+          # safe-zone-padded foreground + full-bleed background so launchers never clip the logo.
           tauri android init --ci
           tauri icon ../../../assets/app-icon.png
-          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          node ../../../scripts/make-android-icons.mjs gen/android/app/src/main/res
+          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_background.png
 
       - name: Build Android arm64 APK (signed release when keystore secrets are set, otherwise debug)
         working-directory: rust/apps/tauri-app
