@@ -1,6 +1,6 @@
 [package]
 name = "uniplayer-tauri"
-version = "4.3.5"
+version = "4.3.6"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/younici/uniplayer"
@@ -64,8 +64,7 @@ uniplayer-audio = { path = "../../crates/uniplayer-audio", features = ["desktop-
 uniplayer-runtime = { path = "../../crates/uniplayer-runtime", features = ["desktop-audio"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "stream"] }
-sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate"] }
 
 [dev-dependencies]
 sha2 = "0.10"

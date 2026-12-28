@@ -128,7 +128,7 @@ jobs:
             export ANDROID_KEY_PASS_EFFECTIVE="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
             SIGNED_APK="$OUT_DIR/UniPlayer-${VERSION}-android-arm64.apk"
 
-            "$ANDROID_BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$ANDROID_BUILD_TOOLS/zipalign" -P 16 -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
             "$ANDROID_BUILD_TOOLS/apksigner" sign \
               --ks "$KEYSTORE_PATH" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \

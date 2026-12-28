@@ -1,5 +1,5 @@
-//! `UpdaterHost` implementation backed by `tauri-plugin-updater` on desktop and native signed
-//! GitHub Releases APK verification + system installer handoff on Android.
+//! `UpdaterHost` implementation backed by `tauri-plugin-updater` on desktop and verified GitHub
+//! Releases manifest polling + browser download handoff on Android.
 
 use std::sync::Arc;
 
@@ -11,12 +11,10 @@ use uniplayer_core::CoreError;
 use uniplayer_runtime::UpdaterHost;
 use uniplayer_types::UpdateStatus;
 
-#[cfg(any(target_os = "android", test))]
-use sha2::{Digest, Sha256};
-#[cfg(target_os = "android")]
-use std::path::PathBuf;
 #[cfg(target_os = "android")]
 use std::time::Duration;
+#[cfg(target_os = "android")]
+use tauri_plugin_shell::ShellExt;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_updater::{Update, UpdaterExt};
 #[cfg(not(target_os = "ios"))]
@@ -28,14 +26,10 @@ use crate::android_bridge::AndroidMediaBridge;
 /// Capacity of the broadcast channel emitting [`UpdateStatus`] transitions to the shell.
 const UPDATE_STATUS_CAPACITY: usize = 32;
 
-/// GitHub Releases manifest URL polled on Android for self-hosted APK updates.
+/// GitHub Releases manifest URL polled on Android for self-hosted APK update checks.
 #[cfg(target_os = "android")]
 const ANDROID_MANIFEST_URL: &str =
     "https://github.com/younici/uniplayer/releases/latest/download/latest.json";
-
-/// Maximum accepted Android APK download size (250 MiB).
-#[cfg(target_os = "android")]
-const MAX_ANDROID_APK_BYTES: u64 = 250 * 1024 * 1024;
 
 /// Optional callback invoked right before restarting or handing off to an OS installer.
 pub type BeforeRestartHook = Arc<dyn Fn() + Send + Sync>;
@@ -138,7 +132,7 @@ pub(crate) fn parse_android_manifest(raw: &str) -> Result<AndroidReleaseManifest
 }
 
 /// Encodes a 32-byte SHA-256 digest as lowercase hexadecimal and compares against `expected_hex`.
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub(crate) fn sha256_hex_matches(actual: &[u8; 32], expected_hex: &str) -> bool {
     let expected = expected_hex.trim();
     if expected.len() != 64 {
@@ -165,23 +159,22 @@ struct PendingUpdate {
     bytes: Vec<u8>,
 }
 
-/// Cached downloaded Android APK waiting for [`TauriUpdaterHost::install`].
+/// Cached verified Android APK release URL waiting for browser download handoff.
 #[cfg(target_os = "android")]
 struct PendingAndroidUpdate {
     version: String,
-    apk_path: PathBuf,
+    apk_url: String,
 }
 
-/// Thin [`UpdaterHost`] adapter using `tauri-plugin-updater` on desktop and signed APK downloads +
-/// `FileProvider` handoff on Android.
+/// Thin [`UpdaterHost`] adapter using `tauri-plugin-updater` on desktop and verified GitHub
+/// Releases browser download handoff on Android (avoiding `REQUEST_INSTALL_PACKAGES` blocks on
+/// MIUI / Play Protect).
 ///
 /// All [`UpdateStatus`] updates are emitted exclusively through [`Self::subscribe`] (`status_tx`)
 /// so the shell forwarder remains the single broadcast source of truth.
 pub struct TauriUpdaterHost<R: Runtime> {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     app: AppHandle<R>,
-    #[cfg(target_os = "android")]
-    cache_dir: PathBuf,
     #[cfg(target_os = "android")]
     current_version: String,
     #[cfg(target_os = "android")]
@@ -204,7 +197,6 @@ impl<R: Runtime> TauriUpdaterHost<R> {
     #[must_use]
     pub fn new(
         app: AppHandle<R>,
-        #[cfg(target_os = "android")] cache_dir: PathBuf,
         #[cfg(target_os = "android")] android_bridge: Option<Arc<AndroidMediaBridge<R>>>,
     ) -> Self {
         let (status_tx, _) = broadcast::channel(UPDATE_STATUS_CAPACITY);
@@ -220,9 +212,8 @@ impl<R: Runtime> TauriUpdaterHost<R> {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = app;
             Self {
-                cache_dir,
+                app,
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
                 android_bridge,
                 status_tx,
@@ -386,164 +377,19 @@ impl<R: Runtime> TauriUpdaterHost<R> {
     }
 
     #[cfg(target_os = "android")]
-    async fn download_android_apk(
-        &self,
-        version: String,
-        asset: &AndroidManifestAsset,
-    ) -> Result<PendingAndroidUpdate, CoreError> {
-        use tokio::io::AsyncWriteExt;
-
-        let validated = validate_android_apk_url(&asset.url)?;
-        self.set_status(UpdateStatus::Downloading {
-            version: version.clone(),
-            percent: 0.0,
-        })
-        .await;
-
-        let updates_dir = self.cache_dir.join("updates");
-        tokio::fs::create_dir_all(&updates_dir)
-            .await
-            .map_err(|err| CoreError::Other(format!("failed to prepare updates cache: {err}")))?;
-
-        let safe_ver: String = version
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
-        let final_name = format!("UniPlayer-{safe_ver}-android-arm64.apk");
-        let final_path = updates_dir.join(&final_name);
-        let part_path = updates_dir.join(format!("{final_name}.part"));
-
-        let client = self.android_http_client()?;
-        let mut res = match client.get(validated).send().await {
-            Ok(r) => match r.error_for_status() {
-                Ok(ok) => ok,
-                Err(err) => {
-                    let message = format!("APK download HTTP error: {err}");
-                    self.set_status(UpdateStatus::Error {
-                        message: message.clone(),
-                    })
-                    .await;
-                    return Err(CoreError::Other(message));
-                }
-            },
-            Err(err) => {
-                let message = format!("APK download failed: {err}");
-                self.set_status(UpdateStatus::Error {
-                    message: message.clone(),
-                })
-                .await;
-                return Err(CoreError::Offline(message));
-            }
-        };
-
-        let content_len = res.content_length();
-        if let Some(len) = content_len {
-            if len > MAX_ANDROID_APK_BYTES {
-                let message = "APK exceeds maximum allowed size".to_string();
-                self.set_status(UpdateStatus::Error {
-                    message: message.clone(),
-                })
-                .await;
-                return Err(CoreError::Other(message));
-            }
+    fn open_android_apk_url(&self, apk_url: &str) -> Result<(), CoreError> {
+        let validated = validate_android_apk_url(apk_url)?;
+        let href = validated.to_string();
+        #[allow(deprecated)]
+        if self.app.shell().open(&href, None).is_ok() {
+            return Ok(());
         }
-
-        let mut file = tokio::fs::File::create(&part_path)
-            .await
-            .map_err(|err| CoreError::Other(format!("failed to create APK temp file: {err}")))?;
-        let mut hasher = Sha256::new();
-        let mut total_done: u64 = 0;
-        let mut last_pct: u64 = 0;
-
-        let stream_res: Result<(), CoreError> = async {
-            while let Some(chunk) = res
-                .chunk()
-                .await
-                .map_err(|err| CoreError::Offline(format!("APK stream failed: {err}")))?
-            {
-                total_done = total_done.saturating_add(chunk.len() as u64);
-                if total_done > MAX_ANDROID_APK_BYTES {
-                    return Err(CoreError::Other(
-                        "APK exceeds maximum allowed size".to_string(),
-                    ));
-                }
-                hasher.update(&chunk);
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|err| CoreError::Other(format!("APK write failed: {err}")))?;
-
-                if let Some(total) = content_len.filter(|&t| t > 0) {
-                    let pct = ((total_done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-                    let rounded = pct.round() as u64;
-                    if rounded != last_pct {
-                        last_pct = rounded;
-                        self.set_status(UpdateStatus::Downloading {
-                            version: version.clone(),
-                            percent: pct,
-                        })
-                        .await;
-                    }
-                }
-            }
-            file.flush()
-                .await
-                .map_err(|err| CoreError::Other(format!("APK flush failed: {err}")))?;
-            file.sync_all()
-                .await
-                .map_err(|err| CoreError::Other(format!("APK fsync failed: {err}")))?;
-            Ok(())
+        if let Some(ref bridge) = self.android_bridge {
+            return bridge.open_custom_tab(&href);
         }
-        .await;
-
-        drop(file);
-        if let Err(err) = stream_res {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            self.set_status(UpdateStatus::Error {
-                message: err.to_string(),
-            })
-            .await;
-            return Err(err);
-        }
-
-        let digest: [u8; 32] = hasher.finalize().into();
-        if !sha256_hex_matches(&digest, &asset.sha256) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let message = "downloaded APK SHA-256 verification failed".to_string();
-            self.set_status(UpdateStatus::Error {
-                message: message.clone(),
-            })
-            .await;
-            return Err(CoreError::Other(message));
-        }
-
-        if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let message = format!("failed to finalize downloaded APK: {err}");
-            self.set_status(UpdateStatus::Error {
-                message: message.clone(),
-            })
-            .await;
-            return Err(CoreError::Other(message));
-        }
-
-        // Remove older cached APKs so updates/ never accumulates stale installers.
-        if let Ok(mut rd) = tokio::fs::read_dir(&updates_dir).await {
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                let p = entry.path();
-                if p != final_path {
-                    let _ = tokio::fs::remove_file(p).await;
-                }
-            }
-        }
-
-        self.set_status(UpdateStatus::Ready {
-            version: version.clone(),
-        })
-        .await;
-        Ok(PendingAndroidUpdate {
-            version,
-            apk_path: final_path,
-        })
+        Err(CoreError::Unavailable(
+            "failed to open Android update download URL".into(),
+        ))
     }
 }
 
@@ -593,9 +439,21 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
             match self.fetch_android_manifest().await {
                 Ok(manifest) => {
                     let status = if is_newer_version(&manifest.version, &self.current_version) {
-                        UpdateStatus::Available {
-                            version: manifest.version,
-                            portable: manifest.android.is_none(),
+                        if let Some(asset) = manifest.android {
+                            let mut slot = self.pending.lock().await;
+                            *slot = Some(PendingAndroidUpdate {
+                                version: manifest.version.clone(),
+                                apk_url: asset.url,
+                            });
+                            UpdateStatus::Available {
+                                version: manifest.version,
+                                portable: false,
+                            }
+                        } else {
+                            UpdateStatus::Available {
+                                version: manifest.version,
+                                portable: true,
+                            }
                         }
                     } else {
                         UpdateStatus::None
@@ -650,9 +508,13 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
             let asset = manifest.android.ok_or_else(|| {
                 CoreError::Unavailable("release manifest does not include an Android APK".into())
             })?;
-            let pending = self.download_android_apk(manifest.version, &asset).await?;
+            let version = manifest.version;
             let mut slot = self.pending.lock().await;
-            *slot = Some(pending);
+            *slot = Some(PendingAndroidUpdate {
+                version: version.clone(),
+                apk_url: asset.url,
+            });
+            self.set_status(UpdateStatus::Ready { version }).await;
             Ok(())
         }
         #[cfg(target_os = "ios")]
@@ -696,29 +558,21 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
                 slot.take()
             }
             .ok_or_else(|| {
-                CoreError::Unavailable("no downloaded APK is ready to install".into())
+                CoreError::Unavailable("no Android update URL is ready to open".into())
             })?;
-            let Some(ref bridge) = self.android_bridge else {
-                let mut slot = self.pending.lock().await;
-                *slot = Some(pending);
-                return Err(CoreError::Unavailable(
-                    "Android installer bridge is unavailable".into(),
-                ));
-            };
             self.flush_before_restart();
-            let path_str = pending.apk_path.to_string_lossy().to_string();
-            if let Err(err) = bridge.install_apk(&path_str) {
+            let res = self.open_android_apk_url(&pending.apk_url);
+            {
                 let mut slot = self.pending.lock().await;
                 *slot = Some(pending);
+            }
+            if let Err(err) = res {
                 self.set_status(UpdateStatus::Error {
                     message: err.to_string(),
                 })
                 .await;
                 return Err(err);
             }
-            // Keep pending cached so the user can re-trigger installation if they dismiss the OS dialog.
-            let mut slot = self.pending.lock().await;
-            *slot = Some(pending);
             Ok(())
         }
         #[cfg(target_os = "ios")]
@@ -802,8 +656,8 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
             };
 
             let pending = match existing {
-                Some(ready) if tokio::fs::metadata(&ready.apk_path).await.is_ok() => ready,
-                _ => {
+                Some(ready) => ready,
+                None => {
                     self.set_status(UpdateStatus::Checking).await;
                     let manifest = match self.fetch_android_manifest().await {
                         Ok(m) => m,
@@ -828,27 +682,21 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
                         self.set_status(avail.clone()).await;
                         return Ok(avail);
                     };
-                    self.download_android_apk(manifest.version, &asset).await?
+                    PendingAndroidUpdate {
+                        version: manifest.version,
+                        apk_url: asset.url,
+                    }
                 }
-            };
-
-            let Some(ref bridge) = self.android_bridge else {
-                let mut slot = self.pending.lock().await;
-                *slot = Some(pending);
-                return Err(CoreError::Unavailable(
-                    "Android installer bridge is unavailable".into(),
-                ));
             };
 
             self.flush_before_restart();
             let version = pending.version.clone();
-            let path_str = pending.apk_path.to_string_lossy().to_string();
-            let install_res = bridge.install_apk(&path_str);
+            let open_res = self.open_android_apk_url(&pending.apk_url);
             {
                 let mut slot = self.pending.lock().await;
                 *slot = Some(pending);
             }
-            if let Err(err) = install_res {
+            if let Err(err) = open_res {
                 self.set_status(UpdateStatus::Error {
                     message: err.to_string(),
                 })
@@ -856,9 +704,12 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
                 return Err(err);
             }
 
-            let ready = UpdateStatus::Ready { version };
-            self.set_status(ready.clone()).await;
-            Ok(ready)
+            let status = UpdateStatus::Available {
+                version,
+                portable: false,
+            };
+            self.set_status(status.clone()).await;
+            Ok(status)
         }
         #[cfg(target_os = "ios")]
         {
@@ -872,6 +723,8 @@ impl<R: Runtime + 'static> UpdaterHost for TauriUpdaterHost<R> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     #[test]

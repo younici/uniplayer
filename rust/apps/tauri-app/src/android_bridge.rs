@@ -37,20 +37,6 @@ struct OpenCustomTabArgs<'a> {
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct InstallApkArgs<'a> {
-    path: &'a str,
-}
-
-#[cfg(target_os = "android")]
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InstallApkResponse {
-    started: bool,
-}
-
-#[cfg(target_os = "android")]
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct OpenSoundCloudSignInArgs<'a> {
     prev_token: Option<&'a str>,
     clear_existing: bool,
@@ -303,19 +289,6 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
             )
             .map_err(|err| CoreError::Other(format!("failed to open SoundCloud sign-in: {err}")))?;
         Ok(resp.token)
-    }
-
-    /// Launches Android's package installer for a verified APK inside `cacheDir/updates/`.
-    ///
-    /// Returns `Ok(true)` when the installer activity started immediately, or `Ok(false)` when
-    /// Android opened the "Install unknown apps" permission screen first (the plugin resumes
-    /// installation automatically in `onResume` once granted).
-    pub fn install_apk(&self, path: &str) -> Result<bool, CoreError> {
-        let resp = self
-            .plugin
-            .run_mobile_plugin::<InstallApkResponse>("installApk", InstallApkArgs { path })
-            .map_err(|err| CoreError::Other(format!("failed to launch APK installer: {err}")))?;
-        Ok(resp.started)
     }
 
     /// Reads an encrypted secret from Android `EncryptedSharedPreferences`.

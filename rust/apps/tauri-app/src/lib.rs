@@ -678,8 +678,6 @@ pub fn run() {
             let updater_host = Arc::new(TauriUpdaterHost::new(
                 app_handle.clone(),
                 #[cfg(target_os = "android")]
-                platform_host.paths().cache_dir.clone(),
-                #[cfg(target_os = "android")]
                 android_bridge.clone(),
             ));
 
