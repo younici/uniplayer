@@ -146,6 +146,18 @@ async fn sky_invoke(
     state: tauri::State<'_, AppState>,
 ) -> Result<IpcResult<serde_json::Value>, ()> {
     match channel.as_str() {
+        #[cfg(target_os = "android")]
+        "audio:position" => {
+            let Some(bridge) = state.android_bridge.as_ref() else {
+                return Ok(IpcResult::Ok(serde_json::Value::Null));
+            };
+            return Ok(match bridge.playback_position().await {
+                Ok(position) => IpcResult::Ok(position),
+                Err(err) => {
+                    IpcResult::Err(AppErrorInfo::new(ErrorCode::Unavailable, err.to_string()))
+                }
+            });
+        }
         "win:minimize" => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Err(err) = window.minimize() {

@@ -364,10 +364,11 @@ async fn start_stream_shared(
     cancel_tx: &watch::Sender<u64>,
     control: &Arc<Mutex<ConnectControl>>,
 ) {
-    let generation = cancel_tx.borrow().wrapping_add(1);
-    let _ = cancel_tx.send(generation);
-
     let mut ctrl = control.lock().await;
+    // The first stream subscribes below. A plain send would discard its generation
+    // while there are no receivers, so the new task would immediately exit.
+    let generation = cancel_tx.borrow().wrapping_add(1);
+    cancel_tx.send_replace(generation);
     if let Some(prev) = ctrl.stream_task.take() {
         prev.abort();
     }
@@ -1055,6 +1056,75 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn receives_state_and_commands_on_first_connection_and_after_restart() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempdir().unwrap();
+        let vault = Arc::new(MemoryVault::new());
+        vault.set(SECRET_ACCOUNT_SESSION, "test").await.unwrap();
+        let mgr = ConnectManager::new(Arc::new(SocialClient::new(
+            SocialConfig::new(Some(base), "4.0.0", "test"),
+            Arc::new(HttpClientFactory::new(None)),
+            vault,
+            dir.path().join("social.json"),
+        )));
+        async fn respond(
+            listener: &TcpListener,
+            path: &str,
+            response: &str,
+        ) -> tokio::net::TcpStream {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.starts_with(&format!("GET /v1/connect/{path} ")));
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|s| !s.is_empty())
+            {}
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream
+        }
+
+        let mut commands = mgr.subscribe_commands();
+        let mut snapshots = mgr.subscribe_state();
+        mgr.start().await;
+        timeout(Duration::from_secs(6), async {
+            for id in [1, 2, 3] {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                     event: state\ndata: {{\"selfId\":{id}}}\n\n\
+                     event: command\ndata: {{\"op\":\"pause\"}}\n\n"
+                );
+                let stream = respond(&listener, "events", &response).await;
+                assert_eq!(commands.recv().await.unwrap(), ConnectCommand::Pause);
+                assert_eq!(mgr.state().self_id, Some(id));
+                if id == 1 {
+                    // Simulate a dropped connection. Polling should cover the gap before SSE resumes.
+                    drop(stream);
+                    let fallback = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"selfId\":1,\"now\":42}";
+                    drop(respond(&listener, "state", fallback).await);
+                    let _snapshot = snapshots.wait_for(|s| s.now == 42).await.unwrap();
+                } else {
+                    mgr.disconnect().await;
+                    assert!(!mgr.state().connected);
+                    if id == 2 {
+                        mgr.reconnect().await;
+                    }
+                }
+            }
+            mgr.shutdown().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ export default function SendSheet() {
   };
 
   return (
-    <Modal open={!!track} onClose={shut} label={t.sendToFriends} className="flex w-[23rem] max-w-[90vw] flex-col py-2">
+    <Modal open={!!track} onClose={shut} label={t.sendToFriends} className="flex w-[min(23rem,100%)] min-w-0 max-w-full flex-col py-2">
       {track && (
         <>
           <div className="px-4 pb-2 pt-1 text-xs font-medium uppercase tracking-wider text-muted">{t.sendToFriends}</div>

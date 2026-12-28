@@ -1,7 +1,7 @@
 import type HlsType from "hls.js";
 import type { ErrorData } from "hls.js";
 import { EQ_BANDS } from "@shared/ipc";
-import { isTauri } from "@shared/platform";
+import { isAndroid, isTauri } from "@shared/platform";
 import type { ErrorCode, NormalizeLevel, StreamInfo, Track } from "@shared/types";
 import { call, errorCode, invokeRaw, onRaw } from "@/lib/sky";
 
@@ -490,6 +490,55 @@ function sendNativeCommand(cmd: NativeAudioCommand): Promise<void> {
   return invokeRaw<void>("audio:command", cmd).catch(() => undefined);
 }
 
+interface AndroidPosition {
+  mediaId: string;
+  positionSec: number;
+  durationSec: number;
+  playing: boolean;
+  buffering: boolean;
+  ended: boolean;
+}
+
+let positionTimer = 0;
+let clockEpoch = 0;
+let lastPositionEvent = 0;
+
+function stopPositionCheck() {
+  clockEpoch++;
+  window.clearTimeout(positionTimer);
+  positionTimer = 0;
+}
+
+// Media3 pushes the clock every 250 ms. Query it only when the WebView has missed several
+// ticks, never estimate elapsed time while the player may actually be buffering.
+function watchAndroidPosition() {
+  if (!isAndroid() || positionTimer || !nativeTrack || document.hidden) return;
+  const epoch = clockEpoch;
+  const track = nativeTrack;
+  const check = async () => {
+    if (clockEpoch !== epoch || track !== nativeTrack || document.hidden) return;
+    if (performance.now() - lastPositionEvent > 1100) {
+      const before = lastPositionEvent;
+      const snapshot = await invokeRaw<AndroidPosition | null>("audio:position").catch(() => null);
+      if (clockEpoch !== epoch || track !== nativeTrack || document.hidden) return;
+      if (snapshot?.mediaId === String(track.id) && before === lastPositionEvent && Number.isFinite(snapshot.positionSec)) {
+        if (snapshot.durationSec > 0 && snapshot.durationSec !== nativeDuration) {
+          handleNativeEvent({ duration: { durationSec: snapshot.durationSec } });
+        }
+        if (snapshot.playing && !nativePlaying) handleNativeEvent("playing");
+        nativeTime = Math.max(0, snapshot.positionSec);
+        nativeTimeAt = performance.now();
+        events?.time(nativeTime);
+        if (snapshot.ended) handleNativeEvent("ended");
+        else if (snapshot.buffering && nativePlaying) handleNativeEvent("loading");
+        else if (!snapshot.playing && !snapshot.buffering) handleNativeEvent("paused");
+      }
+    }
+    if (clockEpoch === epoch) positionTimer = window.setTimeout(check, 550);
+  };
+  positionTimer = window.setTimeout(check, 550);
+}
+
 function handleRemoteAction(action: NativeRemoteAction) {
   void import("@/state/player").then(({ player }) => {
     if (typeof action === "string") {
@@ -527,12 +576,14 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         if (!nativePaused || nativeLoadAutoplay) events?.loading();
         break;
       case "playing":
+        watchAndroidPosition();
         nativePaused = false;
         nativePlaying = true;
         nativeTimeAt = performance.now();
         events?.playing();
         break;
       case "paused":
+        stopPositionCheck();
         nativeTime = currentTime();
         nativePlaying = false;
         nativePaused = true;
@@ -540,11 +591,13 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         events?.paused();
         break;
       case "stopped":
+        stopPositionCheck();
         nativePlaying = false;
         nativePaused = true;
         nativeFftBins.fill(0);
         break;
       case "ended":
+        stopPositionCheck();
         nativePlaying = false;
         nativePaused = true;
         events?.ended();
@@ -554,6 +607,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   }
   if ("time" in ev) {
     if (Number.isFinite(ev.time.positionSec)) {
+      if (ev.time.positionSec !== nativeTime) lastPositionEvent = performance.now();
       nativeTime = ev.time.positionSec;
       nativeTimeAt = performance.now();
       events?.time(nativeTime);
@@ -569,6 +623,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
     return;
   }
   if ("error" in ev) {
+    stopPositionCheck();
     events?.error(ev.error.code);
     return;
   }
@@ -602,6 +657,13 @@ function handleNativeEvent(ev: NativeAudioEvent) {
 function ensureNativeListener() {
   if (nativeOffEvent) return;
   nativeOffEvent = onRaw<NativeAudioEvent>("audio:event", handleNativeEvent);
+  if (isAndroid()) document.addEventListener("visibilitychange", () => {
+    stopPositionCheck();
+    if (!document.hidden && nativeTrack) {
+      lastPositionEvent = 0;
+      watchAndroidPosition();
+    }
+  });
 }
 
 function maybeNativePrefetch() {
@@ -771,6 +833,8 @@ export function bindEngine(handlers: EngineEvents) {
 export async function load(track: Track, opts: { autoplay: boolean; startAt?: number; streamId?: number }) {
   if (isTauri()) {
     ensureNativeListener();
+    stopPositionCheck();
+    lastPositionEvent = performance.now();
     const gen = ++nativeGen;
     const targetStreamId = opts.streamId ?? track.id;
     nativeTrack = track;
@@ -810,6 +874,8 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
           },
         },
       } satisfies NativeAudioCommand);
+      if (gen !== nativeGen) return;
+      if (shouldPlay && nativeLoadAutoplay) watchAndroidPosition();
       if (info.snipped && targetStreamId === track.id && track.playability === "ok") events?.snippet(track);
       if (!shouldPlay) events?.paused();
     } catch (err) {
@@ -835,6 +901,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
 
 export function stop() {
   if (isTauri()) {
+    stopPositionCheck();
     nativeGen++;
     nativeTrack = null;
     nativeStreamId = 0;
@@ -859,6 +926,7 @@ export function play() {
   if (isTauri()) {
     if (!nativeTrack) return;
     nativeLoadAutoplay = true;
+    watchAndroidPosition();
     void sendNativeCommand("play");
     return;
   }
@@ -870,6 +938,7 @@ export function play() {
 
 export function pause() {
   if (isTauri()) {
+    stopPositionCheck();
     nativeTime = currentTime();
     nativeTimeAt = performance.now();
     nativeLoadAutoplay = false;
@@ -890,6 +959,9 @@ export function pause() {
 export function seek(seconds: number) {
   if (!Number.isFinite(seconds)) return;
   if (isTauri()) {
+    stopPositionCheck();
+    if (!nativePaused) watchAndroidPosition();
+    lastPositionEvent = performance.now();
     nativeTime = Math.max(0, seconds);
     nativeTimeAt = performance.now();
     void sendNativeCommand({ seek: { positionSec: nativeTime } });

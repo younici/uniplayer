@@ -549,12 +549,14 @@ html[data-design="studio"] .m-np-body .np-line,
 .m-stage-volume > div {
   margin-top: 0;
 }
-.m-stage .s-vol {
+.m-stage .s-vol,
+html:has(.m-shell) .connect-sheet .s-vol {
   min-width: 0;
   height: 44px;
   touch-action: pan-y;
 }
-.m-stage .s-vol::-webkit-slider-thumb {
+.m-stage .s-vol::-webkit-slider-thumb,
+html:has(.m-shell) .connect-sheet .s-vol::-webkit-slider-thumb {
   width: 15px;
   height: 15px;
   opacity: 1;
@@ -786,6 +788,27 @@ html:has(.m-shell.full-open) .invite-float {
   overscroll-behavior: contain;
 }
 
+/* Let the entire panel scroll in landscape so the device list stays reachable. */
+html:has(.m-shell) .connect-sheet > * {
+  flex-shrink: 0;
+}
+html:has(.m-shell) .connect-sheet .connect-devices {
+  max-height: none;
+}
+html:has(.m-shell) .connect-sheet button {
+  min-width: 44px;
+  min-height: 44px;
+}
+@media (max-width: 380px) {
+  .connect-track {
+    flex-wrap: wrap;
+  }
+  .connect-controls {
+    flex-basis: 100%;
+    justify-content: space-evenly;
+  }
+}
+
 html[data-platform="android"] .modal-scrim .s-btn,
 html:has(.m-shell) .modal-scrim .s-btn {
   height: auto;
@@ -834,5 +857,25 @@ html:has(.m-shell) [role="menu"] [role="menuitem"] {
 .m-shell ~ .player-options input[type=range] {
   height: auto;
   min-height: 44px;
+}
+
+
+/* Give text a stable contrast over light artwork without another WebView blur layer. */
+.m-np-shade {
+  background: linear-gradient(to bottom, rgba(4, 4, 7, 0.28) 35%, rgba(4, 4, 7, 0.64) 85%);
+}
+.m-np-shade.reading {
+  background: rgba(4, 4, 7, 0.64);
+}
+.m-np-top .s-from {
+  height: 38px;
+  max-width: 100%;
+}
+
+/* The conversation header already has its own Back button on narrow screens. */
+@media (max-width: 767px) {
+  .m-shell:has(.inbox-chat) > .m-top {
+    display: none;
+  }
 }
 

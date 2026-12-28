@@ -66,6 +66,7 @@ pub struct OfflineIndex {
 #[derive(Clone)]
 pub struct OfflineStore {
     tracks_dir: PathBuf,
+    covers_dir: PathBuf,
     index: JsonFile<OfflineIndex>,
 }
 
@@ -164,13 +165,58 @@ impl OfflineStore {
             index.flush();
         }
 
-        Self { tracks_dir, index }
+        Self {
+            tracks_dir,
+            covers_dir: dir.join("covers"),
+            index,
+        }
     }
 
     /// Returns the directory where downloaded track files are stored.
     #[must_use]
     pub fn tracks_dir(&self) -> &Path {
         &self.tracks_dir
+    }
+
+    /// Returns the cached JPEG, PNG or WebP file associated with a downloaded track.
+    #[must_use]
+    pub fn cover_path(&self, id: u64) -> Option<PathBuf> {
+        ["jpg", "png", "webp"]
+            .into_iter()
+            .map(|ext| self.covers_dir.join(format!("{id}.{ext}")))
+            .find(|path| path.is_file())
+    }
+
+    /// Writes a supported cover atomically. Removing a playlist during a download must
+    /// not bring its files back, including when another playlist shares the same track.
+    pub fn save_cover(&self, id: u64, bytes: &[u8]) -> bool {
+        let ext = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            "jpg"
+        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "png"
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            "webp"
+        } else {
+            return false;
+        };
+        if !self.has_valid_track(id) {
+            return false;
+        }
+        let path = self.covers_dir.join(format!("{id}.{ext}"));
+        if uniplayer_store::write_file_atomic(
+            &path,
+            bytes,
+            &uniplayer_store::AtomicWriteOptions::default(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if !self.has_valid_track(id) {
+            let _ = fs::remove_file(path);
+            return false;
+        }
+        true
     }
 
     /// Flushes `index.json` synchronously to disk.
@@ -181,14 +227,15 @@ impl OfflineStore {
     /// Returns `true` when `track_id` is indexed and its audio file exists on disk.
     #[must_use]
     pub fn has_valid_track(&self, track_id: u64) -> bool {
-        let idx = self.index.get();
-        is_track_present_on_disk(&self.tracks_dir, &idx.tracks, track_id)
+        self.index
+            .read(|idx| is_track_present_on_disk(&self.tracks_dir, &idx.tracks, track_id))
     }
 
     /// Returns `true` when `playlist_id` is currently stored in the offline index.
     #[must_use]
     pub fn is_playlist_present(&self, playlist_id: &str) -> bool {
-        self.index.get().playlists.contains_key(playlist_id)
+        self.index
+            .read(|idx| idx.playlists.contains_key(playlist_id))
     }
 
     /// Resolves a `file://` progressive [`StreamInfo`] for `track_id` if present on disk.
@@ -389,15 +436,18 @@ impl OfflineStore {
             for id in orphan_ids {
                 if let Some(removed) = idx.tracks.remove(&id) {
                     if is_safe_track_filename(&removed.filename) {
-                        unreferenced_files.push(removed.filename);
+                        unreferenced_files.push((id, removed.filename));
                     }
                 }
             }
         });
         self.index.flush();
 
-        for filename in unreferenced_files {
+        for (id, filename) in unreferenced_files {
             let _ = fs::remove_file(self.tracks_dir.join(filename));
+            if let Some(path) = self.cover_path(id) {
+                let _ = fs::remove_file(path);
+            }
         }
 
         self.overview(&HashMap::new(), &[])
@@ -412,6 +462,7 @@ impl OfflineStore {
         });
         self.index.flush();
 
+        let _ = fs::remove_dir_all(&self.covers_dir);
         if let Ok(entries) = fs::read_dir(&self.tracks_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -556,6 +607,22 @@ mod tests {
     }
 
     #[test]
+    fn covers_survive_restart_and_clear_with_the_audio() {
+        let dir = tempdir().unwrap();
+        let store = OfflineStore::open(dir.path());
+        let _ = store
+            .upsert_playlist_start(sample_playlist("a", "A", 1), vec![sample_track(7, "test")]);
+        write_track_file(&store, 7, "mp3", b"audio");
+        assert!(store.save_cover(7, b"RIFF1234WEBPimage"));
+        store.flush();
+        drop(store);
+        let reopened = OfflineStore::open(dir.path());
+        assert!(reopened.cover_path(7).unwrap().ends_with("7.webp"));
+        let _ = reopened.clear_all();
+        assert!(reopened.cover_path(7).is_none());
+    }
+
+    #[test]
     fn reference_counting_keeps_shared_tracks_until_last_playlist_removed() {
         let dir = tempdir().unwrap();
         let store = OfflineStore::open(dir.path().join("offline"));
@@ -570,6 +637,9 @@ mod tests {
         let _ = store.upsert_playlist_start(pl_a, vec![shared.clone(), only_a.clone()]);
         write_track_file(&store, shared.id, "mp3", b"shared-bytes");
         write_track_file(&store, only_a.id, "mp3", b"only-a-bytes");
+        assert!(!store.save_cover(shared.id, b"<html>unavailable</html>"));
+        assert!(store.save_cover(shared.id, b"\xff\xd8\xff\xe0jpeg"));
+        assert!(store.save_cover(only_a.id, b"\x89PNG\r\n\x1a\nimage"));
         store.update_playlist_progress("pl-a", OfflinePlaylistState::Downloaded, 2, 0);
 
         let _ = store.upsert_playlist_start(pl_b, vec![shared.clone(), only_b.clone()]);
@@ -585,12 +655,16 @@ mod tests {
         assert_eq!(after_a.playlists.len(), 1);
         assert_eq!(after_a.track_ids, vec![100, 102]);
         assert!(!store.tracks_dir().join("101.mp3").exists());
+        assert!(store.cover_path(only_a.id).is_none());
+        assert!(store.cover_path(shared.id).is_some());
         assert!(store.tracks_dir().join("100.mp3").is_file());
         assert!(store.tracks_dir().join("102.mp3").is_file());
 
         // Removing playlist B deletes both remaining tracks (100 and 102).
         let after_b = store.remove_playlist("pl-b");
         assert!(after_b.playlists.is_empty());
+        assert!(store.cover_path(shared.id).is_none());
+        assert!(!store.save_cover(shared.id, b"\xff\xd8\xff\xe0late"));
         assert!(after_b.track_ids.is_empty());
         assert_eq!(after_b.total_bytes, 0);
         assert!(!store.tracks_dir().join("100.mp3").exists());

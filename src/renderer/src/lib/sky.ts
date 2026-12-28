@@ -3,6 +3,7 @@ import { isAndroid, isTauri } from "@shared/platform";
 import type { ErrorCode } from "@shared/types";
 
 interface TauriInternals {
+  convertFileSrc?(path: string, protocol?: string): string;
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   transformCallback?<T = unknown>(callback: (response: T) => void, once?: boolean): number;
   unregisterCallback?(id: number): void;
@@ -23,6 +24,11 @@ function getTauriInternals(): TauriInternals | null {
   if (!isTauri()) return null;
   const candidate = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
   return candidate && typeof candidate.invoke === "function" ? candidate : null;
+}
+
+/** Let the platform choose the correct scoped asset URL for this WebView. */
+export function localAssetUrl(path: string): string | undefined {
+  return getTauriInternals()?.convertFileSrc?.(path, "asset");
 }
 
 function getElectronSky() {

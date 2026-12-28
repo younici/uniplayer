@@ -281,12 +281,20 @@ impl SyncStore for RuntimeSyncStore {
     }
 
     async fn adopt_friend_secret(&self, secret: String) {
-        if let Err(err) = self.social.adopt_friend_secret(&secret).await {
-            tracing::warn!("sync: failed to adopt friend secret: {err}");
-        } else {
-            match self.cached_social_secret.write() {
-                Ok(mut guard) => *guard = Some(secret),
-                Err(poisoned) => *poisoned.into_inner() = Some(secret),
+        match self.social.adopt_friend_secret(&secret).await {
+            Ok(status) => {
+                let accepted = status.profile.is_some().then_some(secret);
+                match self.cached_social_secret.write() {
+                    Ok(mut guard) => *guard = accepted,
+                    Err(poisoned) => *poisoned.into_inner() = accepted,
+                }
+                let _ = self.events_tx.send(RuntimeEvent::from_serializable(
+                    channels::SOCIAL_STATUS,
+                    &status,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!("sync: failed to adopt friend secret: {err}");
             }
         }
     }

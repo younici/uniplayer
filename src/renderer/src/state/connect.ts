@@ -5,7 +5,7 @@ import { call, on } from "@/lib/sky";
 import { inRoom, player, usePlayer } from "./player";
 
 /**
- * Renderer side of Spotify Connect–style multi-device control: mirrors the hub state pushed by `main/connect.ts`,
+ * Renderer side of multi-device control. It mirrors the hub state pushed by the Rust client,
  * debounces local playback snapshots up to the server when active or starting playback, and applies incoming remote
  * commands without triggering echo loops.
  */
@@ -24,34 +24,106 @@ const PUSH_DEBOUNCE_MS = 300;
 const POSITION_INTERVAL_MS = 10_000;
 const REMOTE_GUARD_MS = 600;
 const REMOTE_GUARD_MAX_MS = 5_000;
+const SLIDER_DELAY_MS = 150;
 
 export interface ConnectStore {
   state: ConnectState;
+  receivedAt: number;
   open: boolean;
   setOpen: (open: boolean) => void;
 }
 
 export const useConnect = create<ConnectStore>((set) => ({
   state: EMPTY_STATE,
+  receivedAt: 0,
   open: false,
   setOpen: (open) => set({ open }),
 }));
 
+// A slider can belong to a different view than the button which transfers playback.
+// Keep its last change alive across view switches and include it in the handoff.
+const delayed = new Map<ConnectCommand["op"], () => void>();
+const sending = new Set<Promise<void>>();
+let awaitingPlayback: { target: number; at: number | undefined } | null = null;
+
+async function sendCommand(cmd: ConnectCommand, target: number | undefined, debounce: boolean) {
+  delayed.get(cmd.op)?.();
+  if (debounce) {
+    const cancelled = await new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => {
+        delayed.delete(cmd.op);
+        resolve(false);
+      }, SLIDER_DELAY_MS);
+      delayed.set(cmd.op, () => {
+        window.clearTimeout(timer);
+        delayed.delete(cmd.op);
+        resolve(true);
+      });
+    });
+    if (cancelled || !connectActions.isRemoteControlling() || (target !== undefined && useConnect.getState().state.activeDevice !== target)) return;
+  }
+  const before = useConnect.getState().state;
+  const device = target ?? before.activeDevice;
+  await call("connect:command", cmd, target);
+  if (device !== null && before.activeDevice === device && device !== before.selfId) {
+    awaitingPlayback = { target: device, at: before.playback?.at };
+  }
+}
+
+/** A successful command response only means delivery. The active player publishes the result separately. */
+async function settleRemoteControls() {
+  await Promise.all(sending);
+  const before = awaitingPlayback;
+  if (!before) return;
+  const updated = () => {
+    const { state } = useConnect.getState();
+    return !state.connected || state.activeDevice !== before.target || state.playback?.at !== before.at;
+  };
+  if (!updated()) {
+    await new Promise<void>((resolve, reject) => {
+      const unsubscribe = useConnect.subscribe(() => {
+        if (!updated()) return;
+        window.clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      });
+      const timer = window.setTimeout(() => {
+        unsubscribe();
+        if (awaitingPlayback === before) awaitingPlayback = null;
+        reject(new Error("No playback update before transfer"));
+      }, REMOTE_GUARD_MAX_MS);
+    });
+  }
+  if (awaitingPlayback === before) awaitingPlayback = null;
+}
+
 export const connectActions = {
   async transferTo(deviceId?: number): Promise<void> {
+    const source = useConnect.getState().state.activeDevice;
+    if (connectActions.isRemoteControlling()) await settleRemoteControls();
     const { state } = useConnect.getState();
-    let localPlayback: ConnectPlayback | undefined;
-    if (state.playback === null) {
-      const p = usePlayer.getState();
-      const cur = p.queue[p.index];
-      if (cur && !isLocalTrack(cur.id)) {
-        localPlayback = buildPlayback();
-      }
+    if (!state.connected || state.activeDevice !== source || inRoom()) throw new Error("Connect unavailable");
+    const p = usePlayer.getState();
+    const cur = p.queue[p.index];
+    const local = isActiveDevice() || state.activeDevice === null;
+    const snapshot = local && cur && !isLocalTrack(cur.id) ? buildPlayback() : undefined;
+    if (snapshot && (isActiveDevice() || pendingClaim)) {
+      // The server only uses the transfer payload when it has no snapshot yet.
+      // Flush the local pause, skip or queue edit before it moves the existing one.
+      window.clearTimeout(pushTimer);
+      pendingClaim = false;
+      await call("connect:push", snapshot, false);
     }
-    await call("connect:transfer", deviceId, localPlayback);
+    await call("connect:transfer", deviceId, state.playback ? undefined : snapshot);
   },
-  async command(cmd: ConnectCommand, targetDevice?: number): Promise<void> {
-    await call("connect:command", cmd, targetDevice);
+  async command(cmd: ConnectCommand, targetDevice?: number, debounce = false): Promise<void> {
+    const request = sendCommand(cmd, targetDevice, debounce);
+    sending.add(request);
+    try {
+      await request;
+    } finally {
+      sending.delete(request);
+    }
   },
   isRemoteControlling(): boolean {
     const { state } = useConnect.getState();
@@ -246,7 +318,11 @@ function applyCommand(cmd: ConnectCommand) {
 
 function handleIncomingConnectState(next: ConnectState) {
   const prev = useConnect.getState().state;
-  useConnect.setState({ state: next });
+  if (!next.connected || next.activeDevice !== prev.activeDevice || next.selfId !== prev.selfId) {
+    for (const cancel of delayed.values()) cancel();
+    awaitingPlayback = null;
+  }
+  useConnect.setState({ state: next, receivedAt: performance.now() });
   const transitionedConnected = next.connected && !prev.connected;
   const becameUnclaimed = next.connected && next.activeDevice === null && (prev.activeDevice !== null || !prev.connected);
   if ((transitionedConnected || becameUnclaimed) && !inRoom() && !applyingRemote && !remotePendingTransfer) {
@@ -275,7 +351,9 @@ export function initConnectStore(): void {
   on("connect:command", applyCommand);
 
   void call("connect:state")
-    .then(handleIncomingConnectState)
+    .then((state) => {
+      if (useConnect.getState().state === EMPTY_STATE) handleIncomingConnectState(state);
+    })
     .catch(() => undefined);
 
   usePlayer.subscribe((p) => {

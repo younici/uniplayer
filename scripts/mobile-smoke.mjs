@@ -20,19 +20,36 @@ function mockNative({ language, insets }) {
     "room:state": { room: null, me: null, connected: false },
     "data:likedIds": [], "lyricsSync:status": { state: "missing" },
     "connect:state": { connected: false, selfId: null, activeDevice: null, devices: [], playback: null, now: 0 },
-    "social:status": { profile: null },
+    "social:status": { available: true, profile: null },
+    "offline:covers": {},
     "offline:list": { playlists: [], trackIds: [], activeTrackIds: [], trackCount: 0, totalBytes: 0 },
     "data:playlists": pages, "data:likes": pages, "data:search": pages, "data:suggest": [],
     "data:tracks": [], "local:list": [], "local:likes": [], "lyrics:get": null,
   };
   let id = 0;
+  const callbacks = new Map();
+  const listeners = new Map();
+  window.__mock = { responses, fail: new Set(), emit(event, payload) {
+    for (const [handler, name] of listeners) {
+      if (event === name) callbacks.get(handler)?.({ payload });
+    }
+  } };
   window.__TAURI_INTERNALS__ = {
-    transformCallback: () => ++id,
-    unregisterCallback() {},
-    async invoke(cmd, { channel, args } = {}) {
-      if (cmd === "plugin:event|listen") return ++id;
+    convertFileSrc: (path) => "http://asset.localhost/" + encodeURIComponent(path),
+    transformCallback(cb) {
+      callbacks.set(++id, cb);
+      return id;
+    },
+    unregisterCallback(handler) { callbacks.delete(handler); },
+    async invoke(cmd, { channel, args, event, handler, eventId } = {}) {
+      if (cmd === "plugin:event|listen") {
+        listeners.set(handler, event);
+        return handler;
+      }
+      if (cmd === "plugin:event|unlisten") listeners.delete(eventId);
       if (cmd !== "sky_invoke") return;
       window.__calls.push({ channel, args });
+      if (window.__mock.fail.has(channel)) throw new Error("Test offline");
       if (channel === "log:write") console.warn(...args);
       if (channel in responses) return responses[channel];
       return null;
@@ -377,8 +394,221 @@ async function runStackedBack(browser) {
   }
 }
 
+// The hub transfers its last confirmed snapshot. A seek or pause must reach it first.
+async function connectHandoff(page, shot) {
+  await page.evaluate(() => {
+    window.__sc.useUi.getState().closeFull();
+    const { responses, emit } = window.__mock;
+    const item = window.__sc.usePlayer.getState().queue[0];
+    const track = { ...item, id: 201, title: "Remote track" };
+    const now = Date.now();
+    responses["connect:state"] = {
+      connected: true, selfId: 2, activeDevice: 1, now,
+      devices: [
+        { id: 1, name: "Laptop", platform: "mac", online: true, lastSeen: now },
+        { id: 2, name: "Phone", platform: "android", online: true, lastSeen: now },
+      ],
+      playback: { track, queue: [item, track], index: 1, position: 5, playing: true, at: now,
+        volume: 0.7, muted: false, repeat: "all", shuffle: false },
+    };
+    emit("sky_event", { channel: "connect:state", payload: responses["connect:state"] });
+  });
+  await page.locator(".m-mini-title").filter({ hasText: "Remote track" }).waitFor();
+  await page.locator(".m-mini-actions button").first().tap();
+  const devices = page.locator("[role=dialog]").last();
+  await devices.getByText("Перенести сюди").waitFor();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".connect-sheet")).opacity === "1");
+  await shot("connect");
+  for (const [width, height] of [[320, 568], [568, 320]]) {
+    await page.setViewportSize({ width, height });
+    await devices.locator(".connect-devices button").last().scrollIntoViewIfNeeded();
+    assert(await devices.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 &&
+      [...el.querySelectorAll("button, input[type=range]")].every((button) => {
+        const box = button.getBoundingClientRect();
+        return box.width >= 43.5 && box.height >= 43.5;
+      })), "The Connect controls must fit the screen and be tappable");
+  }
+  await page.setViewportSize({ width: 393, height: 829 });
+  const seek = devices.locator("input[type=range]").first();
+  await seek.fill("18");
+  await seek.fill("35");
+  await devices.getByText("Перенести сюди").tap();
+  await page.waitForFunction(() => window.__calls.some((c) => c.channel === "connect:command"));
+  const controls = await page.evaluate(() => window.__calls.filter((c) => c.channel === "connect:command" || c.channel === "connect:transfer"));
+  assert.deepEqual(controls, [{ channel: "connect:command", args: [{ op: "seek", position: 35 }, 1] }]);
+  await page.evaluate(() => {
+    const { responses, emit } = window.__mock;
+    const old = responses["connect:state"];
+    const playback = { ...old.playback, position: 35, at: old.now + 500 };
+    responses["connect:state"] = { ...old, playback, now: playback.at };
+    emit("sky_event", { channel: "connect:state", payload: responses["connect:state"] });
+  });
+  await page.waitForFunction(() => window.__calls.some((c) => c.channel === "connect:transfer" && c.args[0] === 2));
+  await page.evaluate(() => {
+    const { responses, emit } = window.__mock;
+    const state = responses["connect:state"];
+    emit("sky_event", { channel: "connect:command", payload: { op: "transfer", playback: state.playback, fromDevice: 1 } });
+    emit("sky_event", { channel: "connect:state", payload: { ...state, activeDevice: 2 } });
+  });
+  await page.waitForFunction(() => window.__calls.some((c) =>
+    c.channel === "audio:command" && c.args[0]?.load?.meta.id === 201 && c.args[0].load.startAtSec === 35 && c.args[0].load.autoplay));
+  await page.evaluate(() => window.__mock.emit("audio:event", "playing"));
+  await page.waitForFunction(() => window.__calls.some((c) => c.channel === "connect:push" && c.args[0].track.id === 201));
+  await page.evaluate(() => window.__sc.player.pause());
+  await devices.getByText("Laptop", { exact: true }).tap();
+  await page.waitForFunction(() => window.__calls.some((c) => c.channel === "connect:transfer" && c.args[0] === 1));
+  const last = await page.evaluate(() => window.__calls.filter((c) => c.channel === "connect:push" || c.channel === "connect:transfer").slice(-2));
+  assert.equal(last[0].channel, "connect:push");
+  assert.equal(last[0].args[0].playing, false);
+  assert.deepEqual(last[0].args[0].queue.map((t) => t.id), [100, 201]);
+  assert.equal(last[1].channel, "connect:transfer");
+}
+
+// Exercise the Android reports with a real renderer, an isolated bridge and local image bytes.
+async function androidRegressions(browser) {
+  const page = await browser.newPage({
+    viewport: { width: 393, height: 829 }, isMobile: true, hasTouch: true, reducedMotion: "reduce",
+    userAgent: "Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 Chrome/138.0 Mobile Safari/537.36",
+    locale: "uk", serviceWorkers: "block",
+  });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.setDefaultTimeout(4900);
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === "http://asset.localhost") return route.fulfill({ path: resolve("build/icon.png") });
+    if (url.origin !== origin || !/^\/(?:assets\/[\w.-]+)?$/.test(url.pathname)) return route.abort();
+    await route.fulfill({ path: resolve(root, url.pathname === "/" ? "index.html" : url.pathname.slice(1)) });
+  });
+  await page.addInitScript(mockNative, { language: "uk", insets: [32, 0, 22, 0] });
+  const shot = async (name) => {
+    if (screenshots) await page.screenshot({ path: resolve(screenshots, "android-" + name + ".png") });
+  };
+  try {
+    await page.goto(origin + "/?sc-debug");
+    await page.locator(".m-tabs").waitFor();
+    await page.locator(".m-tab").nth(3).tap();
+    const form = page.locator(".m-main form[data-keys-own]").first();
+    await form.waitFor();
+    for (const width of [393, 320]) {
+      await page.setViewportSize({ width, height: width === 393 ? 829 : 460 });
+      await form.locator("input").first().scrollIntoViewIfNeeded();
+      await shot("join-" + width);
+      assert(await form.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth));
+    }
+    await page.setViewportSize({ width: 393, height: 829 });
+    await page.evaluate(() => {
+      const { responses, fail } = window.__mock;
+      const { useSocial, useNav } = window.__sc;
+      useNav.getState().open("home", { name: "home" });
+      useSocial.setState({ status: null, refreshFailed: true });
+      fail.add("social:status");
+      fail.add("social:chat");
+      responses["social:status"] = { available: true, profile: { name: "Test", code: "SKY-TEST1", shareNow: false } };
+      responses["social:friends"] = { incoming: [], outgoing: [], friends: [{ code: "SKY-TEST2", name: "Studio example", since: 10, now: null }] };
+    });
+    await page.locator(".m-tab").nth(3).tap();
+    const retry = page.locator(".m-main [role=status] button");
+    await retry.waitFor();
+    assert.equal(await form.count(), 0);
+    await page.evaluate(() => window.__mock.fail.delete("social:status"));
+    await retry.tap();
+    await page.getByText("Studio example", { exact: true }).tap();
+    await retry.waitFor();
+    await page.evaluate(() => {
+      window.__mock.fail.delete("social:chat");
+      window.__mock.responses["social:chat"] = [1, 2].map((id) => ({
+        id, mine: false, state: "", sent: 1000, seen: true,
+        track: { id, title: "Example track " + id, artist: "Studio", durationMs: 84000, artworkUrl: null, permalinkUrl: "" },
+      }));
+    });
+    await retry.tap();
+    await page.getByText("Example track 2", { exact: true }).waitFor();
+    await shot("chat");
+    assert.equal(await page.locator(".m-back:visible").count(), 0);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await shot("chat-320");
+    assert(await page.locator(".inbox-chat header").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await page.setViewportSize({ width: 393, height: 829 });
+    await page.evaluate(() => history.back());
+    await page.waitForFunction(() => window.__sc.useSocial.getState().open === null);
+
+    // The first profile check can succeed before account sync restores the messenger.
+    // Leave Inbox open throughout and deliver a late anonymous response after sign-in.
+    await page.evaluate(() => {
+      const { responses, emit } = window.__mock;
+      window.__sc.useSocial.getState().setStatus({ available: true, profile: null });
+      const profile = responses["social:status"];
+      responses["social:status"] = new Promise((resolve) => {
+        window.__mock.finishOldCheck = () => resolve({ available: true, profile: null });
+      });
+      emit("sky_event", { channel: "sync:status", payload: { state: "idle", mode: "account", signedOut: false } });
+      responses["social:status"] = profile;
+    });
+    await form.waitFor();
+    await page.evaluate(() => {
+      const { emit, responses } = window.__mock;
+      emit("sky_event", { channel: "social:status", payload: responses["social:status"] });
+    });
+    const friend = page.getByText("Studio example", { exact: true });
+    await friend.waitFor();
+    await page.evaluate(() => window.__mock.finishOldCheck());
+    await friend.tap();
+    await page.getByText("Example track 2", { exact: true }).waitFor();
+    await page.evaluate(() => history.back());
+    await page.waitForFunction(() => window.__sc.useSocial.getState().open === null);
+
+    // Manual sync alone should also recover an Inbox that missed the restoration event.
+    await page.evaluate(() => window.__sc.useSocial.getState().setStatus({ available: true, profile: null }));
+    await form.waitFor();
+    await page.evaluate(() => window.__mock.emit("sky_event", {
+      channel: "sync:status", payload: { state: "idle", mode: "account", signedOut: false },
+    }));
+    await friend.waitFor();
+    assert.equal(await page.evaluate(() => window.__calls.some((c) => c.channel === "social:join")), false);
+
+    await page.evaluate(() => {
+      const { responses, emit } = window.__mock;
+      const artworkUrl = "https://i1.sndcdn.com/test-large.jpg";
+      responses["offline:covers"] = { [artworkUrl]: "/offline/covers/100.jpg" };
+      emit("sky_event", { channel: "offline:changed", payload: { playlists: [], trackIds: [100], activeTrackIds: [], trackCount: 1, totalBytes: 80 } });
+      responses["data:stream"] = { url: "file:///fixture", protocol: "progressive", snipped: false };
+      responses["audio:position"] = { mediaId: "100", positionSec: 23, durationSec: 84, playing: true, ended: false, buffering: false };
+      window.__sc.useSettings.getState().setPref("autopilot", false);
+      window.__sc.player.playFrom([{ id: 100, title: "Offline track", artist: "Studio", user: { id: 7 }, durationMs: 84000,
+        artworkUrl, waveformUrl: null, permalinkUrl: "", playability: "ok" }], 0, { kind: "static" });
+    });
+    await page.locator(".m-mini-main:enabled").tap();
+    await page.waitForFunction(() => document.querySelector(".np-cover img")?.naturalWidth > 0);
+    assert.match(await page.locator(".np-cover img").getAttribute("src"), /^http:\/\/asset\.localhost\//);
+    await page.waitForFunction(() => Number(document.querySelector(".m-stage [role=slider]")?.getAttribute("aria-valuenow")) === 23);
+    await shot("progress");
+    await page.evaluate(() => {
+      window.__mock.responses["audio:position"].mediaId = "999";
+      window.__mock.responses["audio:position"].positionSec = 5;
+      window.__mock.emit("audio:event", { time: { positionSec: 42 } });
+    });
+    await page.waitForFunction(() => document.querySelector(".m-stage [role=slider]")?.getAttribute("aria-valuenow") === "42");
+    await page.waitForFunction(() => window.__calls.filter((c) => c.channel === "audio:position").length >= 2);
+    assert.equal(await page.locator(".m-stage [role=slider]").getAttribute("aria-valuenow"), "42");
+    await page.evaluate(() => window.__sc.player.pause());
+    const polls = () => page.evaluate(() => window.__calls.filter((c) => c.channel === "audio:position").length);
+    const pausedCount = await polls();
+    await page.waitForTimeout(1250);
+    assert.equal(await polls(), pausedCount, "No Media3 polling while paused");
+    await page.locator(".m-np-tab").nth(2).tap();
+    await page.waitForFunction(() => document.querySelector(".m-current img")?.naturalWidth > 0);
+    await connectHandoff(page, shot);
+    assert.deepEqual(errors, []);
+    console.log("OK Android covers, playback clock, chat recovery and Connect handoff");
+  } finally {
+    await page.close();
+  }
+}
+
 const browser = await chromium.launch();
 try {
+  await androidRegressions(browser);
   await run(browser, 320, 568, "ru", [28, 0, 36, 0]);
   await run(browser, 320, 568, "uk", [28, 0, 36, 0]);
   await run(browser, 568, 320, "ru", [0, 20, 20, 44]);

@@ -189,9 +189,10 @@ impl RoomManager {
     }
 
     async fn connect(&self, id: String) {
-        let generation = self.cancel_tx.borrow().wrapping_add(1);
-        let _ = self.cancel_tx.send(generation);
         let mut ctrl = self.control.lock().await;
+        // The first room has no receiver yet, so its generation must survive until subscribe.
+        let generation = self.cancel_tx.borrow().wrapping_add(1);
+        self.cancel_tx.send_replace(generation);
         if let Some(prev) = ctrl.stream_task.take() {
             prev.abort();
         }

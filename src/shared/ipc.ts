@@ -558,6 +558,8 @@ export interface InvokeMap {
   /** offline playlist downloading and local track cache */
   "offline:list": () => OfflineOverview;
   "offline:tracks": () => Track[];
+  /** Original cover URL to downloaded file. Null means the image still needs a network pass. */
+  "offline:covers": (repair?: boolean) => Record<string, string | null>;
   "offline:downloadPlaylist": (playlistId: string) => OfflineOverview;
   "offline:cancelPlaylist": (playlistId: string) => OfflineOverview;
   "offline:removePlaylist": (playlistId: string) => OfflineOverview;
@@ -576,6 +578,7 @@ export interface EventMap {
   "hotkeys:failed": HotkeyAction[];
   "update:status": UpdateStatus;
   /** the messenger: new tracks, unread counts, friends — after every poll that brought something */
+  "social:status": SocialStatus;
   "social:update": SocialUpdate;
   "sync:status": SyncStatus;
   /** likes, playlists or lyrics came from other devices: lists to read again */
@@ -764,12 +767,13 @@ export const INVOKE_CHANNELS = [
   "connect:transfer",
   "offline:list",
   "offline:tracks",
+  "offline:covers",
   "offline:downloadPlaylist",
   "offline:cancelPlaylist",
   "offline:removePlaylist",
   "offline:clearAll",
 ] as const satisfies readonly InvokeChannel[];
-export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed", "history:changed", "connect:state", "connect:command", "offline:changed"] as const satisfies readonly (keyof EventMap)[];
+export const EVENT_CHANNELS = ["win:activity", "win:maximized", "auth:changed", "auth:browserRefused", "player:command", "hotkeys:failed", "update:status", "social:status", "social:update", "social:open", "social:friendLink", "lyricsSync:status", "room:state", "sync:status", "sync:changed", "history:changed", "connect:state", "connect:command", "offline:changed"] as const satisfies readonly (keyof EventMap)[];
 
 type MissingInvoke = Exclude<InvokeChannel, (typeof INVOKE_CHANNELS)[number]>;
 type MissingEvent = Exclude<keyof EventMap, (typeof EVENT_CHANNELS)[number]>;

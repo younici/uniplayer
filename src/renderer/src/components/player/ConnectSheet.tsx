@@ -13,8 +13,8 @@ import Modal from "../ui/Modal";
 /** Human-readable OS label for a device's platform badge. */
 function formatPlatform(platform: string): string {
   const p = platform.toLowerCase();
-  if (p.includes("win")) return "Windows";
   if (p.includes("darwin") || p.includes("mac")) return "macOS";
+  if (p.includes("win")) return "Windows";
   if (p.includes("android")) return "Android";
   if (p.includes("ios")) return "iOS";
   if (p.includes("linux")) return "Linux";
@@ -41,7 +41,7 @@ export default function ConnectSheet() {
   const remotePlayback = remoteActive ? state.playback : null;
   const remoteTrack = remotePlayback?.track ?? null;
   const remoteDurationS = remoteTrack ? remoteTrack.durationMs / 1000 : 0;
-  const liveRemotePos = useRemotePosition(remotePlayback, state.now, remoteDurationS);
+  const liveRemotePos = useRemotePosition(open ? remotePlayback : null, state.now, remoteDurationS);
   const sliders = useRemoteSliders(
     remoteActive,
     state.activeDevice ?? undefined,
@@ -95,7 +95,7 @@ export default function ConnectSheet() {
   };
 
   return (
-    <Modal open={open} onClose={close} label={t.connectDevices} className="flex w-[25rem] max-w-[92vw] flex-col py-2">
+    <Modal open={open} onClose={close} label={t.connectDevices} className="connect-sheet flex w-[25rem] max-w-[92vw] flex-col py-2">
       <div className="flex items-center justify-between px-4 pb-2 pt-1">
         <div className="flex items-center gap-2 font-type text-xs uppercase tracking-wider text-muted">
           <Icon name="device" size={14} className={remoteActive ? "text-[var(--accent)]" : ""} />
@@ -133,7 +133,7 @@ export default function ConnectSheet() {
                 <span className={`inline-block h-2 w-2 rounded-full bg-[var(--accent)] ${remotePlayback?.playing ? "animate-pulse" : "opacity-60"}`} aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate">{t.connectPlayingOn(remoteDevice.name)}</span>
               </div>
-              <div className="flex items-center gap-2.5">
+              <div className="connect-track flex items-center gap-2.5">
                 <div className="h-10 w-10 shrink-0 overflow-hidden rounded-sm bg-[var(--paper)]">
                   {remoteTrack?.artworkUrl && <img src={artwork(remoteTrack.artworkUrl, "t300x300") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
                 </div>
@@ -141,7 +141,7 @@ export default function ConnectSheet() {
                   <div className="truncate text-sm font-semibold text-text">{remoteTrack ? remoteTrack.title : t.nothingPlaying}</div>
                   {remoteTrack && <div className="truncate text-xs text-muted">{remoteTrack.artist}</div>}
                 </div>
-                <div className="flex shrink-0 items-center gap-0.5">
+                <div className="connect-controls flex shrink-0 items-center gap-0.5">
                   <button
                     type="button"
                     onClick={() => sendCommand({ op: "prev" })}
@@ -225,7 +225,7 @@ export default function ConnectSheet() {
             </div>
           )}
 
-          <div className="max-h-[44vh] overflow-y-auto px-1.5 pb-1">
+          <div className="connect-devices max-h-[44vh] overflow-y-auto px-1.5 pb-1">
             {onlineDevices.map((d) => {
               const isSelf = d.id === state.selfId;
               const isActive = d.id === state.activeDevice;

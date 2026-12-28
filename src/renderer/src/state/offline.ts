@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import type { OfflineOverview, OfflinePlaylistStatus } from "@shared/types";
-import { call, on } from "@/lib/sky";
+import { artwork, setOfflineArtwork, type OfflineOverview, type OfflinePlaylistStatus } from "@shared/types";
+import { call, localAssetUrl, on } from "@/lib/sky";
 import { applyOverview } from "./offline-helpers";
 
 export { applyOverview, filterPlaylists, formatBytes, mergePlaylistsWithOffline, progressRatio } from "./offline-helpers";
@@ -50,11 +50,61 @@ export const useOffline = create<OfflineStore>((set) => {
 });
 
 let initialized = false;
+let coverRevision = 0;
+let repairing = false;
+
+async function refreshCovers(repair = false): Promise<void> {
+  const revision = ++coverRevision;
+  const covers = await call("offline:covers", repair).catch(() => null);
+  if (!covers || revision !== coverRevision) return;
+  const entries = new Map<string, string>();
+  let missing = false;
+  for (const [original, path] of Object.entries(covers)) {
+    if (!path) {
+      missing = true;
+      continue;
+    }
+    const asset = localAssetUrl(path);
+    if (asset) entries.set(original, asset);
+  }
+  setOfflineArtwork(entries);
+  // Visible rows may have tried to load before the offline index arrived.
+  for (const img of document.querySelectorAll<HTMLImageElement>("img[data-missing-cover]")) {
+    const local = artwork(img.src, "large");
+    if (local && local !== img.src) {
+      delete img.dataset.missingCover;
+      img.src = local;
+    }
+  }
+  if (!repair && missing && navigator.onLine && !repairing) {
+    repairing = true;
+    void refreshCovers(true).finally(() => { repairing = false; });
+  }
+}
+
+// Some covers have only the original 100 px variant in the WebView HTTP cache.
+function retryCover(event: Event) {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement) || !/^https:\/\/[\w.-]+\.sndcdn\.com\//i.test(img.src)) return;
+  const fallback = artwork(img.src, "large");
+  if (fallback && fallback !== img.src) img.src = fallback;
+  else img.dataset.missingCover = "";
+}
 
 /** Hydrates offline download state once on boot and subscribes to live backend updates. */
 export function initOffline() {
   if (initialized) return;
   initialized = true;
+  document.addEventListener("error", retryCover, true);
+  window.addEventListener("online", () => void refreshCovers());
+  useOffline.subscribe((state, previous) => {
+    // Never scan the whole library for each progress tick.
+    if (state.activeTrackIds.size || state.playlists.some((p) => p.status === "downloading" || p.status === "queued")) return;
+    if (!previous.ready || state.trackCount !== previous.trackCount || previous.activeTrackIds.size ||
+        previous.playlists.some((p) => p.status === "downloading" || p.status === "queued")) {
+      void refreshCovers();
+    }
+  });
   on("offline:changed", (overview) => {
     useOffline.setState(applyOverview(overview));
   });

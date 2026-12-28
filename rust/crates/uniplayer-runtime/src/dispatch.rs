@@ -870,6 +870,10 @@ impl UniPlayerRuntime {
         match channel {
             "offline:list" => ok_json(self.offline_downloads.overview()),
             "offline:tracks" => ok_json(self.offline.all_downloaded_tracks()),
+            "offline:covers" => {
+                let repair = opt_arg::<bool>(args, 0)?.unwrap_or(false);
+                ok_json(self.offline_downloads.covers(&self.http, repair).await)
+            }
             "offline:downloadPlaylist" => {
                 let playlist_id: String = arg(args, 0)?;
                 let overview = self

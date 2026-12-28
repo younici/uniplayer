@@ -20,6 +20,8 @@ pub mod channels {
     pub const HOTKEYS_FAILED: &str = "hotkeys:failed";
     /// Auto-updater lifecycle status update.
     pub const UPDATE_STATUS: &str = "update:status";
+    /// Sync restored the messenger identity after the initial profile check.
+    pub const SOCIAL_STATUS: &str = "social:status";
     /// Incremental messenger update from a poll cycle.
     pub const SOCIAL_UPDATE: &str = "social:update";
     /// User clicked a track notification popup to open the inbox at a friend code.
@@ -45,7 +47,7 @@ pub mod channels {
     /// Offline playlist download progress or cache inventory changed.
     pub const OFFLINE_CHANGED: &str = "offline:changed";
 
-    /// Complete list of all 19 event channels emitted by [`crate::UniPlayerRuntime`].
+    /// Complete list of event channels emitted by [`crate::UniPlayerRuntime`].
     pub const ALL: &[&str] = &[
         WIN_ACTIVITY,
         WIN_MAXIMIZED,
@@ -54,6 +56,7 @@ pub mod channels {
         PLAYER_COMMAND,
         HOTKEYS_FAILED,
         UPDATE_STATUS,
+        SOCIAL_STATUS,
         SOCIAL_UPDATE,
         SOCIAL_OPEN,
         SOCIAL_FRIEND_LINK,

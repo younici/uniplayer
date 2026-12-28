@@ -139,10 +139,23 @@ export interface SavedProfile {
   avatarUrl: string | null;
 }
 
-/** SoundCloud artwork in another size: t500x500, t300x300, large (100), t67x67, small (32). */
+const offlineArtwork = new Map<string, string>();
+const coverSize = /-(large|t\d+x\d+|crop|original|small|badge|tiny|mini)\.(jpg|png|webp)/;
+const coverKey = (url: string) => url.replace(coverSize, "-large.$2");
+
+/** Install device-local assets separately so shared tracks always retain their public URLs. */
+export function setOfflineArtwork(entries: Iterable<[string, string]>) {
+  offlineArtwork.clear();
+  for (const [url, asset] of entries) offlineArtwork.set(coverKey(url), asset);
+}
+
+
+/** Prefer a downloaded cover for every requested size, including the queue and mini player. */
 export function artwork(url: string | null, size: "t500x500" | "t300x300" | "large" | "t67x67"): string | null {
   if (!url) return null;
-  return url.replace(/-(large|t\d+x\d+|crop|original|small|badge|tiny|mini)\.(jpg|png|webp)/, `-${size}.$2`);
+  const cached = offlineArtwork.get(coverKey(url));
+  if (cached) return cached;
+  return url.replace(coverSize, `-${size}.$2`);
 }
 
 /** Words of a song from LRCLIB: time-synced lines when there are some, otherwise plain text. */

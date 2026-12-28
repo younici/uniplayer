@@ -14,6 +14,7 @@ import { useUi } from "./ui";
  */
 interface SocialStore {
   status: SocialStatus | null;
+  refreshFailed: boolean;
   friends: Friends | null;
   unread: Record<string, number>;
   now: Record<string, SocialTrack>;
@@ -41,6 +42,7 @@ interface SocialStore {
 
 export const useSocial = create<SocialStore>((set) => ({
   status: null,
+  refreshFailed: false,
   friends: null,
   unread: {},
   now: {},
@@ -51,7 +53,9 @@ export const useSocial = create<SocialStore>((set) => ({
   sendingPlaylist: null,
   invites: [],
   linked: null,
-  setStatus: (status) => set({ status }),
+  setStatus: (status) => set((s) => status.profile?.code === s.status?.profile?.code
+    ? { status, refreshFailed: false }
+    : { status, refreshFailed: false, friends: null, open: null, arrived: [], unread: {}, now: {}, states: {}, invites: [] }),
   setFriends: (friends) => set({ friends }),
   openChat: (open) => set((s) => ({ open, unread: open ? { ...s.unread, [open]: 0 } : s.unread })),
   // a file from this computer stays here: nobody else has it
@@ -97,14 +101,53 @@ export async function saveSharedPlaylist(m: Message) {
   if (!m.mine) void call("social:state", m.id, "saved").catch(() => undefined);
 }
 
-export async function refreshSocial() {
-  const status = await call("social:status");
-  useSocial.getState().setStatus(status);
-  if (status.profile) useSocial.getState().setFriends(await call("social:friends"));
+let refreshing: Promise<void> | null = null;
+
+/** A profile restored during sign-in supersedes even a successful, older anonymous check. */
+export function refreshSocial(restored?: SocialStatus): Promise<void> {
+  if (!restored && refreshing) return refreshing;
+  let expected = useSocial.getState().status;
+  useSocial.setState({ refreshFailed: false });
+  const current = () => refreshing === request && expected === useSocial.getState().status;
+  const request = (restored ? Promise.resolve(restored) : call("social:status")).then(async (status) => {
+    if (!current()) return;
+    useSocial.getState().setStatus(status);
+    expected = status;
+    if (!status.profile) return;
+    const friends = await call("social:friends");
+    if (current()) useSocial.getState().setFriends(friends);
+  }).catch(() => {
+    if (current()) useSocial.setState({ refreshFailed: true });
+  }).finally(() => {
+    if (refreshing === request) refreshing = null;
+  });
+  refreshing = request;
+  return request;
 }
 
+/** Catch up if the WebView missed a profile restoration while it was suspended. */
+export function ensureSocial() {
+  const { status, friends, refreshFailed } = useSocial.getState();
+  if (!status?.profile || !friends || refreshFailed) void refreshSocial();
+}
+
+/** Keep the last known profile while connectivity is interrupted. */
 export function initSocial() {
-  void refreshSocial().catch(() => useSocial.getState().setStatus({ available: true, profile: null }));
+  on("social:status", (status) => {
+    void refreshSocial(status);
+  });
+  on("sync:status", (sync) => {
+    if (sync.state !== "idle" || sync.mode === "none" || sync.signedOut) return;
+    // A check started before sync finished may still resolve with the old profile.
+    if (refreshing) void refreshing.then(ensureSocial);
+    else ensureSocial();
+  });
+  void refreshSocial();
+  const retry = () => {
+    if (!document.hidden) ensureSocial();
+  };
+  window.addEventListener("online", retry);
+  document.addEventListener("visibilitychange", retry);
   on("social:update", (u) => {
     useSocial.setState((s) => ({
       friends: u.friends ?? s.friends,
@@ -112,7 +155,9 @@ export function initSocial() {
       unread: s.open ? { ...u.unread, [s.open]: 0 } : u.unread,
       now: u.now,
       states: { ...s.states, ...u.states },
-      arrived: u.messages.length ? [...s.arrived, ...u.messages].slice(-500) : s.arrived,
+      arrived: u.messages.length
+        ? [...new Map([...s.arrived, ...u.messages].map((m) => [m.id, m])).values()].slice(-500)
+        : s.arrived,
       invites: u.invites ?? [],
     }));
     const open = useSocial.getState().open;

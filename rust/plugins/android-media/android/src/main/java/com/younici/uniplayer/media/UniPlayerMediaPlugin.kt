@@ -591,6 +591,28 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
+    /** Reads the actual Media3 clock after a missed ticker event or a WebView resume. */
+    @Command
+    fun playbackPosition(invoke: Invoke) {
+        mainHandler.post {
+            val active = controller
+            if (active == null || active.mediaItemCount == 0) {
+                invoke.resolve(JSObject())
+                return@post
+            }
+            invoke.resolve(JSObject().apply {
+                put("mediaId", active.currentMediaItem?.mediaId.orEmpty())
+                put("positionSec", active.currentPosition.coerceAtLeast(0L) / 1000.0)
+                put("durationSec", active.duration.coerceAtLeast(0L) / 1000.0)
+                put("playing", active.isPlaying)
+                put("buffering", active.playbackState == Player.STATE_BUFFERING && active.playWhenReady)
+                put("ended", active.playbackState == Player.STATE_ENDED)
+            })
+            // Restart a ticker that stopped while the controller was temporarily unready.
+            if (active.isPlaying) startPositionTicker()
+        }
+    }
+
     @Command
     fun play(invoke: Invoke) {
         runWithController { it.play() }

@@ -423,14 +423,16 @@ impl SocialClient {
 
     /// Returns `true` when a server URL is configured and a social secret is stored.
     pub async fn joined(&self) -> bool {
-        if self.base_url.is_none() {
-            return false;
-        }
-        self.get_secret(SECRET_SOCIAL)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.is_empty())
+        self.profile_configured().await.unwrap_or(false)
+    }
+
+    // A temporary failure to read the device vault must not offer to register a new profile.
+    async fn profile_configured(&self) -> Result<bool, CoreError> {
+        Ok(self.base_url.is_some()
+            && self
+                .get_secret(SECRET_SOCIAL)
+                .await?
+                .is_some_and(|s| !s.is_empty()))
     }
 
     /// Returns the currently cached friend code, or an empty string if unknown.
@@ -658,7 +660,8 @@ impl SocialClient {
                 profile: None,
             });
         }
-        let need_fetch = self.joined().await && self.memory.lock().await.profile.is_none();
+        let need_fetch =
+            self.profile_configured().await? && self.memory.lock().await.profile.is_none();
         if need_fetch {
             match self
                 .api_json::<SocialProfile>(Method::GET, "/v1/me", RequestOpts::default())
@@ -682,7 +685,7 @@ impl SocialClient {
 
     /// Registers a new messenger profile with display name `name` (`social:join`).
     pub async fn join(&self, name: &str) -> Result<SocialStatus, CoreError> {
-        if self.joined().await {
+        if self.profile_configured().await? {
             return self.status().await;
         }
         #[derive(Deserialize)]

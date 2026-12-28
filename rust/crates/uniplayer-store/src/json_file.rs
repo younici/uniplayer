@@ -397,6 +397,12 @@ where
         lock_unpoison(&self.inner.state).data.clone()
     }
 
+    /// Reads a small part of the current document without cloning a potentially large index.
+    /// The callback runs under the document lock and must not re-enter the file.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&lock_unpoison(&self.inner.state).data)
+    }
+
     /// Returns the filesystem path backing this document.
     pub fn path(&self) -> &Path {
         &self.inner.path

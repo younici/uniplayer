@@ -613,7 +613,7 @@ mod tests {
             artist: "Artist".into(),
             user: user.clone(),
             duration_ms: 120_000,
-            artwork_url: None,
+            artwork_url: Some("https://i1.sndcdn.com/fixture-large.jpg".into()),
             waveform_url: None,
             permalink_url: "https://soundcloud.com/artist/cached-track".into(),
             playability: uniplayer_types::Playability::Ok,
@@ -642,6 +642,15 @@ mod tests {
         std::fs::write(rt.offline.tracks_dir().join("4242.mp3"), b"mp3-bytes").unwrap();
         rt.offline
             .record_track_downloaded(4242, "4242.mp3".into(), "audio/mpeg".into(), 9);
+        let original = "https://i1.sndcdn.com/fixture-large.jpg";
+        let missing = unwrap_ipc(rt.invoke("offline:covers", vec![]).await);
+        assert_eq!(missing.get(original), Some(&serde_json::Value::Null));
+        assert!(rt.offline.save_cover(4242, b"\xff\xd8\xff\xe0fixture"));
+        let cached = unwrap_ipc(rt.invoke("offline:covers", vec![]).await);
+        assert_eq!(
+            cached[original],
+            json!(rt.offline.cover_path(4242).unwrap())
+        );
         rt.offline.update_playlist_progress(
             "777",
             uniplayer_types::OfflinePlaylistState::Downloaded,

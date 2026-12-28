@@ -173,6 +173,14 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
         Self { plugin }
     }
 
+    /// Reads the current item and clock from Media3 on its application thread.
+    pub async fn playback_position(&self) -> Result<serde_json::Value, CoreError> {
+        self.plugin
+            .run_mobile_plugin_async("playbackPosition", serde_json::json!({}))
+            .await
+            .map_err(|err| CoreError::Unavailable(format!("Android playback position: {err}")))
+    }
+
     /// Forwards a single [`AudioCommand`] from `uniplayer-core` to the matching `UniPlayerMediaPlugin` method.
     pub fn dispatch_command(&self, command: AudioCommand) -> Result<(), CoreError> {
         let map_err = |err: tauri::plugin::mobile::PluginInvokeError| {

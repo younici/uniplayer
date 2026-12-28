@@ -25,6 +25,7 @@ use crate::runtime::LayeredProvider;
 
 const MAX_OFFLINE_PLAYLIST_TRACKS: usize = 2_000;
 const DOWNLOAD_CONCURRENCY: usize = 3;
+const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 
@@ -90,6 +91,38 @@ impl OfflineDownloadManager {
         self.store.overview(&active_by_playlist, &active_tracks)
     }
 
+    /// Maps original artwork URLs to local files. A repair pass backfills older downloads
+    /// without touching audio or blocking the first paint while the network is unavailable.
+    pub async fn covers(
+        &self,
+        http: &HttpClientFactory,
+        repair: bool,
+    ) -> HashMap<String, Option<PathBuf>> {
+        let mut files = HashMap::new();
+        let mut failures = 0;
+        for track in self.store.all_downloaded_tracks() {
+            let Some(url) = track.artwork_url.as_deref() else {
+                continue;
+            };
+            if !allowed_cover(url) {
+                continue;
+            }
+            let mut path = self.store.cover_path(track.id);
+            if repair && path.is_none() && failures < 3 {
+                if cache_cover(http, &self.store, &track).await {
+                    path = self.store.cover_path(track.id);
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+            }
+            if path.is_some() || !files.contains_key(url) {
+                files.insert(url.to_owned(), path);
+            }
+        }
+        files
+    }
+
     fn emit_overview(&self) {
         let overview = self.overview();
         let _ = self.events_tx.send(RuntimeEvent::from_serializable(
@@ -135,6 +168,7 @@ impl OfflineDownloadManager {
             let mut guard = lock_unpoison(&self.state);
             guard.cancel_flags.remove(&playlist_id);
             guard.active_by_playlist.remove(&playlist_id);
+            drop(guard);
             return Ok(self.overview());
         }
 
@@ -143,7 +177,12 @@ impl OfflineDownloadManager {
         let mut seen_ids = HashSet::new();
         let pending_tracks: Vec<Track> = tracks
             .iter()
-            .filter(|t| !is_local_track(t.id) && !self.store.has_valid_track(t.id))
+            .filter(|t| {
+                !is_local_track(t.id)
+                    && (!self.store.has_valid_track(t.id)
+                        || (t.artwork_url.as_deref().is_some_and(allowed_cover)
+                            && self.store.cover_path(t.id).is_none()))
+            })
             .filter(|t| seen_ids.insert(t.id))
             .cloned()
             .collect();
@@ -280,6 +319,7 @@ async fn run_playlist_download(
     let failed_ids = Arc::new(Mutex::new(HashSet::<u64>::new()));
     let mut join_set = JoinSet::new();
 
+    let tracks = Arc::new(tracks);
     for track in pending_tracks {
         let semaphore = Arc::clone(&semaphore);
         let store = Arc::clone(&store);
@@ -287,7 +327,7 @@ async fn run_playlist_download(
         let state = Arc::clone(&state);
         let ctx = ctx.clone();
         let playlist_id = playlist_id.clone();
-        let tracks = tracks.clone();
+        let tracks = Arc::clone(&tracks);
         let cancel_flag = Arc::clone(&cancel_flag);
         let failed_ids = Arc::clone(&failed_ids);
 
@@ -353,6 +393,10 @@ async fn run_playlist_download(
                 }
             }
 
+            if !cancel_flag.load(Ordering::SeqCst) && store.has_valid_track(track.id) {
+                // Artwork is optional. A CDN error must never turn playable audio into a failed download.
+                cache_cover(&ctx.http, &store, &track).await;
+            }
             if !cancel_flag.load(Ordering::SeqCst) && store.is_playlist_present(&playlist_id) {
                 let failed_snapshot = lock_unpoison(&failed_ids).clone();
                 let (completed, failed) = compute_counts(&tracks, &store, &failed_snapshot);
@@ -389,6 +433,61 @@ async fn run_playlist_download(
         store.update_playlist_progress(&playlist_id, status, completed, failed);
         emit_overview_with(&store, &state, &events_tx);
     }
+}
+
+fn allowed_cover(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url
+                .host_str()
+                .is_some_and(|host| host.ends_with(".sndcdn.com"))
+    })
+}
+
+async fn cover_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    if !allowed_cover(response.url().as_str()) {
+        return None;
+    }
+    read_bounded_bytes(response, MAX_COVER_BYTES).await.ok()
+}
+
+async fn cache_cover(http: &HttpClientFactory, store: &OfflineStore, track: &Track) -> bool {
+    let Some(url) = track
+        .artwork_url
+        .as_deref()
+        .filter(|url| allowed_cover(url))
+    else {
+        return false;
+    };
+    if store.cover_path(track.id).is_some() {
+        return true;
+    }
+    let Ok(client) = http.client() else {
+        return false;
+    };
+    let large = url.replace("-large.", "-t500x500.");
+    if let Some(bytes) = cover_bytes(&client, &large).await {
+        if store.save_cover(track.id, &bytes) {
+            return true;
+        }
+    }
+    if large != url {
+        if let Some(bytes) = cover_bytes(&client, url).await {
+            return store.save_cover(track.id, &bytes);
+        }
+    }
+    false
 }
 
 fn compute_counts(

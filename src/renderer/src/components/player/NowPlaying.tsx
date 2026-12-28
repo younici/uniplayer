@@ -863,7 +863,7 @@ function StudioFull() {
         transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
         className="now-playing m-np absolute inset-0 z-40 flex flex-col overflow-hidden"
       >
-        <div className="pointer-events-none absolute inset-0 bg-[rgba(4,4,7,0.22)]" aria-hidden="true" />
+        <div className={`m-np-shade pointer-events-none absolute inset-0${mobileView === "player" ? "" : " reading"}`} aria-hidden="true" />
         <header className="m-np-top">
           <button
             type="button"
@@ -887,8 +887,9 @@ function StudioFull() {
                   <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[3px] bg-white/10">
                     {track.artworkUrl && <img src={artwork(track.artworkUrl, "large") ?? undefined} alt="" className="h-full w-full object-cover" draggable={false} />}
                   </span>
-                  <span className="truncate">
-                    {t.playingFrom} <b className="truncate">{from}</b>
+                  <span className="min-w-0" title={from}>
+                    <span className="block truncate text-[10px] leading-tight">{t.playingFrom}</span>
+                    <b className="block truncate leading-tight">{from}</b>
                   </span>
                 </div>
               )

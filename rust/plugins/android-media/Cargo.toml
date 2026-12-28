@@ -1,6 +1,6 @@
 [package]
 name = "uniplayer-plugin-android-media"
-version = "4.3.6"
+version = "4.3.7"
 edition = "2024"
 license = "GPL-3.0-only"
 links = "uniplayer-plugin-android-media"

@@ -7,11 +7,12 @@ import Icon from "@/components/ui/Icon";
 import { EmptyState } from "@/components/ui/States";
 import { useT } from "@/i18n";
 import { ask } from "@/state/dialog";
+import { registerBackHandler } from "@/lib/androidBack";
 import { duration } from "@/lib/format";
 import { call } from "@/lib/sky";
 import { usePlayer } from "@/state/player";
 import { useRoom } from "@/state/room";
-import { playShared, playSharedPlaylist, refreshSocial, saveSharedPlaylist, useSocial } from "@/state/social";
+import { ensureSocial, playShared, playSharedPlaylist, refreshSocial, saveSharedPlaylist, useSocial } from "@/state/social";
 import { useUi } from "@/state/ui";
 
 const errText = (e: unknown, fallback: string) => (e instanceof Error && e.message && !/^HTTP \d+$/.test(e.message) ? e.message.charAt(0).toUpperCase() + e.message.slice(1) : fallback);
@@ -27,8 +28,7 @@ function Join() {
     setBusy(true);
     setError("");
     try {
-      useSocial.getState().setStatus(await call("social:join", name.trim()));
-      await refreshSocial();
+      await refreshSocial(await call("social:join", name.trim()));
     } catch (err) {
       setError(errText(err, t.serverOffline));
     } finally {
@@ -36,18 +36,18 @@ function Join() {
     }
   };
   return (
-    <div className="grid h-full place-items-center px-4 sm:px-8">
-      <form onSubmit={submit} className="w-[26rem] max-w-full" data-keys-own>
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-y-auto px-4 py-4 sm:px-8">
+      <form onSubmit={submit} className="m-auto w-full min-w-0 max-w-[26rem] shrink-0 [overflow-wrap:anywhere]" data-keys-own>
         <LinkedFriend onFriends={() => undefined} />
         <div className="mb-4 grid h-12 w-12 place-items-center rounded-full bg-white/[0.06] text-glow">
           <Icon name="send" size={22} />
         </div>
-        <h1 className="display-heading text-3xl text-text">{t.inboxJoinTitle}</h1>
+        <h1 className="display-heading text-[clamp(21px,6.6vw,30px)] leading-tight text-text">{t.inboxJoinTitle}</h1>
         <p className="mt-2 text-sm leading-relaxed text-muted">{t.inboxJoinText}</p>
-        <label className="field sketch sketch-thin paper-fill mt-5 flex rounded-md">
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder={t.yourName} aria-label={t.yourName} className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
+        <label className="field sketch sketch-thin paper-fill mt-5 flex min-w-0 rounded-md">
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder={t.yourName} aria-label={t.yourName} className="min-h-11 min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-text placeholder:text-muted/70" />
         </label>
-        <button type="submit" disabled={busy || !name.trim()} className="marker-fill sketch sketch-thin mt-3 rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-50">
+        <button type="submit" disabled={busy || !name.trim()} className="marker-fill sketch sketch-thin mt-3 min-h-11 rounded-md px-4 py-2 text-sm font-semibold disabled:opacity-50">
           {busy ? t.loadingMore : t.getMyCode}
         </button>
         {error && <p className="mt-3 text-sm text-blood">{error}</p>}
@@ -254,7 +254,7 @@ function PlaylistBubble({ m }: { m: Message & { playlist: NonNullable<Message["p
   };
   return (
     <div className={`flex ${m.mine ? "justify-end" : "justify-start"}`}>
-      <div className={`group flex w-[min(30rem,90%)] items-center gap-3 rounded-lg p-2 pr-3 ${m.mine ? "bg-white/[0.07]" : "bg-white/[0.035]"}`}>
+      <div className={`group flex w-[min(30rem,94%)] min-w-0 items-center gap-2 rounded-lg p-2 md:gap-3 md:pr-3 ${m.mine ? "bg-white/[0.07]" : "bg-white/[0.035]"}`}>
         <button type="button" onClick={() => void playSharedPlaylist(m).catch(() => toast(t.trackGone))} aria-label={t.playAll} className="relative shrink-0">
           <Cover url={m.track.artworkUrl} size={46} />
           <span className="absolute inset-0 grid place-items-center rounded-[5px] bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100">
@@ -269,9 +269,9 @@ function PlaylistBubble({ m }: { m: Message & { playlist: NonNullable<Message["p
           </span>
         </span>
         {!m.mine && (
-          <button type="button" disabled={saved} onClick={() => void save()} className="s-btn shrink-0">
+          <button type="button" disabled={saved} onClick={() => void save()} aria-label={saved ? t.savedShort : t.save} className="s-btn shrink-0 max-md:!h-11 max-md:!w-11 max-md:!px-0">
             {saved ? <Icon name="check" size={13} /> : <Icon name="plus" size={13} />}
-            {saved ? t.savedShort : t.save}
+            <span className="max-md:hidden">{saved ? t.savedShort : t.save}</span>
           </button>
         )}
         <span className="flex flex-col items-end gap-1 font-type text-[0.65rem] text-muted">
@@ -295,7 +295,7 @@ function Bubble({ m, onPlay, playing }: { m: Message; onPlay: () => void; playin
       <button
         type="button"
         onClick={onPlay}
-        className={`group flex w-[min(26rem,85%)] items-center gap-3 rounded-lg p-2 pr-3 text-left transition-colors ${m.mine ? "bg-white/[0.07] hover:bg-white/[0.1]" : "bg-white/[0.035] hover:bg-white/[0.07]"} ${playing ? "ring-1 ring-glow/60" : ""}`}
+        className={`group flex w-[min(26rem,92%)] min-w-0 items-center gap-2 rounded-lg p-2 md:gap-3 md:pr-3 text-left transition-colors ${m.mine ? "bg-white/[0.07] hover:bg-white/[0.1]" : "bg-white/[0.035] hover:bg-white/[0.07]"} ${playing ? "ring-1 ring-glow/60" : ""}`}
       >
         <span className="relative">
           <Cover url={m.track.artworkUrl} size={46} />
@@ -337,6 +337,7 @@ function Chat({ code }: { code: string }) {
   const currentId = usePlayer((s) => s.queue[s.index]?.id ?? null);
   const [messages, setMessages] = useState<Message[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -348,13 +349,14 @@ function Chat({ code }: { code: string }) {
     return () => {
       alive = false;
     };
-  }, [code]);
+  }, [code, attempt]);
 
   // tracks that arrive while the conversation is open join it
   const all = useMemo(() => {
     if (!messages) return null;
-    const have = new Set(messages.map((m) => m.id));
-    return [...messages, ...arrived.filter((m) => m.from === code && !have.has(m.id))].sort((a, b) => a.id - b.id);
+    const merged = new Map(messages.map((m) => [m.id, m]));
+    for (const m of arrived) if (m.from === code && !merged.has(m.id)) merged.set(m.id, m);
+    return [...merged.values()].sort((a, b) => a.id - b.id);
   }, [messages, arrived, code]);
 
   useEffect(() => {
@@ -377,18 +379,18 @@ function Chat({ code }: { code: string }) {
   const fromThem = all?.filter((m) => !m.mine && !m.playlist) ?? [];
 
   return (
-    <section className="panel flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-md">
-      <header className="flex items-center gap-3 border-b border-white/[0.06] px-4 py-3">
+    <section className="inbox-chat panel flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-md">
+      <header className="flex shrink-0 items-center gap-1 border-b border-white/[0.06] p-1 md:gap-3 md:px-4 md:py-3">
         <IconButton
           icon="back"
           size={18}
           label={t.back}
           onClick={() => openChat(null)}
-          className="!h-10 !w-10 shrink-0 text-text md:hidden"
+          className="!h-11 !w-11 shrink-0 text-text md:hidden"
         />
         <Avatar name={friend.name} code={friend.code} size={36} live={!!live} />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold text-text">{friend.name || friend.code}</div>
+          <div className="truncate font-semibold text-text" title={friend.name}>{friend.name || friend.code}</div>
           <div className="flex items-center gap-1.5 truncate text-xs text-muted">
             {live ? (
               <>
@@ -404,16 +406,18 @@ function Chat({ code }: { code: string }) {
           <button
             type="button"
             onClick={() => void playShared(fromThem.map((m) => m.track), 0).catch(() => toast(t.trackGone))}
-            className="sketch sketch-thin flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-text"
+            aria-label={`${t.playAll} (${fromThem.length})`}
+            className="sketch sketch-thin flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-text max-md:min-h-11 md:px-3"
           >
             <Icon name="play" size={14} />
-            {t.playAll} <span className="font-type text-xs text-muted">{fromThem.length}</span>
+            <span className="max-md:hidden">{t.playAll}</span><span className="font-type text-xs text-muted">{fromThem.length}</span>
           </button>
         )}
         <IconButton
           icon="close"
           size={15}
           label={t.removeFriend}
+          className="max-md:!h-11 max-md:!w-11"
           onClick={async () => {
             if (!(await ask(t.removeFriendConfirm(friend.name || friend.code), t.remove, true))) return;
             void call("social:removeFriend", code).then((f) => {
@@ -423,15 +427,21 @@ function Chat({ code }: { code: string }) {
           }}
         />
       </header>
-      <div ref={box} className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-4">
+      <div ref={box} className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-2 md:p-4">
         {invites.map((inv) => (
           <InviteCard key={`${inv.room}:${inv.at}`} inv={inv} />
         ))}
-        {failed && <p className="text-sm text-muted">{t.serverOffline}</p>}
+        {messages === null && !failed && <p className="text-sm text-muted">{t.loadingMore}</p>}
+        {failed && (
+          <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted">
+            <span>{t.serverOffline}</span>
+            <button type="button" onClick={() => { setFailed(false); setAttempt((n) => n + 1); }} className="s-btn">{t.retry}</button>
+          </div>
+        )}
         {all?.length === 0 && <p className="pt-10 text-center text-sm text-muted">{t.chatEmpty}</p>}
         {all?.map((m, i) => (m.playlist ? <PlaylistBubble key={m.id} m={{ ...m, playlist: m.playlist }} /> : <Bubble key={m.id} m={m} playing={currentId === m.track.id} onPlay={() => play(i)} />))}
       </div>
-      <p className="border-t border-white/[0.06] px-4 py-2.5 text-xs text-muted">{t.chatHint}</p>
+      <p className="border-t border-white/[0.06] px-4 py-2.5 text-xs text-muted [@media(max-height:480px)]:hidden">{t.chatHint}</p>
     </section>
   );
 }
@@ -455,21 +465,36 @@ export default function Inbox() {
   const open = useSocial((s) => s.open);
   const friends = useSocial((s) => s.friends);
   const openChat = useSocial((s) => s.openChat);
+  const failed = useSocial((s) => s.refreshFailed);
+  const profileCode = status?.profile?.code;
   const isNarrow = useSyncExternalStore(subscribeNarrow, getNarrow, () => false);
 
   useEffect(() => {
-    void call("social:poll").catch(() => undefined);
+    ensureSocial();
   }, []);
+  useEffect(() => {
+    if (profileCode) void call("social:poll").catch(() => undefined);
+  }, [profileCode]);
   // on desktop, pick the first friend when nothing is open; on phones keep the friends list as the landing view
   useEffect(() => {
     if (!isNarrow && !open && friends?.friends.length) openChat(friends.friends[0]!.code);
   }, [isNarrow, open, friends, openChat]);
 
-  if (!status) return null;
+  const activeCode = open && friends?.friends.some((f) => f.code === open) ? open : null;
+  useEffect(() => {
+    if (isNarrow && activeCode) return registerBackHandler(10, () => openChat(null));
+  }, [activeCode, isNarrow, openChat]);
+
+  if (!status || (status.profile ? !friends : failed)) {
+    return (
+      <div role="status" className="flex h-full flex-col items-center justify-center gap-3 p-5 text-center text-sm text-muted">
+        {failed ? t.serverOffline : t.loadingMore}
+        {failed && <button type="button" className="s-btn min-h-11" onClick={() => void refreshSocial()}>{t.retry}</button>}
+      </div>
+    );
+  }
   if (!status.available) return <EmptyState caption={t.inboxUnavailable} />;
   if (!status.profile) return <Join />;
-
-  const activeCode = open && friends?.friends.some((f) => f.code === open) ? open : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 px-3 pb-3 pt-3 md:flex-row">
