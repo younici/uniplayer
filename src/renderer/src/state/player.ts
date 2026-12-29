@@ -417,7 +417,10 @@ let onStopAtEnd: (() => void) | null = null;
 export function stopAfterTrack(on: boolean, done?: () => void) {
   stopAtEnd = on;
   onStopAtEnd = on ? (done ?? null) : null;
-  if (on) cancelRetryAndSettle();
+  if (on) {
+    cancelRetryAndSettle();
+    engine.clearPrefetch();
+  }
 }
 
 /**
@@ -429,6 +432,7 @@ let holds = 0;
 export function holdTrack(): () => void {
   holds++;
   cancelRetryAndSettle();
+  engine.clearPrefetch();
   let released = false;
   return () => {
     if (!released) holds = Math.max(0, holds - 1);

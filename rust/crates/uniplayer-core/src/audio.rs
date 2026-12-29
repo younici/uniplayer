@@ -89,11 +89,15 @@ pub enum AudioCommand {
         device_id: Option<String>,
     },
     /// Hints the backend to warm up or buffer the upcoming stream ahead of a transition.
+    /// An empty `url` clears any previously queued upcoming item.
     Prefetch {
-        /// Stream URL for the upcoming track.
+        /// Stream URL for the upcoming track, or empty string to clear the prefetched item.
         url: String,
         /// Delivery protocol (`hls` or `progressive`).
         protocol: StreamProtocol,
+        /// Optional metadata used by native mobile queues (Media3) for gapless background transitions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<AudioTrackMeta>,
     },
     /// Updates system media session metadata for the currently loaded track without reloading audio.
     UpdateMetadata(AudioTrackMeta),

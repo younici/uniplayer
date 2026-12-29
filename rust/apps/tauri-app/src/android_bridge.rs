@@ -129,6 +129,15 @@ struct EqArgs {
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct PrefetchArgs<'a> {
+    url: &'a str,
+    protocol: StreamProtocol,
+    meta: Option<&'a AudioTrackMeta>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateMetadataArgs<'a> {
     meta: &'a AudioTrackMeta,
 }
@@ -264,10 +273,24 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                 )
                 .map(|_| ())
                 .map_err(map_err),
-            // Crossfade, device routing, and prefetch are desktop DSP features not handled by Media3.
-            AudioCommand::SetCrossfade { .. }
-            | AudioCommand::SetOutputDevice { .. }
-            | AudioCommand::Prefetch { .. } => Ok(()),
+            AudioCommand::Prefetch {
+                url,
+                protocol,
+                meta,
+            } => self
+                .plugin
+                .run_mobile_plugin::<serde_json::Value>(
+                    "prefetch",
+                    PrefetchArgs {
+                        url: &url,
+                        protocol,
+                        meta: meta.as_ref(),
+                    },
+                )
+                .map(|_| ())
+                .map_err(map_err),
+            // Crossfade and desktop device routing are desktop DSP features not handled by Media3.
+            AudioCommand::SetCrossfade { .. } | AudioCommand::SetOutputDevice { .. } => Ok(()),
         }
     }
 

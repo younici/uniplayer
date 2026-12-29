@@ -203,5 +203,18 @@ mod tests {
             norm_json,
             r#"{"setNormalization":{"enabled":true,"level":"loud"}}"#
         );
+
+        let clear_prefetch = AudioCommand::Prefetch {
+            url: String::new(),
+            protocol: uniplayer_types::StreamProtocol::Progressive,
+            meta: None,
+        };
+        let clear_json = serde_json::to_string(&clear_prefetch).unwrap();
+        assert_eq!(
+            clear_json,
+            r#"{"prefetch":{"url":"","protocol":"progressive"}}"#
+        );
+        let decoded: AudioCommand = serde_json::from_str(&clear_json).unwrap();
+        assert!(matches!(decoded, AudioCommand::Prefetch { meta: None, .. }));
     }
 }

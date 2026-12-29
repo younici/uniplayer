@@ -2,10 +2,12 @@ package com.younici.uniplayer.media
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.View
@@ -16,6 +18,8 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -51,6 +55,13 @@ class LoadArgs {
     var protocol: String = "progressive"
     var startAtSec: Double = 0.0
     var autoplay: Boolean = true
+    var meta: TrackMetaArg? = null
+}
+
+@InvokeArg
+class PrefetchArgs {
+    var url: String = ""
+    var protocol: String = "progressive"
     var meta: TrackMetaArg? = null
 }
 
@@ -135,6 +146,19 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private var layoutChangeListener: View.OnLayoutChangeListener? = null
     private var lastWindowInsets: WindowInsetsCompat? = null
     private val safeAreaReapplyRunnables = mutableListOf<Runnable>()
+    @Volatile
+    private var isActivityPaused: Boolean = false
+    private var activityLifecycleObserver: DefaultLifecycleObserver? = null
+    private var transitionWakeLock: PowerManager.WakeLock? = null
+
+    private val backgroundWebViewPauseRunnable = Runnable {
+        if (isActivityPaused && !isPlaybackActive()) {
+            hostWebView?.let { webView ->
+                runCatching { webView.onPause() }
+            }
+            releaseTransitionWakeLock()
+        }
+    }
 
     private val encryptedPrefs by lazy {
         val masterKey = MasterKey.Builder(activity)
@@ -164,12 +188,113 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                         put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
                     })
                 }
-                mainHandler.postDelayed(this, POSITION_INTERVAL_MS)
+                val intervalMs = if (isActivityPaused) {
+                    BACKGROUND_POSITION_INTERVAL_MS
+                } else {
+                    POSITION_INTERVAL_MS
+                }
+                mainHandler.postDelayed(this, intervalMs)
+            }
+        }
+    }
+
+    private fun isPlaybackActive(): Boolean {
+        val active = controller ?: return false
+        return active.isPlaying ||
+            active.playWhenReady ||
+            active.playbackState == Player.STATE_BUFFERING
+    }
+
+    private fun ensureWebViewActive() {
+        mainHandler.removeCallbacks(backgroundWebViewPauseRunnable)
+        hostWebView?.let { webView ->
+            runCatching {
+                webView.onResume()
+                webView.resumeTimers()
+            }
+        }
+    }
+
+    private fun scheduleBackgroundWebViewPauseIfIdle() {
+        mainHandler.removeCallbacks(backgroundWebViewPauseRunnable)
+        if (isActivityPaused && !isPlaybackActive()) {
+            mainHandler.postDelayed(backgroundWebViewPauseRunnable, BACKGROUND_PAUSE_GRACE_MS)
+        }
+    }
+
+    private fun acquireTransitionWakeLock() {
+        runCatching {
+            val lock = transitionWakeLock ?: run {
+                val pm = activity.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TRANSITION_WAKELOCK_TAG)?.also {
+                    it.setReferenceCounted(false)
+                    transitionWakeLock = it
+                }
+            }
+            lock?.acquire(TRANSITION_WAKELOCK_MS)
+        }
+    }
+
+    private fun releaseTransitionWakeLock() {
+        runCatching {
+            val lock = transitionWakeLock
+            if (lock != null && lock.isHeld) {
+                lock.release()
+            }
+        }
+    }
+
+    /**
+     * Re-activates the WebView and holds a short partial WakeLock when a background track ends,
+     * auto-advances, errors, or receives a lockscreen/headset remote action so JS queue logic runs
+     * immediately even while the screen is locked.
+     */
+    private fun wakeWebViewForBackgroundEvent() {
+        if (isActivityPaused) {
+            acquireTransitionWakeLock()
+            ensureWebViewActive()
+        }
+    }
+
+    private fun keepWebViewAwakeIfPlaying() {
+        mainHandler.post {
+            if (isActivityPaused && isPlaybackActive()) {
+                ensureWebViewActive()
             }
         }
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || mediaItem == null) {
+                return
+            }
+            val active = controller
+            if (active != null && active.currentMediaItemIndex > 0) {
+                // Drop the finished item so the Media3 playlist stays bounded to [current, next].
+                active.removeMediaItems(0, active.currentMediaItemIndex)
+            }
+            pendingDurationMs = -1L
+            wakeWebViewForBackgroundEvent()
+            val trackId = mediaItem.mediaId.toLongOrNull()
+            if (trackId != null && trackId > 0L) {
+                emitEvent(JSObject().apply {
+                    put("advanced", JSObject().apply { put("trackId", trackId) })
+                })
+            }
+            val durMs = active?.duration ?: -1L
+            if (durMs > 0L) {
+                pendingDurationMs = durMs
+                emitEvent(JSObject().apply {
+                    put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
+                })
+            }
+            if (active?.isPlaying == true) {
+                emitEvent("playing")
+                startPositionTicker()
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
@@ -195,18 +320,26 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     } else if (active?.playWhenReady == false) {
                         stopPositionTicker()
                         emitEvent("paused")
+                        scheduleBackgroundWebViewPauseIfIdle()
                     }
                 }
                 Player.STATE_ENDED -> {
                     stopPositionTicker()
+                    wakeWebViewForBackgroundEvent()
                     emitEvent("ended")
                 }
-                Player.STATE_IDLE -> stopPositionTicker()
+                Player.STATE_IDLE -> {
+                    stopPositionTicker()
+                    scheduleBackgroundWebViewPauseIfIdle()
+                }
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
+                mainHandler.removeCallbacks(backgroundWebViewPauseRunnable)
+                // ExoPlayer's own WAKE_MODE_NETWORK lock now keeps playback alive.
+                releaseTransitionWakeLock()
                 controller?.let { active ->
                     if (active.mediaItemCount > 0) {
                         val posSec = active.currentPosition.coerceAtLeast(0L) / 1000.0
@@ -226,17 +359,24 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     emitEvent("loading")
                 } else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
                     emitEvent("paused")
+                    if (active?.playWhenReady == false) {
+                        scheduleBackgroundWebViewPauseIfIdle()
+                    }
                 }
             }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!playWhenReady) {
+            if (playWhenReady) {
+                mainHandler.removeCallbacks(backgroundWebViewPauseRunnable)
+                if (isActivityPaused) ensureWebViewActive()
+            } else {
                 stopPositionTicker()
                 val state = controller?.playbackState ?: Player.STATE_IDLE
                 if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
                     emitEvent("paused")
                 }
+                scheduleBackgroundWebViewPauseIfIdle()
             }
         }
 
@@ -265,16 +405,53 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         scheduleSafeAreaReapply(webView, 1500L)
         scheduleSafeAreaReapply(webView, 3500L)
 
+        // WryActivity.onPause() calls WebView.onPause(), which freezes JS queue advancement when
+        // the screen locks or another app is opened. Observe the Activity lifecycle directly so we
+        // immediately resume the WebView whenever background playback is active.
+        (activity as? LifecycleOwner)?.let { owner ->
+            val observer = object : DefaultLifecycleObserver {
+                override fun onPause(owner: LifecycleOwner) {
+                    isActivityPaused = true
+                    keepWebViewAwakeIfPlaying()
+                }
+
+                override fun onStop(owner: LifecycleOwner) {
+                    isActivityPaused = true
+                    keepWebViewAwakeIfPlaying()
+                }
+
+                override fun onResume(owner: LifecycleOwner) {
+                    isActivityPaused = false
+                    ensureWebViewActive()
+                    if (controller?.isPlaying == true) {
+                        startPositionTicker()
+                    }
+                }
+            }
+            activityLifecycleObserver = observer
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                owner.lifecycle.addObserver(observer)
+            } else {
+                mainHandler.post { owner.lifecycle.addObserver(observer) }
+            }
+        }
+
         UniPlayerMediaService.remoteActionListener = { action ->
-            emitEvent(JSObject().apply { put("remoteAction", action) })
+            mainHandler.post {
+                wakeWebViewForBackgroundEvent()
+                emitEvent(JSObject().apply { put("remoteAction", action) })
+            }
         }
         UniPlayerMediaService.errorListener = { code, message ->
-            emitEvent(JSObject().apply {
-                put("error", JSObject().apply {
-                    put("code", code)
-                    put("message", message)
+            mainHandler.post {
+                wakeWebViewForBackgroundEvent()
+                emitEvent(JSObject().apply {
+                    put("error", JSObject().apply {
+                        put("code", code)
+                        put("message", message)
+                    })
                 })
-            })
+            }
         }
         UniPlayerMediaService.normalizationScaleListener = { scale ->
             runWithController { active ->
@@ -453,12 +630,38 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun executeLoad(url: String, protocol: String, startAtSec: Double, autoplay: Boolean, meta: TrackMetaArg?) {
         runWithController { active ->
+            if (isActivityPaused && autoplay) {
+                acquireTransitionWakeLock()
+                ensureWebViewActive()
+            }
             pendingDurationMs = -1L
             val item = buildMediaItem(url, protocol, meta)
             active.setMediaItem(item, (startAtSec.coerceAtLeast(0.0) * 1000.0).toLong())
             active.playWhenReady = autoplay
             active.prepare()
             applyVolume(active)
+        }
+    }
+
+    /**
+     * Queues (or clears, when [url] is blank) a single upcoming MediaItem directly in ExoPlayer so
+     * track transitions happen gaplessly inside the foreground MediaSessionService even when the
+     * screen is locked.
+     */
+    private fun executePrefetch(url: String, protocol: String, meta: TrackMetaArg?) {
+        runWithController { active ->
+            val currentIdx = active.currentMediaItemIndex
+            val nextStart = if (currentIdx >= 0) currentIdx + 1 else 0
+            if (active.mediaItemCount > nextStart) {
+                active.removeMediaItems(nextStart, active.mediaItemCount)
+            }
+            if (url.isBlank() || meta == null || meta.id <= 0L || active.mediaItemCount == 0) {
+                return@runWithController
+            }
+            if (active.currentMediaItemIndex > 0) {
+                active.removeMediaItems(0, active.currentMediaItemIndex)
+            }
+            active.addMediaItem(buildMediaItem(url, protocol, meta))
         }
     }
 
@@ -544,6 +747,17 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 UniPlayerMediaService.updateEq(enabled, gains)
             }
+            cmd.has("prefetch") -> {
+                val prefObj = cmd.getJSObject("prefetch")
+                val url = if (prefObj == null || prefObj.isNull("url")) "" else prefObj.optString("url", "")
+                val protocol = if (prefObj == null || prefObj.isNull("protocol")) {
+                    "progressive"
+                } else {
+                    prefObj.optString("protocol", "progressive")
+                }
+                val meta = parseTrackMeta(prefObj?.getJSObject("meta"))
+                executePrefetch(url, protocol, meta)
+            }
             cmd.has("updateMetadata") -> {
                 val meta = parseTrackMeta(cmd.getJSObject("updateMetadata"))
                 runWithController { active ->
@@ -558,9 +772,11 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             cmd.has("pause") -> runWithController { it.pause() }
             cmd.has("stop") -> runWithController { active ->
                 stopPositionTicker()
+                releaseTransitionWakeLock()
                 active.stop()
                 active.clearMediaItems()
                 emitEvent("stopped")
+                scheduleBackgroundWebViewPauseIfIdle()
             }
             else -> {
                 // Accept unit-variant strings ("play", "pause", "stop") passed as JSON values.
@@ -588,6 +804,13 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         executeLoad(args.url, args.protocol, args.startAtSec, args.autoplay, args.meta)
+        invoke.resolve(JSObject().apply { put("ok", true) })
+    }
+
+    @Command
+    fun prefetch(invoke: Invoke) {
+        val args = invoke.parseArgs(PrefetchArgs::class.java)
+        executePrefetch(args.url, args.protocol, args.meta)
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -629,9 +852,11 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun stop(invoke: Invoke) {
         runWithController { active ->
             stopPositionTicker()
+            releaseTransitionWakeLock()
             active.stop()
             active.clearMediaItems()
             emitEvent("stopped")
+            scheduleBackgroundWebViewPauseIfIdle()
         }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
@@ -941,6 +1166,18 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun clearSafeAreaHooks() {
+        mainHandler.removeCallbacks(backgroundWebViewPauseRunnable)
+        val observer = activityLifecycleObserver
+        activityLifecycleObserver = null
+        if (observer != null) {
+            (activity as? LifecycleOwner)?.let { owner ->
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    owner.lifecycle.removeObserver(observer)
+                } else {
+                    mainHandler.post { owner.lifecycle.removeObserver(observer) }
+                }
+            }
+        }
         for (task in safeAreaReapplyRunnables) {
             mainHandler.removeCallbacks(task)
         }
@@ -954,8 +1191,22 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         lastWindowInsets = null
     }
 
+    override fun onPause() {
+        super.onPause()
+        isActivityPaused = true
+        keepWebViewAwakeIfPlaying()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        isActivityPaused = true
+        keepWebViewAwakeIfPlaying()
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityPaused = false
+        ensureWebViewActive()
         hostWebView?.let { webView ->
             ViewCompat.requestApplyInsets(webView)
             applySafeAreaInsets(webView)
@@ -968,6 +1219,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     override fun onDestroy(activity: AppCompatActivity) {
         clearSafeAreaHooks()
         stopPositionTicker()
+        releaseTransitionWakeLock()
         pendingCommands.clear()
         UniPlayerMediaService.remoteActionListener = null
         UniPlayerMediaService.errorListener = null
@@ -982,5 +1234,9 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private const val KEYSTORE_PREFS_NAME = "uniplayer_secure_secrets"
         private const val POSITION_INTERVAL_MS = 250L
+        private const val BACKGROUND_POSITION_INTERVAL_MS = 2_000L
+        private const val BACKGROUND_PAUSE_GRACE_MS = 3_000L
+        private const val TRANSITION_WAKELOCK_MS = 15_000L
+        private const val TRANSITION_WAKELOCK_TAG = "com.younici.uniplayer:track_transition"
     }
 }

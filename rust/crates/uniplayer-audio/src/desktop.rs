@@ -405,8 +405,10 @@ impl Coordinator {
             AudioCommand::SetOutputDevice { device_id } => {
                 let _ = self.device_tx.send(OutputThreadCmd::SetDevice(device_id));
             }
-            AudioCommand::Prefetch { url, protocol } => {
-                if protocol == StreamProtocol::Hls {
+            AudioCommand::Prefetch { url, protocol, .. } => {
+                if url.is_empty() {
+                    self.prefetched = None;
+                } else if protocol == StreamProtocol::Hls {
                     if let Ok(playlist) = fetch_and_parse_hls(&self.http, &url).await {
                         self.prefetched = Some(PrefetchedItem { url, playlist });
                     }

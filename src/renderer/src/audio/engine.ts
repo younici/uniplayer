@@ -402,7 +402,7 @@ type NativeAudioCommand =
   | { setNormalization: { enabled: boolean; level: NormalizeLevel } }
   | { setCrossfade: { seconds: number } }
   | { setOutputDevice: { deviceId: string | null } }
-  | { prefetch: { url: string; protocol: StreamInfo["protocol"] } };
+  | { prefetch: { url: string; protocol: StreamInfo["protocol"]; meta?: NativeTrackMeta } };
 
 type NativeRemoteAction =
   | "playPause"
@@ -485,6 +485,17 @@ let nativePlaying = false;
 let nativeLoadAutoplay = false;
 let nativeOffEvent: (() => void) | null = null;
 let nativePrefetchSentId = 0;
+let nativeEndedForGen = 0;
+
+function nativeTrackMeta(track: Track): NativeTrackMeta {
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    artworkUrl: track.artworkUrl ?? null,
+    durationMs: Math.max(0, Math.round(track.durationMs)),
+  };
+}
 
 function sendNativeCommand(cmd: NativeAudioCommand): Promise<void> {
   return invokeRaw<void>("audio:command", cmd).catch(() => undefined);
@@ -521,7 +532,21 @@ function watchAndroidPosition() {
       const before = lastPositionEvent;
       const snapshot = await invokeRaw<AndroidPosition | null>("audio:position").catch(() => null);
       if (clockEpoch !== epoch || track !== nativeTrack || document.hidden) return;
-      if (snapshot?.mediaId === String(track.id) && before === lastPositionEvent && Number.isFinite(snapshot.positionSec)) {
+      if (snapshot && snapshot.mediaId && snapshot.mediaId !== String(track.id)) {
+        const next = events?.peekNext();
+        if (next && snapshot.mediaId === String(next.track.id)) {
+          handleNativeEvent({ advanced: { trackId: next.track.id } });
+          if (snapshot.durationSec > 0) handleNativeEvent({ duration: { durationSec: snapshot.durationSec } });
+          if (Number.isFinite(snapshot.positionSec)) {
+            nativeTime = Math.max(0, snapshot.positionSec);
+            nativeTimeAt = performance.now();
+            events?.time(nativeTime);
+          }
+          if (snapshot.ended) handleNativeEvent("ended");
+          else if (snapshot.buffering) handleNativeEvent("loading");
+          else if (!snapshot.playing) handleNativeEvent("paused");
+        }
+      } else if (snapshot?.mediaId === String(track.id) && before === lastPositionEvent && Number.isFinite(snapshot.positionSec)) {
         if (snapshot.durationSec > 0 && snapshot.durationSec !== nativeDuration) {
           handleNativeEvent({ duration: { durationSec: snapshot.durationSec } });
         }
@@ -581,6 +606,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         nativePlaying = true;
         nativeTimeAt = performance.now();
         events?.playing();
+        maybeNativePrefetch();
         break;
       case "paused":
         stopPositionCheck();
@@ -597,6 +623,8 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         nativeFftBins.fill(0);
         break;
       case "ended":
+        if (nativeEndedForGen === nativeGen) break;
+        nativeEndedForGen = nativeGen;
         stopPositionCheck();
         nativePlaying = false;
         nativePaused = true;
@@ -636,12 +664,20 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   if ("advanced" in ev) {
     const next = events?.peekNext();
     if (next && next.track.id === ev.advanced.trackId) {
+      nativeGen++;
+      nativeEndedForGen = 0;
       nativeTrack = next.track;
       nativeStreamId = next.streamId;
       nativeTime = 0;
       nativeTimeAt = performance.now();
+      nativeDuration = Number.isFinite(next.track.durationMs) ? next.track.durationMs / 1000 : 0;
+      nativePlaying = true;
+      nativePaused = false;
+      nativeLoadAutoplay = true;
       nativePrefetchSentId = 0;
       events?.advanced(next.track);
+      watchAndroidPosition();
+      maybeNativePrefetch();
     }
     return;
   }
@@ -659,25 +695,41 @@ function ensureNativeListener() {
   nativeOffEvent = onRaw<NativeAudioEvent>("audio:event", handleNativeEvent);
   if (isAndroid()) document.addEventListener("visibilitychange", () => {
     stopPositionCheck();
-    if (!document.hidden && nativeTrack) {
+    if (document.hidden) {
+      // Queue the next track into ExoPlayer before the OS finishes backgrounding the WebView.
+      maybeNativePrefetch(true);
+      return;
+    }
+    if (nativeTrack) {
       lastPositionEvent = 0;
       watchAndroidPosition();
     }
   });
 }
 
-function maybeNativePrefetch() {
+function maybeNativePrefetch(backgroundEager = false) {
   if (nativePaused) return;
   const remaining = nativeDuration - nativeTime;
   if (!Number.isFinite(nativeDuration) || !Number.isFinite(remaining)) return;
-  if (!(nativeDuration > 20 && remaining <= Math.max(15, crossfade + 5) && remaining > crossfade + 1)) return;
+  // On Android while backgrounded/locked, queue the next MediaItem eagerly (up to 10 min ahead,
+  // safely within SoundCloud signed URL lifetimes) so ExoPlayer transitions gaplessly even if the
+  // OS aggressively throttles background WebView timers.
+  const leadSec = isAndroid()
+    ? (backgroundEager || document.hidden ? 600 : Math.max(45, crossfade + 5))
+    : Math.max(15, crossfade + 5);
+  const readyForPrefetch = isAndroid()
+    ? (nativeDuration > 0 && remaining <= leadSec && remaining > 1)
+    : (nativeDuration > 20 && remaining <= leadSec && remaining > crossfade + 1);
+  if (!readyForPrefetch) return;
   const next = events?.peekNext();
   if (!next) return;
   const id = next.streamId;
   if (prefetchingId === id || nativePrefetchSentId === id) return;
+  const meta = isAndroid() ? nativeTrackMeta(next.track) : undefined;
   if (prefetched && prefetched.streamId === id && Date.now() - prefetched.at < PREFETCH_TTL) {
+    if (isAndroid() && prefetched.info.snipped && id === next.track.id && next.track.playability === "ok") return;
     nativePrefetchSentId = id;
-    void sendNativeCommand({ prefetch: { url: prefetched.info.url, protocol: prefetched.info.protocol } });
+    void sendNativeCommand({ prefetch: { url: prefetched.info.url, protocol: prefetched.info.protocol, ...(meta ? { meta } : {}) } });
     return;
   }
   const gen = ++prefetchGen;
@@ -686,8 +738,10 @@ function maybeNativePrefetch() {
     .then((info) => {
       if (gen !== prefetchGen) return;
       prefetched = { streamId: id, info, at: Date.now() };
+      // Let normal ended -> load handle 30 s preview substitution instead of queueing a snippet into ExoPlayer.
+      if (isAndroid() && info.snipped && id === next.track.id && next.track.playability === "ok") return;
       nativePrefetchSentId = id;
-      return sendNativeCommand({ prefetch: { url: info.url, protocol: info.protocol } });
+      return sendNativeCommand({ prefetch: { url: info.url, protocol: info.protocol, ...(meta ? { meta } : {}) } });
     })
     .catch(() => {
       /* prefetching is best-effort; load fetches normally if it fails */
@@ -714,6 +768,10 @@ export function clearPrefetch() {
   prefetched = null;
   prefetchingId = 0;
   prefetchPromise = null;
+  if (isTauri() && isAndroid() && nativePrefetchSentId !== 0) {
+    nativePrefetchSentId = 0;
+    void sendNativeCommand({ prefetch: { url: "", protocol: "progressive" } });
+  }
 }
 
 function consumePrefetched(streamId: number): StreamInfo | null {
@@ -836,6 +894,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
     stopPositionCheck();
     lastPositionEvent = performance.now();
     const gen = ++nativeGen;
+    nativeEndedForGen = 0;
     const targetStreamId = opts.streamId ?? track.id;
     nativeTrack = track;
     nativeStreamId = targetStreamId;
@@ -865,13 +924,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
           protocol: info.protocol,
           startAtSec: opts.startAt ?? 0,
           autoplay: shouldPlay,
-          meta: {
-            id: track.id,
-            title: track.title,
-            artist: track.artist,
-            artworkUrl: track.artworkUrl ?? null,
-            durationMs: Math.max(0, Math.round(track.durationMs)),
-          },
+          meta: nativeTrackMeta(track),
         },
       } satisfies NativeAudioCommand);
       if (gen !== nativeGen) return;
@@ -903,6 +956,7 @@ export function stop() {
   if (isTauri()) {
     stopPositionCheck();
     nativeGen++;
+    nativeEndedForGen = 0;
     nativeTrack = null;
     nativeStreamId = 0;
     nativeTime = 0;
@@ -925,6 +979,9 @@ export function stop() {
 export function play() {
   if (isTauri()) {
     if (!nativeTrack) return;
+    if (isAndroid() && nativePrefetchSentId !== 0 && (!prefetched || Date.now() - prefetched.at >= PREFETCH_TTL)) {
+      clearPrefetch();
+    }
     nativeLoadAutoplay = true;
     watchAndroidPosition();
     void sendNativeCommand("play");
