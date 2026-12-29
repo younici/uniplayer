@@ -663,6 +663,15 @@ impl UniPlayerRuntime {
         read_unpoison(&self.cached_social_secret).clone()
     }
 
+    /// Attaches or detaches a desktop Whisper alignment runner and emits a status update.
+    #[cfg(feature = "desktop-whisper")]
+    pub fn set_whisper_runner(&self, runner: Option<Arc<dyn uniplayer_lyrics::WhisperRunner>>) {
+        self.lyrics_sync.set_runner(runner);
+        if self.host.capabilities().supports_whisper_desktop {
+            self.emit_typed(channels::LYRICS_SYNC_STATUS, &self.lyrics_sync.status());
+        }
+    }
+
     /// Synchronously flushes every `JsonFile` store and schedules SSE shutdown for rooms and
     /// Connect when called inside an active Tokio runtime.
     ///

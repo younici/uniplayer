@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import type { OfflineOverview, OfflinePlaylistStatus, Playlist } from "../../../shared/types.ts";
 import {
@@ -8,6 +9,26 @@ import {
   mergePlaylistsWithOffline,
   progressRatio,
 } from "./offline-helpers.ts";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@shared/types") {
+      return nextResolve("../../../shared/types.ts", context);
+    }
+    if (specifier === "./offline-helpers") {
+      return nextResolve("./offline-helpers.ts", context);
+    }
+    if (specifier === "@/lib/sky") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export const call = async () => null; export const localAssetUrl = (p) => p; export const on = () => () => {};",
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { createCoverSyncController } = await import("./offline.ts");
 
 function makePlaylist(id: string, overrides: Partial<Playlist> = {}): Playlist {
   return {
@@ -122,4 +143,125 @@ test("filterPlaylists filters mine, liked, albums, and downloaded playlists accu
   assert.deepEqual(filterPlaylists(all, "liked", byPlaylistId).map((p) => p.id), ["p2", "p3"]);
   assert.deepEqual(filterPlaylists(all, "albums", byPlaylistId).map((p) => p.id), ["p2"]);
   assert.deepEqual(filterPlaylists(all, "downloaded", byPlaylistId).map((p) => p.id), ["p1"]);
+});
+
+test("createCoverSyncController chains repair when online and resumes pending covers after reconnect", async () => {
+  let online = false;
+  const calls: boolean[] = [];
+  const applied: Array<Record<string, string | null>> = [];
+
+  const controller = createCoverSyncController({
+    isOnline: () => online,
+    fetchCovers: async (repair) => {
+      calls.push(repair);
+      if (!repair) {
+        return {
+          "https://i1.sndcdn.com/a-large.jpg": null,
+          "https://i1.sndcdn.com/b-large.jpg": "/covers/b.jpg",
+        };
+      }
+      return {
+        "https://i1.sndcdn.com/a-large.jpg": "/covers/a.jpg",
+        "https://i1.sndcdn.com/b-large.jpg": "/covers/b.jpg",
+      };
+    },
+    applyCovers: (covers) => {
+      applied.push(covers);
+      return Object.values(covers).some((value) => value === null);
+    },
+  });
+
+  // Boot offline: checks disk once, keeps pendingRepair = true, does not call repair.
+  await controller.sync(false);
+  assert.deepEqual(calls, [false]);
+  assert.equal(controller.hasPendingRepair(), true);
+  assert.equal(applied.length, 1);
+
+  // Calling resumeIfPending while still offline does not trigger a repair pass.
+  await controller.resumeIfPending();
+  assert.deepEqual(calls, [false]);
+
+  // Network returns: resumeIfPending repairs missing covers and clears pending state.
+  online = true;
+  await controller.resumeIfPending();
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(controller.hasPendingRepair(), false);
+  assert.equal(applied[1]?.["https://i1.sndcdn.com/a-large.jpg"], "/covers/a.jpg");
+});
+
+test("createCoverSyncController preserves in-flight repair result when concurrent sync arrives", async () => {
+  const calls: boolean[] = [];
+  const applied: Array<Record<string, string | null>> = [];
+  let releaseRepair!: () => void;
+  const repairGate = new Promise<void>((resolve) => {
+    releaseRepair = resolve;
+  });
+
+  let repairDone = false;
+  const controller = createCoverSyncController({
+    isOnline: () => true,
+    fetchCovers: async (repair) => {
+      calls.push(repair);
+      if (!repair) {
+        return {
+          "https://i1.sndcdn.com/1-large.jpg": repairDone ? "/covers/1.jpg" : null,
+          "https://i1.sndcdn.com/2-large.jpg": "/covers/2.jpg",
+        };
+      }
+      await repairGate;
+      repairDone = true;
+      return {
+        "https://i1.sndcdn.com/1-large.jpg": "/covers/1.jpg",
+        "https://i1.sndcdn.com/2-large.jpg": "/covers/2.jpg",
+      };
+    },
+    applyCovers: (covers) => {
+      applied.push(covers);
+      return Object.values(covers).some((value) => value === null);
+    },
+  });
+
+  const firstSync = controller.sync(false);
+  // Let the initial check finish and enter the in-flight repair pass.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [false, true]);
+
+  // Simulate an offline:changed or online event firing while repair is in flight.
+  const concurrentSync = controller.sync(false);
+  releaseRepair();
+  await Promise.all([firstSync, concurrentSync]);
+
+  // The in-flight repair result was applied (not discarded), followed by the queued check.
+  assert.equal(applied[1]?.["https://i1.sndcdn.com/1-large.jpg"], "/covers/1.jpg");
+  assert.deepEqual(calls, [false, true, false]);
+  assert.equal(controller.hasPendingRepair(), false);
+});
+
+test("createCoverSyncController stops after a partial repair failure and retries on later resume", async () => {
+  const calls: boolean[] = [];
+  let repairAttempt = 0;
+
+  const controller = createCoverSyncController({
+    isOnline: () => true,
+    fetchCovers: async (repair) => {
+      calls.push(repair);
+      if (!repair) {
+        return { "https://i1.sndcdn.com/x-large.jpg": null };
+      }
+      repairAttempt += 1;
+      return {
+        "https://i1.sndcdn.com/x-large.jpg": repairAttempt >= 2 ? "/covers/x.jpg" : null,
+      };
+    },
+    applyCovers: (covers) => Object.values(covers).some((value) => value === null),
+  });
+
+  await controller.sync(false);
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(controller.hasPendingRepair(), true);
+
+  await controller.resumeIfPending();
+  assert.deepEqual(calls, [false, true, true]);
+  assert.equal(controller.hasPendingRepair(), false);
 });

@@ -1,12 +1,11 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { largestMove } from "@shared/fitTiming";
 import type { Lyrics, LyricsHit, SyncRequest, Track } from "@shared/types";
 import { useT } from "@/i18n";
 import { duration } from "@/lib/format";
 import { currentTime } from "@/audio/engine";
-import { syncLyrics, useLyricsSync } from "@/lib/lyricsSync";
+import { applySyncOutcome, buildSyncRequest, syncLyrics, useLyricsSync } from "@/lib/lyricsSync";
 import { call } from "@/lib/sky";
 import { holdTrack, player, useCurrentTrack, usePlayer, usePosition, useStreamTrack } from "@/state/player";
 import { ask } from "@/state/dialog";
@@ -73,12 +72,21 @@ export function SuggestLink({ track, lyrics }: { track: Track; lyrics: Lyrics | 
 
 /** The panel's footer: the source of the words on show. */
 function PanelCredit({ track }: { track: Track }) {
+  const t = useT();
   const q = useShownLyrics(track);
   if (!q.data) return null;
   return (
     <p className="px-4 py-2 font-type text-[0.65rem] text-muted/70">
       <LyricsSource lyrics={q.data} syncing={q.syncing} />
       <SuggestLink track={track} lyrics={q.data} />
+      {q.canRetrySync && (
+        <>
+          {" · "}
+          <button type="button" onClick={q.retrySync} className="underline-offset-2 hover:text-text hover:underline">
+            {t.tryAgain}
+          </button>
+        </>
+      )}
     </p>
   );
 }
@@ -96,17 +104,8 @@ export function useLyrics(track: Track | null) {
   });
 }
 
-/** What Auto-sync is asked for these words in this upload: plain words to place, or a source's lines to check. */
-function syncRequest(l: Lyrics | null | undefined, soundId: number): SyncRequest | null {
-  if (!l) return null;
-  // words timed by hand (one's own, or someone's approved ones) are kept as they are
-  if ((l.source === "own" || l.source === "community") && l.synced?.length) return null;
-  const timed = l.synced?.filter((x) => x.text.trim()) ?? [];
-  const words = timed.length ? timed.map((x) => x.text).join("\n") : l.plain;
-  if (!words) return null;
-  return { trackId: soundId, source: l.source ?? "lrclib", lyricsId: l.id, plain: words, ...(timed.length ? { times: timed.map((x) => x.t) } : {}) };
-}
-const syncKey = (q: SyncRequest | null, model: string | undefined) => ["lyricsSync", model, q?.trackId, q?.source, q?.lyricsId, q?.plain] as const;
+const syncKey = (q: SyncRequest | null, model: string | undefined) =>
+  ["lyricsSync", model, q?.trackId, q?.source, q?.lyricsId, q?.plain, q?.times?.join(",") ?? ""] as const;
 
 /**
  * The words as shown, with Auto-sync on (Settings → Lyrics; lib/lyricsSync), matched against the track that is streamed
@@ -114,30 +113,61 @@ const syncKey = (q: SyncRequest | null, model: string | undefined) => ["lyricsSy
  * another upload (a longer intro) are moved to fit this one when they all run early or late by the same amount.
  */
 export function useShownLyrics(track: Track | null) {
+  const qc = useQueryClient();
   const q = useLyrics(track);
   const sound = useStreamTrack(track);
   const on = useSettings((s) => s.prefs.autoSyncLyrics);
   const ready = useLyricsSync((s) => s.status?.model === "ready");
   const model = useLyricsSync((s) => s.status?.name);
   const l = q.data;
-  const req = on && ready && sound ? syncRequest(l, sound.id) : null;
+  const req = on && ready && sound ? buildSyncRequest(l, sound.id) : null;
+  const qKey = syncKey(req, model);
   const sync = useQuery({
     enabled: !!req,
-    queryKey: syncKey(req, model),
+    queryKey: qKey,
     queryFn: ({ signal }) => syncLyrics(req!, signal),
     staleTime: Infinity,
     retry: false,
   });
-  useSyncNext(on && ready && !!req && !sync.isFetching, model);
-  let data = l;
-  const r = req ? sync.data : null;
-  if (l && r && "lines" in r) data = { ...l, synced: r.lines, aligned: true };
-  // moving lines by under a second is how exactly the sound is measured, not a different upload
-  else if (l?.synced && r && "shift" in r && largestMove(r, (sound?.durationMs ?? 0) / 1000) >= 1) {
-    const at = (t: number) => r.scale * t + r.shift;
-    data = { ...l, fitted: r, synced: l.synced.map((x) => ({ ...x, t: at(x.t), ...(x.words ? { words: x.words.map((w) => ({ ...w, t: at(w.t), end: at(w.end) })) } : {}) })) };
-  }
-  return { ...q, data, syncing: !!req && sync.isFetching };
+
+  const [retrying, setRetrying] = useState(false);
+  const retryCtrl = useRef<AbortController | null>(null);
+  const keySig = qKey.join("|");
+  useEffect(
+    () => () => {
+      retryCtrl.current?.abort();
+      retryCtrl.current = null;
+      setRetrying(false);
+    },
+    [keySig],
+  );
+
+  const retrySync = () => {
+    if (!req || retrying) return;
+    retryCtrl.current?.abort();
+    const ctrl = new AbortController();
+    retryCtrl.current = ctrl;
+    setRetrying(true);
+    void syncLyrics(req, ctrl.signal, { force: true })
+      .then((outcome) => {
+        if (!ctrl.signal.aborted && outcome.state !== "cancelled") {
+          qc.setQueryData(syncKey(req, model), outcome);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (retryCtrl.current === ctrl) {
+          retryCtrl.current = null;
+          setRetrying(false);
+        }
+      });
+  };
+
+  useSyncNext(on && ready && !!req && !sync.isFetching && !retrying, model);
+  const data = applySyncOutcome(l, req ? sync.data : null, sound?.durationMs ?? 0);
+  const manualTimed = !!((l?.source === "own" || l?.source === "community") && l?.synced?.length);
+  const canRetrySync = !!req && !manualTimed && !sync.isFetching && !retrying && sync.data?.state === "noMatch";
+  return { ...q, data, syncing: !!req && (sync.isFetching || retrying), canRetrySync, retrySync };
 }
 
 /**
@@ -152,7 +182,7 @@ function useSyncNext(go: boolean, model: string | undefined) {
     const stop = new AbortController();
     void (async () => {
       const l = await qc.fetchQuery({ queryKey: key(next.id), queryFn: () => lyricsOf(next), staleTime: Infinity });
-      const req = syncRequest(l, next.id);
+      const req = buildSyncRequest(l, next.id);
       if (req && !stop.signal.aborted) await qc.prefetchQuery({ queryKey: syncKey(req, model), queryFn: ({ signal }) => syncLyrics(req, signal), staleTime: Infinity });
     })().catch(() => undefined);
     return () => stop.abort();

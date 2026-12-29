@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { ConnectCommand, ConnectDevice, ConnectPlayback, ConnectState } from "@shared/types";
 import { useT } from "@/i18n";
+import { estimateRemotePosition, isLocalIdle, isRemoteDeviceAvailable } from "@/lib/transport";
 import { connectActions, useConnect } from "@/state/connect";
-import { player, usePlayer } from "@/state/player";
+import { transport, usePlayer } from "@/state/player";
 import { useRoom } from "@/state/room";
 import { useUi } from "@/state/ui";
 
@@ -50,18 +51,23 @@ export function useRemotePosition(playback: ConnectPlayback | null, serverNow: n
     const tick = () => {
       setTickState({ at, elapsed: (age + performance.now() - receivedAt) / 1000 });
     };
+    const onVisible = () => {
+      if (!document.hidden) tick();
+    };
     const immediate = window.setTimeout(tick, 0);
     const interval = window.setInterval(tick, 500);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearTimeout(immediate);
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [playback?.playing, playback?.at, playback?.position, serverNow, receivedAt]);
 
   if (!playback) return 0;
   const elapsed = playback.playing && tickState.at === playback.at ? tickState.elapsed : 0;
-  const raw = playback.playing ? playback.position + elapsed : playback.position;
-  return durationS > 0 ? Math.min(durationS, Math.max(0, raw)) : Math.max(0, raw);
+  const estimated = estimateRemotePosition({ ...playback, playing: false, position: playback.position + elapsed }, serverNow, receivedAt);
+  return durationS > 0 ? Math.min(durationS, estimated) : estimated;
 }
 
 export interface RemoteSliderControls {
@@ -89,8 +95,8 @@ export function useRemoteSliders(
   const seekSeqRef = useRef(0);
   const volumeSeqRef = useRef(0);
 
-  const currentVolume = volumeDraft?.volume ?? remoteVolume;
-  const currentMuted = volumeDraft?.muted ?? remoteMuted;
+  const currentVolume = active ? (volumeDraft?.volume ?? remoteVolume) : remoteVolume;
+  const currentMuted = active ? (volumeDraft?.muted ?? remoteMuted) : remoteMuted;
 
   const seek = (pos: number) => {
     if (!active) return;
@@ -117,7 +123,7 @@ export function useRemoteSliders(
   };
 
   return {
-    pos: seekDraft ?? livePos,
+    pos: active ? (seekDraft ?? livePos) : livePos,
     volume: currentVolume,
     muted: currentMuted,
     seek,
@@ -135,8 +141,6 @@ export function useConnectBar(): ConnectBarState {
   const t = useT();
   const toast = useUi((s) => s.showToast);
   const localStatus = usePlayer((s) => s.status);
-  const localRepeat = usePlayer((s) => s.repeat);
-  const localShuffle = usePlayer((s) => s.shuffle);
   const localVolume = usePlayer((s) => s.volume);
   const localMuted = usePlayer((s) => s.muted);
   const inRoom = useRoom((s) => !!s.room);
@@ -145,15 +149,10 @@ export function useConnectBar(): ConnectBarState {
   const connectOpen = useConnect((s) => s.open);
   const setConnectOpen = useConnect((s) => s.setOpen);
 
-  const remoteActive =
-    connectState.connected &&
-    connectState.activeDevice !== null &&
-    connectState.selfId !== null &&
-    connectState.activeDevice !== connectState.selfId &&
-    !inRoom;
+  const remoteActive = !inRoom && isRemoteDeviceAvailable(connectState);
   const remoteDevice = remoteActive ? (connectState.devices.find((d) => d.id === connectState.activeDevice) ?? null) : null;
   const remotePlayback = remoteActive ? connectState.playback : null;
-  const localIdle = localStatus !== "playing" && localStatus !== "loading";
+  const localIdle = isLocalIdle(localStatus);
   const shownRemote = remoteActive && localIdle ? remotePlayback : null;
   const showRemote = shownRemote !== null;
   const remoteDurationS = shownRemote?.track ? shownRemote.track.durationMs / 1000 : 0;
@@ -183,27 +182,17 @@ export function useConnectBar(): ConnectBarState {
       .catch(onRemoteError);
   };
 
-  const repeat = shownRemote ? shownRemote.repeat : localRepeat;
-  const shuffle = shownRemote ? shownRemote.shuffle : localShuffle;
-
-  const onToggle = () => (showRemote ? sendToRemote({ op: "toggle" }) : player.toggle());
-  const onPrev = () => (showRemote ? sendToRemote({ op: "prev" }) : player.prev());
-  const onNext = () => (showRemote ? sendToRemote({ op: "next" }) : player.next());
-  const onShuffle = () => (showRemote ? sendToRemote({ op: "shuffle", shuffle: !shuffle }) : player.toggleShuffle());
-  const onRepeat = () => {
-    if (showRemote) {
-      const next = repeat === "off" ? "all" : repeat === "all" ? "one" : "off";
-      sendToRemote({ op: "repeat", repeat: next });
-    } else {
-      player.cycleRepeat();
-    }
-  };
+  const onToggle = () => transport.toggle();
+  const onPrev = () => transport.prev();
+  const onNext = () => transport.next();
+  const onShuffle = () => transport.toggleShuffle();
+  const onRepeat = () => transport.cycleRepeat();
 
   const onSetVolume = (next: number) => {
     if (showRemote) {
       sliders.setVolume(next);
     } else {
-      player.setVolume(Math.max(0, Math.min(1, next)));
+      transport.setVolume(next);
     }
   };
 
@@ -211,7 +200,7 @@ export function useConnectBar(): ConnectBarState {
     if (showRemote) {
       sliders.toggleMute();
     } else {
-      player.toggleMute();
+      transport.toggleMute(localVolume, localMuted);
     }
   };
 

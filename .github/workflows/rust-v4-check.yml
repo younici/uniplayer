@@ -14,6 +14,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Android, Tauri shell, and renderer changes
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+          fi
+
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            if git rev-parse HEAD~1 >/dev/null 2>&1; then
+              BASE="$(git rev-parse HEAD~1)"
+            else
+              echo "No base commit available; running Android debug APK check."
+              echo "android=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          changed="$(git diff --name-only "$BASE" HEAD)"
+          echo "Changed files:"
+          echo "$changed"
+          if echo "$changed" | grep -Eq '^(rust/plugins/android-media/|rust/apps/tauri-app/|src/|\.github/workflows/rust-v4-check\.yml$)'; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+
   rust-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -79,3 +119,121 @@ jobs:
           export AR_aarch64_linux_android="$BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android24-clang"
           cargo check --manifest-path rust/Cargo.toml -p uniplayer-runtime --target aarch64-linux-android --no-default-features
+
+  frontend-and-mobile-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build renderer bundle
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run mobile smoke suite
+        run: npm run test:mobile
+
+      - name: Upload mobile smoke failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-smoke-failures
+          path: out/mobile-smoke-failures
+          if-no-files-found: ignore
+          retention-days: 7
+
+  android-debug-apk:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/apps/tauri-app -> target
+
+      - name: Install prebuilt Tauri v2 CLI and build React renderer
+        run: |
+          npm ci --ignore-scripts
+          npm install -g @tauri-apps/cli@^2
+          npx vite build --config vite.tauri.config.ts
+
+      - name: Locate Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)"
+          BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$BIN/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "Using SDK=$SDK NDK=$NDK BUILD_TOOLS=$BUILD_TOOLS"
+
+      - name: Initialize Android project and generate Tauri icons
+        working-directory: rust/apps/tauri-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Initialize Android BEFORE `tauri icon`, then overwrite Android adaptive mipmaps with
+          # safe-zone-padded foreground + full-bleed background so launchers never clip the logo.
+          tauri android init --ci
+          tauri icon ../../../assets/app-icon.png
+          node ../../../scripts/make-android-icons.mjs gen/android/app/src/main/res
+          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+          test -f gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_background.png
+
+      - name: Build Android arm64 debug APK
+        working-directory: rust/apps/tauri-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri android build --apk --debug --target aarch64
+          DEBUG_APK="$(find gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)"
+          if [ -z "$DEBUG_APK" ]; then
+            echo "::error::No debug APK found after tauri android build"
+            exit 1
+          fi
+          ls -lh "$DEBUG_APK"

@@ -18,7 +18,10 @@ pub use timing::{
     longest_word, median_filter, sung_once, token_times, trustworthy, unsung_lines,
 };
 pub use ttml::{TtmlLine, decode_entities, parse_time, parse_ttml, word_timed};
-pub use whisper::{ALIGN_VERSION, LyricsSyncError, LyricsSyncManager, plain_lines};
+pub use whisper::{
+    ALIGN_VERSION, LyricsSyncBefore, LyricsSyncError, LyricsSyncManager,
+    LyricsSyncUnavailableReason, cache_key, plain_lines,
+};
 
 #[cfg(feature = "desktop-whisper")]
 pub use whisper::{

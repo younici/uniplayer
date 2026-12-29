@@ -773,4 +773,60 @@ mod tests {
         assert!(!store.tracks_dir().join("10.mp3").exists());
         assert!(!store.tracks_dir().join("20.mp3").exists());
     }
+
+    #[test]
+    fn removing_playlist_while_second_downloads_preserves_shared_track_and_cover_across_reopen() {
+        let dir = tempdir().unwrap();
+        let offline_dir = dir.path().join("offline");
+
+        let shared = sample_track(300, "Shared Anthem");
+        let only_first = sample_track(301, "Only First");
+        let only_second = sample_track(302, "Only Second");
+
+        {
+            let store = OfflineStore::open(&offline_dir);
+            let _ = store.upsert_playlist_start(
+                sample_playlist("first", "First", 2),
+                vec![shared.clone(), only_first.clone()],
+            );
+            write_track_file(&store, shared.id, "mp3", b"shared-audio");
+            write_track_file(&store, only_first.id, "mp3", b"first-audio");
+            assert!(store.save_cover(shared.id, b"\xff\xd8\xff\xe0shared-art"));
+            assert!(store.save_cover(only_first.id, b"\xff\xd8\xff\xe0first-art"));
+            store.update_playlist_progress("first", OfflinePlaylistState::Downloaded, 2, 0);
+
+            // Second playlist starts downloading while referencing the same shared track.
+            let second_ov = store.upsert_playlist_start(
+                sample_playlist("second", "Second", 2),
+                vec![shared.clone(), only_second.clone()],
+            );
+            assert_eq!(
+                second_ov.playlists[0].status,
+                OfflinePlaylistState::Downloading
+            );
+            assert_eq!(second_ov.playlists[0].completed, 1);
+
+            let after_remove = store.remove_playlist("first");
+            assert_eq!(after_remove.playlists.len(), 1);
+            assert_eq!(after_remove.playlists[0].playlist_id, "second");
+            assert!(!store.has_valid_track(only_first.id));
+            assert!(store.cover_path(only_first.id).is_none());
+            assert!(store.has_valid_track(shared.id));
+            assert!(store.cover_path(shared.id).is_some());
+            assert!(store.track_stream_info(shared.id).is_some());
+            store.flush();
+        }
+
+        // Cold-start reopen preserves the shared track, cover, and offline playback metadata.
+        let reopened = OfflineStore::open(&offline_dir);
+        assert!(reopened.has_valid_track(shared.id));
+        assert!(reopened.cover_path(shared.id).is_some());
+        let stream = reopened.track_stream_info(shared.id).unwrap();
+        assert!(stream.url.starts_with("file://"));
+        assert_eq!(reopened.all_downloaded_tracks(), vec![shared]);
+        assert_eq!(
+            reopened.get_playlist_track_ids("second"),
+            Some(vec![300, 302])
+        );
+    }
 }

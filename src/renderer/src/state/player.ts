@@ -5,10 +5,12 @@ import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
 import { AUTOPILOT_REJECTED_TTL_MS, classifyTrackGenreFamily, isAlteredVersion, normalizeAutopilotTags, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
 import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
+import { tr } from "@/i18n";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { artistKey, balancedShuffle, spaceBatch } from "@/lib/smart-shuffle";
 import { createTopUpController, type TopUpOutcome, type TopUpSource } from "@/lib/topup-controller";
+import { createTransportDispatcher } from "@/lib/transport";
 import { useLikes } from "./likes";
 import { connectActions, notifySeek as notifyConnectSeek, useConnect } from "./connect";
 import { useSettings } from "./settings";
@@ -828,12 +830,17 @@ function sendRemotePlayTrack(tracks: Track[], index: number): boolean {
   const sliced = nonLocal.slice(startAt, startAt + maxQueue);
   const idx = Math.max(0, center - startAt);
   const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-  void connectActions.command({ op: "playTrack", track: target, queue: sliced.length ? sliced : [target], index: idx }, targetDevice);
+  void connectActions
+    .command({ op: "playTrack", track: target, queue: sliced.length ? sliced : [target], index: idx }, targetDevice)
+    .catch(() => useUi.getState().showToast(tr.connectFailed));
   return true;
 }
 
-export const player = {
-  /** Play `tracks` from `index`; `source` lets the queue keep loading (or shuffle) the whole list it came from. */
+/**
+ * Strictly local playback executor used both by the unified transport dispatcher and by incoming
+ * Connect commands. Never forwards commands back out over Connect, preventing echo loops.
+ */
+export const localPlayer = {
   playFrom(tracks: Track[], index: number, source: QueueSource, opts?: { autoFrom?: number }) {
     const target = tracks[index];
     if (!target) return;
@@ -841,12 +848,6 @@ export const player = {
       cancelPendingSkip();
       playIntent++;
       return remote.playFrom(tracks, index, source);
-    }
-    if (connectActions.isRemoteControlling() && sendRemotePlayTrack(tracks, index)) {
-      cancelPendingSkip();
-      starts++;
-      playIntent++;
-      return;
     }
     playIntent++;
     rebuild++;
@@ -867,76 +868,8 @@ export const player = {
       start(index);
     }
   },
-  /** The Shuffle button of a list: shuffle on, a random first track from the whole list when it's known. */
-  async shuffleFrom(tracks: Track[], source: QueueSource) {
-    // in a room: the whole list in a random order
-    if (remote) {
-      cancelPendingSkip();
-      playIntent++;
-      return remote.playFrom(tracks, 0, source, true);
-    }
-    if (connectActions.isRemoteControlling()) {
-      const pool = tracks.filter((t) => playable(t) && !isLocalTrack(t.id));
-      if (!pool.length) return;
-      cancelPendingSkip();
-      starts++;
-      playIntent++;
-      const shuffledPool = balancedShuffle(pool, {
-        keyOf: artistKey,
-        idOf: (t) => t.id,
-        recentIds: new Set(recentPlayedIds),
-      }).slice(0, 50);
-      const first = shuffledPool[0]!;
-      const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-      void connectActions.command({ op: "shuffle", shuffle: true }, targetDevice);
-      void connectActions.command({ op: "playTrack", track: first, queue: shuffledPool, index: 0 }, targetDevice);
-      return;
-    }
-    const gen = ++rebuild;
-    cancelPendingSkip();
-    starts++;
-    playIntent++;
-    topUpController.cancelRetry();
-    set({ shuffle: true });
-    let first = balancedShuffle(tracks.filter(playable), {
-      keyOf: artistKey,
-      idOf: (t) => t.id,
-      recentIds: new Set(recentPlayedIds),
-    })[0];
-    try {
-      // a whole-list pick when the ids come quickly (a playlist always does; huge likes may take longer)
-      const ids = await Promise.race([sourceIds(source), new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
-      if (gen !== rebuild) return;
-      if (ids?.length) {
-        const picks = await call("data:tracks", shuffled(ids).slice(0, 5));
-        const pick = picks.find(playable);
-        if (pick) first = pick;
-      }
-    } catch {
-      /* fall back to a loaded track */
-    }
-    if (!first || gen !== rebuild) return;
-    const chosen = first;
-    const index = tracks.findIndex((t) => t.id === chosen.id);
-    player.playFrom(index >= 0 ? tracks : [chosen, ...tracks], index >= 0 ? index : 0, source);
-  },
   jumpTo(index: number) {
     if (remote) return;
-    if (connectActions.isRemoteControlling()) {
-      cancelPendingSkip();
-      starts++;
-      playIntent++;
-      const pb = useConnect.getState().state.playback;
-      const rq = pb?.queue ?? [];
-      const rt = rq[index];
-      if (rt && !isLocalTrack(rt.id)) {
-        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-        void connectActions.command({ op: "playTrack", track: rt, queue: rq, index }, targetDevice);
-      } else {
-        sendRemotePlayTrack(get().queue, index);
-      }
-      return;
-    }
     if (playable(get().queue[index])) {
       playIntent++;
       consecutiveAutopilotFastSkips = 0;
@@ -1041,17 +974,9 @@ export const player = {
   },
   seek(seconds: number) {
     if (remote) return remote.seek(seconds);
-    if (connectActions.isRemoteControlling()) {
-      const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-      void connectActions.command({ op: "seek", position: Math.max(0, seconds) }, targetDevice);
-      return;
-    }
     engine.seek(seconds);
     usePosition.setState({ position: seconds });
     notifyConnectSeek(seconds);
-  },
-  seekBy(delta: number) {
-    player.seek(Math.min(get().duration, Math.max(0, currentPlaybackPosition() + delta)));
   },
   setVolume(volume: number) {
     const v = Math.max(0, Math.min(1, volume));
@@ -1131,7 +1056,11 @@ export const player = {
       starts++;
       rebuild++;
       topUpController.cancelRetry();
-      engine.pause();
+      trackLoadedInEngine = false;
+      resetSessionSignals(null);
+      set({ queue: [], index: -1, original: null, pending: [], source: { kind: "static" }, autoFrom: -1, status: "idle", error: null, duration: 0 });
+      usePosition.setState({ position: 0 });
+      engine.stop();
       return;
     }
     rebuild++;
@@ -1143,15 +1072,8 @@ export const player = {
   },
   playNext(track: Track) {
     if (remote) return remote.playNext(track);
-    if (connectActions.isRemoteControlling()) {
-      if (!isLocalTrack(track.id)) {
-        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-        void connectActions.command({ op: "queueAdd", track, next: true }, targetDevice);
-      }
-      return;
-    }
     const { queue, index, autoFrom } = get();
-    if (index < 0) return player.playFrom([track], 0, { kind: "static" });
+    if (index < 0) return localPlayer.playFrom([track], 0, { kind: "static" });
     const item = { ...track };
     manual.add(item);
     const q = [...queue];
@@ -1167,15 +1089,8 @@ export const player = {
   },
   addToQueue(track: Track) {
     if (remote) return remote.addToQueue(track);
-    if (connectActions.isRemoteControlling()) {
-      if (!isLocalTrack(track.id)) {
-        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
-        void connectActions.command({ op: "queueAdd", track, next: false }, targetDevice);
-      }
-      return;
-    }
     const { queue, index, autoFrom } = get();
-    if (index < 0) return player.playFrom([track], 0, { kind: "static" });
+    if (index < 0) return localPlayer.playFrom([track], 0, { kind: "static" });
     const item = { ...track };
     manual.add(item);
     // before the autopilot's upcoming suggestions, if there are any (never before the current track)
@@ -1196,6 +1111,199 @@ export const player = {
     q.splice(at, 0, item);
     if (at === index + 1) engine.clearPrefetch();
     set({ queue: q, autoFrom: clampAutoFrom(nextAutoFrom, q.length) });
+  },
+};
+
+/**
+ * Shared user-initiated transport dispatcher used by UI bars, global hotkeys,
+ * Web Media Session, and Android Media3 remote actions.
+ */
+export const transport = createTransportDispatcher({
+  getContext: () => {
+    const p = get();
+    const c = useConnect.getState();
+    return {
+      inRoom: !!remote,
+      isRoomHost: true,
+      localStatus: p.status,
+      localHasTrack: p.index >= 0,
+      localDuration: p.duration,
+      localPosition: currentPlaybackPosition(),
+      connectState: c.state,
+      receivedAt: c.receivedAt,
+    };
+  },
+  room: {
+    toggle: () => remote?.toggle(),
+    play: () => remote?.play(),
+    pause: () => remote?.pause(),
+    next: () => remote?.next(),
+    prev: () => remote?.prev(),
+    seek: (seconds) => remote?.seek(seconds),
+  },
+  local: localPlayer,
+  sendConnectCommand: (cmd, targetDevice) => {
+    void connectActions.command(cmd, targetDevice).catch(() => useUi.getState().showToast(tr.connectFailed));
+  },
+});
+
+export const player = {
+  /** Play `tracks` from `index`; `source` lets the queue keep loading (or shuffle) the whole list it came from. */
+  playFrom(tracks: Track[], index: number, source: QueueSource, opts?: { autoFrom?: number }) {
+    const target = tracks[index];
+    if (!target) return;
+    if (remote) {
+      cancelPendingSkip();
+      playIntent++;
+      return remote.playFrom(tracks, index, source);
+    }
+    if (connectActions.isRemoteControlling() && sendRemotePlayTrack(tracks, index)) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
+      return;
+    }
+    localPlayer.playFrom(tracks, index, source, opts);
+  },
+  /** The Shuffle button of a list: shuffle on, a random first track from the whole list when it's known. */
+  async shuffleFrom(tracks: Track[], source: QueueSource) {
+    // in a room: the whole list in a random order
+    if (remote) {
+      cancelPendingSkip();
+      playIntent++;
+      return remote.playFrom(tracks, 0, source, true);
+    }
+    if (connectActions.isRemoteControlling()) {
+      const pool = tracks.filter((t) => playable(t) && !isLocalTrack(t.id));
+      if (!pool.length) return;
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
+      const shuffledPool = balancedShuffle(pool, {
+        keyOf: artistKey,
+        idOf: (t) => t.id,
+        recentIds: new Set(recentPlayedIds),
+      }).slice(0, 50);
+      const first = shuffledPool[0]!;
+      const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
+      void connectActions.command({ op: "shuffle", shuffle: true }, targetDevice).catch(() => useUi.getState().showToast(tr.connectFailed));
+      void connectActions
+        .command({ op: "playTrack", track: first, queue: shuffledPool, index: 0 }, targetDevice)
+        .catch(() => useUi.getState().showToast(tr.connectFailed));
+      return;
+    }
+    const gen = ++rebuild;
+    cancelPendingSkip();
+    starts++;
+    playIntent++;
+    topUpController.cancelRetry();
+    set({ shuffle: true });
+    let first = balancedShuffle(tracks.filter(playable), {
+      keyOf: artistKey,
+      idOf: (t) => t.id,
+      recentIds: new Set(recentPlayedIds),
+    })[0];
+    try {
+      // a whole-list pick when the ids come quickly (a playlist always does; huge likes may take longer)
+      const ids = await Promise.race([sourceIds(source), new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
+      if (gen !== rebuild) return;
+      if (ids?.length) {
+        const picks = await call("data:tracks", shuffled(ids).slice(0, 5));
+        const pick = picks.find(playable);
+        if (pick) first = pick;
+      }
+    } catch {
+      /* fall back to a loaded track */
+    }
+    if (!first || gen !== rebuild) return;
+    const chosen = first;
+    const index = tracks.findIndex((t) => t.id === chosen.id);
+    localPlayer.playFrom(index >= 0 ? tracks : [chosen, ...tracks], index >= 0 ? index : 0, source);
+  },
+  jumpTo(index: number) {
+    if (remote) return;
+    if (connectActions.isRemoteControlling()) {
+      cancelPendingSkip();
+      starts++;
+      playIntent++;
+      const pb = useConnect.getState().state.playback;
+      const rq = pb?.queue ?? [];
+      const rt = rq[index];
+      if (rt && !isLocalTrack(rt.id)) {
+        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
+        void connectActions.command({ op: "playTrack", track: rt, queue: rq, index }, targetDevice).catch(() => useUi.getState().showToast(tr.connectFailed));
+      } else {
+        sendRemotePlayTrack(get().queue, index);
+      }
+      return;
+    }
+    localPlayer.jumpTo(index);
+  },
+  toggle() {
+    transport.toggle();
+  },
+  play() {
+    transport.play();
+  },
+  pause() {
+    transport.pause();
+  },
+  next() {
+    transport.next();
+  },
+  /** Back to the start if more than 3 s in, otherwise the previous playable track. */
+  prev() {
+    transport.prev();
+  },
+  seek(seconds: number) {
+    transport.seek(seconds);
+  },
+  seekBy(delta: number) {
+    transport.seekBy(delta);
+  },
+  setVolume(volume: number) {
+    localPlayer.setVolume(volume);
+  },
+  toggleMute() {
+    localPlayer.toggleMute();
+  },
+  setMuted(muted: boolean) {
+    localPlayer.setMuted(muted);
+  },
+  toggleShuffle() {
+    transport.toggleShuffle();
+  },
+  cycleRepeat() {
+    transport.cycleRepeat();
+  },
+  setRepeat(repeat: RepeatMode) {
+    localPlayer.setRepeat(repeat);
+  },
+  /** Replaces the queue and playback options from a Connect transfer without re-shuffling the incoming order. */
+  applyTransfer(queue: Track[], index: number, opts: { position: number; playing: boolean; volume: number; muted: boolean; shuffle: boolean; repeat: RepeatMode }) {
+    localPlayer.applyTransfer(queue, index, opts);
+  },
+  playNext(track: Track) {
+    if (remote) return remote.playNext(track);
+    if (connectActions.isRemoteControlling()) {
+      if (!isLocalTrack(track.id)) {
+        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
+        void connectActions.command({ op: "queueAdd", track, next: true }, targetDevice).catch(() => useUi.getState().showToast(tr.connectFailed));
+      }
+      return;
+    }
+    localPlayer.playNext(track);
+  },
+  addToQueue(track: Track) {
+    if (remote) return remote.addToQueue(track);
+    if (connectActions.isRemoteControlling()) {
+      if (!isLocalTrack(track.id)) {
+        const targetDevice = useConnect.getState().state.activeDevice ?? undefined;
+        void connectActions.command({ op: "queueAdd", track, next: false }, targetDevice).catch(() => useUi.getState().showToast(tr.connectFailed));
+      }
+      return;
+    }
+    localPlayer.addToQueue(track);
   },
   removeAt(i: number) {
     const { queue, index, autoFrom } = get();

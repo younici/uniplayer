@@ -38,6 +38,8 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.common.util.concurrent.ListenableFuture
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
 
 @InvokeArg
@@ -150,6 +152,17 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     private var isActivityPaused: Boolean = false
     private var activityLifecycleObserver: DefaultLifecycleObserver? = null
     private var transitionWakeLock: PowerManager.WakeLock? = null
+    private val latestFftBands = AtomicReference<IntArray?>(null)
+    private val fftPostScheduled = AtomicBoolean(false)
+
+    private val fftEmitRunnable = Runnable {
+        fftPostScheduled.set(false)
+        val bands = latestFftBands.getAndSet(null) ?: return@Runnable
+        if (!UniPlayerMediaService.fftEnabled || isActivityPaused) {
+            return@Runnable
+        }
+        emitFftFrame(bands)
+    }
 
     private val backgroundWebViewPauseRunnable = Runnable {
         if (isActivityPaused && !isPlaybackActive()) {
@@ -302,6 +315,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                         emitEvent("loading")
                     } else {
                         stopPositionTicker()
+                        emitEmptyFftFrame()
                         emitEvent("paused")
                     }
                 }
@@ -319,17 +333,20 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                         startPositionTicker()
                     } else if (active?.playWhenReady == false) {
                         stopPositionTicker()
+                        emitEmptyFftFrame()
                         emitEvent("paused")
                         scheduleBackgroundWebViewPauseIfIdle()
                     }
                 }
                 Player.STATE_ENDED -> {
                     stopPositionTicker()
+                    emitEmptyFftFrame()
                     wakeWebViewForBackgroundEvent()
                     emitEvent("ended")
                 }
                 Player.STATE_IDLE -> {
                     stopPositionTicker()
+                    emitEmptyFftFrame()
                     scheduleBackgroundWebViewPauseIfIdle()
                 }
             }
@@ -358,6 +375,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 if (state == Player.STATE_BUFFERING && active?.playWhenReady == true) {
                     emitEvent("loading")
                 } else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                    emitEmptyFftFrame()
                     emitEvent("paused")
                     if (active?.playWhenReady == false) {
                         scheduleBackgroundWebViewPauseIfIdle()
@@ -374,6 +392,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 stopPositionTicker()
                 val state = controller?.playbackState ?: Player.STATE_IDLE
                 if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                    emitEmptyFftFrame()
                     emitEvent("paused")
                 }
                 scheduleBackgroundWebViewPauseIfIdle()
@@ -412,16 +431,21 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             val observer = object : DefaultLifecycleObserver {
                 override fun onPause(owner: LifecycleOwner) {
                     isActivityPaused = true
+                    UniPlayerMediaService.fftEnabled = false
+                    clearPendingFftFrame()
                     keepWebViewAwakeIfPlaying()
                 }
 
                 override fun onStop(owner: LifecycleOwner) {
                     isActivityPaused = true
+                    UniPlayerMediaService.fftEnabled = false
+                    clearPendingFftFrame()
                     keepWebViewAwakeIfPlaying()
                 }
 
                 override fun onResume(owner: LifecycleOwner) {
                     isActivityPaused = false
+                    UniPlayerMediaService.fftEnabled = true
                     ensureWebViewActive()
                     if (controller?.isPlaying == true) {
                         startPositionTicker()
@@ -457,6 +481,14 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             runWithController { active ->
                 normalizationScale = scale.coerceIn(0.0f, 1.0f)
                 applyVolume(active)
+            }
+        }
+        UniPlayerMediaService.fftEnabled = !isActivityPaused
+        // Dispatch FFT frames through the main Looper so Plugin.listeners access stays single-threaded.
+        UniPlayerMediaService.fftListener = { bands ->
+            latestFftBands.set(bands)
+            if (fftPostScheduled.compareAndSet(false, true)) {
+                mainHandler.post(fftEmitRunnable)
             }
         }
         normalizationScale = UniPlayerMediaService.normalizationVolumeScale(
@@ -539,6 +571,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 active.playbackState == Player.STATE_READY || active.playbackState == Player.STATE_BUFFERING -> {
                     stopPositionTicker()
+                    emitEmptyFftFrame()
                     emitEvent("paused")
                 }
                 else -> stopPositionTicker()
@@ -611,6 +644,31 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             put("event", event)
         }
         trigger("audioEvent", payload)
+    }
+
+    private fun emitFftFrame(bands: IntArray) {
+        emitEvent(JSObject().apply {
+            put("fftFrame", JSObject().apply {
+                val arr = JSArray()
+                for (b in bands) arr.put(b)
+                put("bands", arr)
+            })
+        })
+    }
+
+    private fun clearPendingFftFrame() {
+        mainHandler.removeCallbacks(fftEmitRunnable)
+        fftPostScheduled.set(false)
+        latestFftBands.set(null)
+    }
+
+    private fun emitEmptyFftFrame() {
+        clearPendingFftFrame()
+        emitEvent(JSObject().apply {
+            put("fftFrame", JSObject().apply {
+                put("bands", JSArray())
+            })
+        })
     }
 
     private fun parseTrackMeta(obj: JSObject?): TrackMetaArg? {
@@ -775,6 +833,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 releaseTransitionWakeLock()
                 active.stop()
                 active.clearMediaItems()
+                emitEmptyFftFrame()
                 emitEvent("stopped")
                 scheduleBackgroundWebViewPauseIfIdle()
             }
@@ -788,6 +847,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                         stopPositionTicker()
                         active.stop()
                         active.clearMediaItems()
+                        emitEmptyFftFrame()
                         emitEvent("stopped")
                     }
                 }
@@ -855,6 +915,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             releaseTransitionWakeLock()
             active.stop()
             active.clearMediaItems()
+            emitEmptyFftFrame()
             emitEvent("stopped")
             scheduleBackgroundWebViewPauseIfIdle()
         }
@@ -1194,18 +1255,23 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     override fun onPause() {
         super.onPause()
         isActivityPaused = true
+        UniPlayerMediaService.fftEnabled = false
+        clearPendingFftFrame()
         keepWebViewAwakeIfPlaying()
     }
 
     override fun onStop() {
         super.onStop()
         isActivityPaused = true
+        UniPlayerMediaService.fftEnabled = false
+        clearPendingFftFrame()
         keepWebViewAwakeIfPlaying()
     }
 
     override fun onResume() {
         super.onResume()
         isActivityPaused = false
+        UniPlayerMediaService.fftEnabled = true
         ensureWebViewActive()
         hostWebView?.let { webView ->
             ViewCompat.requestApplyInsets(webView)
@@ -1221,6 +1287,9 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         stopPositionTicker()
         releaseTransitionWakeLock()
         pendingCommands.clear()
+        UniPlayerMediaService.fftEnabled = false
+        UniPlayerMediaService.fftListener = null
+        clearPendingFftFrame()
         UniPlayerMediaService.remoteActionListener = null
         UniPlayerMediaService.errorListener = null
         UniPlayerMediaService.normalizationScaleListener = null

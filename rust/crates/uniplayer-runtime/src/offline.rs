@@ -1,9 +1,11 @@
 //! Background offline playlist download manager supporting progressive MP3 and HLS fMP4/MP3.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, broadcast};
@@ -25,11 +27,40 @@ use crate::runtime::LayeredProvider;
 
 const MAX_OFFLINE_PLAYLIST_TRACKS: usize = 2_000;
 const DOWNLOAD_CONCURRENCY: usize = 3;
+const COVER_REPAIR_CONCURRENCY: usize = 4;
+const COVER_REPAIR_MAX_ATTEMPTS: usize = 3;
+const COVER_REPAIR_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const COVER_REPAIR_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy)]
+struct CoverRepairConfig {
+    concurrency: usize,
+    max_attempts: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl Default for CoverRepairConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: COVER_REPAIR_CONCURRENCY,
+            max_attempts: COVER_REPAIR_MAX_ATTEMPTS,
+            initial_backoff: COVER_REPAIR_INITIAL_BACKOFF,
+            max_backoff: COVER_REPAIR_MAX_BACKOFF,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverFetchError {
+    Transient,
+    Permanent,
+}
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -53,12 +84,61 @@ pub struct OfflineDownloadContext {
     pub http: Arc<HttpClientFactory>,
 }
 
+struct PlaylistRun {
+    run_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+    active_track_id: Option<u64>,
+    task: Option<JoinHandle<()>>,
+}
+
 #[derive(Default)]
 struct ActiveDownloadState {
-    cancel_flags: HashMap<String, Arc<AtomicBool>>,
-    active_track_counts: HashMap<u64, usize>,
-    active_by_playlist: HashMap<String, Option<u64>>,
-    tasks: HashMap<String, JoinHandle<()>>,
+    runs: HashMap<String, PlaylistRun>,
+    // Track IDs map to the set of active run IDs so cancelling or finishing one run never clears
+    // an active track owned by a newer run or another playlist sharing that track.
+    active_tracks: HashMap<u64, HashSet<u64>>,
+}
+
+impl ActiveDownloadState {
+    fn is_owner(&self, playlist_id: &str, run_id: u64) -> bool {
+        self.runs
+            .get(playlist_id)
+            .is_some_and(|run| run.run_id == run_id && !run.cancel_flag.load(Ordering::SeqCst))
+    }
+
+    fn active_by_playlist(&self) -> HashMap<String, Option<u64>> {
+        self.runs
+            .iter()
+            .map(|(id, run)| (id.clone(), run.active_track_id))
+            .collect()
+    }
+
+    fn active_track_ids(&self) -> Vec<u64> {
+        self.active_tracks.keys().copied().collect()
+    }
+
+    fn add_active_track(&mut self, track_id: u64, run_id: u64) {
+        self.active_tracks
+            .entry(track_id)
+            .or_default()
+            .insert(run_id);
+    }
+
+    fn remove_active_track(&mut self, track_id: u64, run_id: u64) {
+        if let Some(owners) = self.active_tracks.get_mut(&track_id) {
+            owners.remove(&run_id);
+            if owners.is_empty() {
+                self.active_tracks.remove(&track_id);
+            }
+        }
+    }
+
+    fn remove_run_from_active_tracks(&mut self, run_id: u64) {
+        self.active_tracks.retain(|_, owners| {
+            owners.remove(&run_id);
+            !owners.is_empty()
+        });
+    }
 }
 
 /// Coordinates concurrent offline playlist downloads with cancellation, substitute fallback, and
@@ -67,6 +147,7 @@ pub struct OfflineDownloadManager {
     store: Arc<OfflineStore>,
     events_tx: broadcast::Sender<RuntimeEvent>,
     state: Arc<Mutex<ActiveDownloadState>>,
+    next_run_id: AtomicU64,
 }
 
 impl OfflineDownloadManager {
@@ -77,6 +158,7 @@ impl OfflineDownloadManager {
             store,
             events_tx,
             state: Arc::new(Mutex::new(ActiveDownloadState::default())),
+            next_run_id: AtomicU64::new(1),
         }
     }
 
@@ -85,21 +167,44 @@ impl OfflineDownloadManager {
     pub fn overview(&self) -> OfflineOverview {
         let (active_by_playlist, active_tracks) = {
             let guard = lock_unpoison(&self.state);
-            let active_tracks: Vec<u64> = guard.active_track_counts.keys().copied().collect();
-            (guard.active_by_playlist.clone(), active_tracks)
+            (guard.active_by_playlist(), guard.active_track_ids())
         };
         self.store.overview(&active_by_playlist, &active_tracks)
     }
 
-    /// Maps original artwork URLs to local files. A repair pass backfills older downloads
-    /// without touching audio or blocking the first paint while the network is unavailable.
+    /// Maps original artwork URLs to local files. A repair pass backfills missing covers with
+    /// bounded concurrency and exponential backoff without touching audio or blocking first paint.
     pub async fn covers(
         &self,
         http: &HttpClientFactory,
         repair: bool,
     ) -> HashMap<String, Option<PathBuf>> {
+        let Ok(client) = http.client() else {
+            return self
+                .covers_with(repair, CoverRepairConfig::default(), |_url| async {
+                    Err(CoverFetchError::Permanent)
+                })
+                .await;
+        };
+        self.covers_with(repair, CoverRepairConfig::default(), move |url| {
+            let client = client.clone();
+            async move { cover_bytes(&client, &url).await }
+        })
+        .await
+    }
+
+    async fn covers_with<F, Fut>(
+        &self,
+        repair: bool,
+        config: CoverRepairConfig,
+        fetch: F,
+    ) -> HashMap<String, Option<PathBuf>>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, CoverFetchError>> + Send,
+    {
         let mut files = HashMap::new();
-        let mut failures = 0;
+        let mut missing = Vec::new();
         for track in self.store.all_downloaded_tracks() {
             let Some(url) = track.artwork_url.as_deref() else {
                 continue;
@@ -107,19 +212,42 @@ impl OfflineDownloadManager {
             if !allowed_cover(url) {
                 continue;
             }
-            let mut path = self.store.cover_path(track.id);
-            if repair && path.is_none() && failures < 3 {
-                if cache_cover(http, &self.store, &track).await {
-                    path = self.store.cover_path(track.id);
-                    failures = 0;
-                } else {
-                    failures += 1;
-                }
+            let url = url.to_owned();
+            let path = self.store.cover_path(track.id);
+            if path.is_some() || !files.contains_key(&url) {
+                files.insert(url.clone(), path.clone());
             }
-            if path.is_some() || !files.contains_key(url) {
-                files.insert(url.to_owned(), path);
+            if repair && path.is_none() {
+                missing.push((track, url));
             }
         }
+
+        if repair && !missing.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(config.concurrency.max(1)));
+            let fetch = Arc::new(fetch);
+            let mut join_set = JoinSet::new();
+            for (track, url) in missing {
+                let semaphore = Arc::clone(&semaphore);
+                let store = Arc::clone(&self.store);
+                let fetch = Arc::clone(&fetch);
+                join_set.spawn(async move {
+                    let Ok(_permit) = semaphore.acquire_owned().await else {
+                        return (url, None);
+                    };
+                    let _ = cache_cover_with(&store, &track, config, None, fetch.as_ref()).await;
+                    let path = store.cover_path(track.id);
+                    (url, path)
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((url, path)) = res {
+                    if path.is_some() || !files.contains_key(&url) {
+                        files.insert(url, path);
+                    }
+                }
+            }
+        }
+
         files
     }
 
@@ -139,18 +267,24 @@ impl OfflineDownloadManager {
         ctx: &OfflineDownloadContext,
         playlist_id: String,
     ) -> Result<OfflineOverview, CoreError> {
-        let cancel_flag = {
+        let (run_id, cancel_flag) = {
             let mut guard = lock_unpoison(&self.state);
-            if guard.cancel_flags.contains_key(&playlist_id) {
+            if guard.runs.contains_key(&playlist_id) {
                 drop(guard);
                 return Ok(self.overview());
             }
+            let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
             let flag = Arc::new(AtomicBool::new(false));
-            guard
-                .cancel_flags
-                .insert(playlist_id.clone(), Arc::clone(&flag));
-            guard.active_by_playlist.insert(playlist_id.clone(), None);
-            flag
+            guard.runs.insert(
+                playlist_id.clone(),
+                PlaylistRun {
+                    run_id,
+                    cancel_flag: Arc::clone(&flag),
+                    active_track_id: None,
+                    task: None,
+                },
+            );
+            (run_id, flag)
         };
 
         let snapshot = load_playlist_snapshot(ctx, &playlist_id).await;
@@ -158,44 +292,54 @@ impl OfflineDownloadManager {
             Ok(pair) => pair,
             Err(err) => {
                 let mut guard = lock_unpoison(&self.state);
-                guard.cancel_flags.remove(&playlist_id);
-                guard.active_by_playlist.remove(&playlist_id);
+                if guard
+                    .runs
+                    .get(&playlist_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    guard.runs.remove(&playlist_id);
+                }
                 return Err(err);
             }
         };
 
-        if cancel_flag.load(Ordering::SeqCst) {
+        let pending_tracks = {
             let mut guard = lock_unpoison(&self.state);
-            guard.cancel_flags.remove(&playlist_id);
-            guard.active_by_playlist.remove(&playlist_id);
-            drop(guard);
-            return Ok(self.overview());
-        }
-
-        let _ = self.store.upsert_playlist_start(playlist, tracks.clone());
-
-        let mut seen_ids = HashSet::new();
-        let pending_tracks: Vec<Track> = tracks
-            .iter()
-            .filter(|t| {
-                !is_local_track(t.id)
-                    && (!self.store.has_valid_track(t.id)
-                        || (t.artwork_url.as_deref().is_some_and(allowed_cover)
-                            && self.store.cover_path(t.id).is_none()))
-            })
-            .filter(|t| seen_ids.insert(t.id))
-            .cloned()
-            .collect();
-
-        if pending_tracks.is_empty() {
-            {
-                let mut guard = lock_unpoison(&self.state);
-                guard.cancel_flags.remove(&playlist_id);
-                guard.active_by_playlist.remove(&playlist_id);
+            if !guard.is_owner(&playlist_id, run_id) {
+                if guard
+                    .runs
+                    .get(&playlist_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    guard.runs.remove(&playlist_id);
+                }
+                drop(guard);
+                return Ok(self.overview());
             }
-            self.emit_overview();
-            return Ok(self.overview());
-        }
+
+            let _ = self.store.upsert_playlist_start(playlist, tracks.clone());
+
+            let mut seen_ids = HashSet::new();
+            let pending: Vec<Track> = tracks
+                .iter()
+                .filter(|t| {
+                    !is_local_track(t.id)
+                        && (!self.store.has_valid_track(t.id)
+                            || (t.artwork_url.as_deref().is_some_and(allowed_cover)
+                                && self.store.cover_path(t.id).is_none()))
+                })
+                .filter(|t| seen_ids.insert(t.id))
+                .cloned()
+                .collect();
+
+            if pending.is_empty() {
+                guard.runs.remove(&playlist_id);
+                drop(guard);
+                self.emit_overview();
+                return Ok(self.overview());
+            }
+            pending
+        };
 
         self.emit_overview();
 
@@ -212,6 +356,7 @@ impl OfflineDownloadManager {
                 state,
                 ctx,
                 task_playlist_id,
+                run_id,
                 tracks,
                 pending_tracks,
                 cancel_flag,
@@ -221,8 +366,12 @@ impl OfflineDownloadManager {
 
         {
             let mut guard = lock_unpoison(&self.state);
-            if guard.cancel_flags.contains_key(&playlist_id) {
-                guard.tasks.insert(playlist_id, handle);
+            if let Some(run) = guard
+                .runs
+                .get_mut(&playlist_id)
+                .filter(|run| run.run_id == run_id && !run.cancel_flag.load(Ordering::SeqCst))
+            {
+                run.task = Some(handle);
             } else {
                 handle.abort();
             }
@@ -236,13 +385,12 @@ impl OfflineDownloadManager {
     pub fn cancel_playlist(&self, playlist_id: &str) -> OfflineOverview {
         {
             let mut guard = lock_unpoison(&self.state);
-            if let Some(flag) = guard.cancel_flags.remove(playlist_id) {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(run) = guard.runs.remove(playlist_id) {
+                run.cancel_flag.store(true, Ordering::SeqCst);
+                guard.remove_run_from_active_tracks(run.run_id);
             }
-            guard.active_by_playlist.remove(playlist_id);
-            guard.tasks.remove(playlist_id);
+            let _ = self.store.remove_playlist(playlist_id);
         }
-        let _ = self.store.remove_playlist(playlist_id);
         self.emit_overview();
         self.overview()
     }
@@ -258,14 +406,12 @@ impl OfflineDownloadManager {
     pub fn clear_all(&self) -> OfflineOverview {
         {
             let mut guard = lock_unpoison(&self.state);
-            for (_, flag) in guard.cancel_flags.drain() {
-                flag.store(true, Ordering::SeqCst);
+            for (_, run) in guard.runs.drain() {
+                run.cancel_flag.store(true, Ordering::SeqCst);
             }
-            guard.active_by_playlist.clear();
-            guard.active_track_counts.clear();
-            guard.tasks.clear();
+            guard.active_tracks.clear();
+            let _ = self.store.clear_all();
         }
-        let _ = self.store.clear_all();
         self.emit_overview();
         self.overview()
     }
@@ -274,12 +420,15 @@ impl OfflineDownloadManager {
     pub async fn shutdown(&self) {
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = lock_unpoison(&self.state);
-            for (_, flag) in guard.cancel_flags.drain() {
-                flag.store(true, Ordering::SeqCst);
-            }
-            guard.active_by_playlist.clear();
-            guard.active_track_counts.clear();
-            guard.tasks.drain().map(|(_, h)| h).collect()
+            guard.active_tracks.clear();
+            guard
+                .runs
+                .drain()
+                .filter_map(|(_, run)| {
+                    run.cancel_flag.store(true, Ordering::SeqCst);
+                    run.task
+                })
+                .collect()
         };
         for handle in handles {
             handle.abort();
@@ -294,8 +443,7 @@ fn emit_overview_with(
 ) {
     let (active_by_playlist, active_tracks) = {
         let guard = lock_unpoison(state);
-        let active_tracks: Vec<u64> = guard.active_track_counts.keys().copied().collect();
-        (guard.active_by_playlist.clone(), active_tracks)
+        (guard.active_by_playlist(), guard.active_track_ids())
     };
     let overview = store.overview(&active_by_playlist, &active_tracks);
     let _ = events_tx.send(RuntimeEvent::from_serializable(
@@ -311,6 +459,7 @@ async fn run_playlist_download(
     state: Arc<Mutex<ActiveDownloadState>>,
     ctx: OfflineDownloadContext,
     playlist_id: String,
+    run_id: u64,
     tracks: Vec<Track>,
     pending_tracks: Vec<Track>,
     cancel_flag: Arc<AtomicBool>,
@@ -335,77 +484,105 @@ async fn run_playlist_download(
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
-            if cancel_flag.load(Ordering::SeqCst) {
-                return;
+            {
+                let guard = lock_unpoison(&state);
+                if !guard.is_owner(&playlist_id, run_id) {
+                    return;
+                }
             }
 
             // Another concurrent playlist may have finished caching this track while waiting.
             if !store.has_valid_track(track.id) {
                 {
                     let mut guard = lock_unpoison(&state);
-                    *guard.active_track_counts.entry(track.id).or_insert(0) += 1;
-                    if guard.active_by_playlist.contains_key(&playlist_id) {
-                        guard
-                            .active_by_playlist
-                            .insert(playlist_id.clone(), Some(track.id));
+                    if !guard.is_owner(&playlist_id, run_id) {
+                        return;
+                    }
+                    guard.add_active_track(track.id, run_id);
+                    if let Some(run) = guard.runs.get_mut(&playlist_id) {
+                        run.active_track_id = Some(track.id);
                     }
                 }
                 emit_overview_with(&store, &state, &events_tx);
 
                 let dl_res = download_track_to_store(&ctx, &store, &track, &cancel_flag).await;
 
-                {
+                let (still_owner, orphan_filename) = {
                     let mut guard = lock_unpoison(&state);
-                    if let Some(count) = guard.active_track_counts.get_mut(&track.id) {
-                        if *count <= 1 {
-                            guard.active_track_counts.remove(&track.id);
-                        } else {
-                            *count -= 1;
+                    guard.remove_active_track(track.id, run_id);
+                    if let Some(run) = guard
+                        .runs
+                        .get_mut(&playlist_id)
+                        .filter(|r| r.run_id == run_id && r.active_track_id == Some(track.id))
+                    {
+                        run.active_track_id = None;
+                    }
+                    if !guard.is_owner(&playlist_id, run_id) {
+                        let other_active = guard.active_tracks.contains_key(&track.id);
+                        let orphan = match dl_res {
+                            Ok((filename, _, _))
+                                if !other_active && !store.has_valid_track(track.id) =>
+                            {
+                                Some(filename)
+                            }
+                            _ => None,
+                        };
+                        (false, orphan)
+                    } else {
+                        match dl_res {
+                            Ok((filename, mime, bytes)) => {
+                                if store.is_playlist_present(&playlist_id) {
+                                    store.record_track_downloaded(track.id, filename, mime, bytes);
+                                    (true, None)
+                                } else {
+                                    let other_active = guard.active_tracks.contains_key(&track.id);
+                                    let orphan = (!other_active && !store.has_valid_track(track.id))
+                                        .then_some(filename);
+                                    (false, orphan)
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(track_id = track.id, %err, "offline track download failed");
+                                lock_unpoison(&failed_ids).insert(track.id);
+                                (true, None)
+                            }
                         }
                     }
-                    if guard.active_by_playlist.get(&playlist_id) == Some(&Some(track.id)) {
-                        guard.active_by_playlist.insert(playlist_id.clone(), None);
-                    }
+                };
+                if let Some(filename) = orphan_filename {
+                    let _ = tokio::fs::remove_file(store.tracks_dir().join(filename)).await;
                 }
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    if let Ok((filename, _, _)) = dl_res {
-                        if !store.has_valid_track(track.id) {
-                            let _ = tokio::fs::remove_file(store.tracks_dir().join(filename)).await;
-                        }
-                    }
+                if !still_owner {
                     return;
                 }
-
-                match dl_res {
-                    Ok((filename, mime, bytes)) => {
-                        if store.is_playlist_present(&playlist_id) {
-                            store.record_track_downloaded(track.id, filename, mime, bytes);
-                        } else if !store.has_valid_track(track.id) {
-                            let _ = tokio::fs::remove_file(store.tracks_dir().join(filename)).await;
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(track_id = track.id, %err, "offline track download failed");
-                        lock_unpoison(&failed_ids).insert(track.id);
-                    }
-                }
             }
 
-            if !cancel_flag.load(Ordering::SeqCst) && store.has_valid_track(track.id) {
+            let should_fetch_cover = {
+                let guard = lock_unpoison(&state);
+                guard.is_owner(&playlist_id, run_id) && store.has_valid_track(track.id)
+            };
+            if should_fetch_cover {
                 // Artwork is optional. A CDN error must never turn playable audio into a failed download.
-                cache_cover(&ctx.http, &store, &track).await;
+                cache_cover(&ctx.http, &store, &track, Some(&cancel_flag)).await;
             }
-            if !cancel_flag.load(Ordering::SeqCst) && store.is_playlist_present(&playlist_id) {
-                let failed_snapshot = lock_unpoison(&failed_ids).clone();
-                let (completed, failed) = compute_counts(&tracks, &store, &failed_snapshot);
-                store.update_playlist_progress(
-                    &playlist_id,
-                    OfflinePlaylistState::Downloading,
-                    completed,
-                    failed,
-                );
+
+            let updated = {
+                let guard = lock_unpoison(&state);
+                if guard.is_owner(&playlist_id, run_id) && store.is_playlist_present(&playlist_id) {
+                    let failed_snapshot = lock_unpoison(&failed_ids).clone();
+                    let (completed, failed) = compute_counts(&tracks, &store, &failed_snapshot);
+                    store.update_playlist_progress(
+                        &playlist_id,
+                        OfflinePlaylistState::Downloading,
+                        completed,
+                        failed,
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
                 emit_overview_with(&store, &state, &events_tx);
             }
         });
@@ -413,24 +590,34 @@ async fn run_playlist_download(
 
     while join_set.join_next().await.is_some() {}
 
-    {
+    let finalized = {
         let mut guard = lock_unpoison(&state);
-        guard.cancel_flags.remove(&playlist_id);
-        guard.active_by_playlist.remove(&playlist_id);
-        guard.tasks.remove(&playlist_id);
-    }
-
-    if !cancel_flag.load(Ordering::SeqCst) && store.is_playlist_present(&playlist_id) {
-        let failed_snapshot = lock_unpoison(&failed_ids).clone();
-        let (completed, failed) = compute_counts(&tracks, &store, &failed_snapshot);
-        let status = if failed == 0 {
-            OfflinePlaylistState::Downloaded
-        } else if completed > 0 {
-            OfflinePlaylistState::Partial
+        guard.remove_run_from_active_tracks(run_id);
+        let is_owner = guard.is_owner(&playlist_id, run_id);
+        if guard
+            .runs
+            .get(&playlist_id)
+            .is_some_and(|r| r.run_id == run_id)
+        {
+            guard.runs.remove(&playlist_id);
+        }
+        if is_owner && store.is_playlist_present(&playlist_id) {
+            let failed_snapshot = lock_unpoison(&failed_ids).clone();
+            let (completed, failed) = compute_counts(&tracks, &store, &failed_snapshot);
+            let status = if failed == 0 {
+                OfflinePlaylistState::Downloaded
+            } else if completed > 0 {
+                OfflinePlaylistState::Partial
+            } else {
+                OfflinePlaylistState::Failed
+            };
+            store.update_playlist_progress(&playlist_id, status, completed, failed);
+            true
         } else {
-            OfflinePlaylistState::Failed
-        };
-        store.update_playlist_progress(&playlist_id, status, completed, failed);
+            false
+        }
+    };
+    if finalized {
         emit_overview_with(&store, &state, &events_tx);
     }
 }
@@ -447,22 +634,82 @@ fn allowed_cover(raw: &str) -> bool {
     })
 }
 
-async fn cover_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let response = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(7))
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    if !allowed_cover(response.url().as_str()) {
-        return None;
+fn classify_cover_status(status: reqwest::StatusCode) -> CoverFetchError {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+    {
+        CoverFetchError::Transient
+    } else {
+        CoverFetchError::Permanent
     }
-    read_bounded_bytes(response, MAX_COVER_BYTES).await.ok()
 }
 
-async fn cache_cover(http: &HttpClientFactory, store: &OfflineStore, track: &Track) -> bool {
+async fn cover_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, CoverFetchError> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|_| CoverFetchError::Transient)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(classify_cover_status(status));
+    }
+    if !allowed_cover(response.url().as_str()) {
+        return Err(CoverFetchError::Permanent);
+    }
+    read_bounded_bytes(response, MAX_COVER_BYTES)
+        .await
+        .map_err(|err| match err {
+            CoreError::Offline(_) => CoverFetchError::Transient,
+            _ => CoverFetchError::Permanent,
+        })
+}
+
+async fn fetch_url_with_backoff<F, Fut>(
+    url: &str,
+    config: CoverRepairConfig,
+    cancel_flag: Option<&AtomicBool>,
+    fetch: &F,
+) -> Result<Vec<u8>, CoverFetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, CoverFetchError>>,
+{
+    let mut backoff = config.initial_backoff;
+    let attempts = config.max_attempts.max(1);
+    for attempt in 0..attempts {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(CoverFetchError::Permanent);
+        }
+        match fetch(url.to_owned()).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(CoverFetchError::Permanent) => return Err(CoverFetchError::Permanent),
+            Err(CoverFetchError::Transient) => {
+                if attempt + 1 < attempts {
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                    backoff = backoff.saturating_mul(2).min(config.max_backoff);
+                }
+            }
+        }
+    }
+    Err(CoverFetchError::Transient)
+}
+
+async fn cache_cover_with<F, Fut>(
+    store: &OfflineStore,
+    track: &Track,
+    config: CoverRepairConfig,
+    cancel_flag: Option<&AtomicBool>,
+    fetch: &F,
+) -> bool
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, CoverFetchError>>,
+{
     let Some(url) = track
         .artwork_url
         .as_deref()
@@ -473,21 +720,43 @@ async fn cache_cover(http: &HttpClientFactory, store: &OfflineStore, track: &Tra
     if store.cover_path(track.id).is_some() {
         return true;
     }
-    let Ok(client) = http.client() else {
-        return false;
-    };
     let large = url.replace("-large.", "-t500x500.");
-    if let Some(bytes) = cover_bytes(&client, &large).await {
+    if let Ok(bytes) = fetch_url_with_backoff(&large, config, cancel_flag, fetch).await {
         if store.save_cover(track.id, &bytes) {
             return true;
         }
     }
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return false;
+    }
     if large != url {
-        if let Some(bytes) = cover_bytes(&client, url).await {
+        if let Ok(bytes) = fetch_url_with_backoff(url, config, cancel_flag, fetch).await {
             return store.save_cover(track.id, &bytes);
         }
     }
     false
+}
+
+async fn cache_cover(
+    http: &HttpClientFactory,
+    store: &OfflineStore,
+    track: &Track,
+    cancel_flag: Option<&AtomicBool>,
+) -> bool {
+    let Ok(client) = http.client() else {
+        return false;
+    };
+    let config = CoverRepairConfig {
+        concurrency: 1,
+        max_attempts: 2,
+        initial_backoff: Duration::from_millis(150),
+        max_backoff: Duration::from_millis(300),
+    };
+    cache_cover_with(store, track, config, cancel_flag, &|url| {
+        let client = client.clone();
+        async move { cover_bytes(&client, &url).await }
+    })
+    .await
 }
 
 fn compute_counts(
@@ -1009,4 +1278,900 @@ async fn finalize_part_file(
         return Err(CoreError::Other(err.to_string()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use tempfile::tempdir;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use uniplayer_core::SearchPage;
+    use uniplayer_library::{LocalLikesStore, LocalTracksStore, WithLocalLikes, WithLocalTracks};
+    use uniplayer_net::BuiltinProxyConfig;
+    use uniplayer_types::{
+        Page, PlaylistRelation, ProxyMode, ProxySettings, QueueSource, Resolved, SearchKind,
+        TrackDetails, User, UserIdOrMe, UserRef,
+    };
+
+    use super::*;
+    use crate::runtime::DynProvider;
+
+    fn sample_user() -> UserRef {
+        UserRef {
+            id: 1,
+            username: "Artist".to_string(),
+            permalink_url: "https://soundcloud.com/artist".to_string(),
+        }
+    }
+
+    fn sample_track(id: u64, title: &str, artwork_url: Option<&str>) -> Track {
+        Track {
+            id,
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            user: sample_user(),
+            duration_ms: 180_000,
+            artwork_url: artwork_url.map(str::to_string),
+            waveform_url: None,
+            permalink_url: format!("https://soundcloud.com/artist/track-{id}"),
+            playability: Playability::Ok,
+            genre: None,
+            tags: None,
+            plays: None,
+            likes: None,
+        }
+    }
+
+    fn sample_playlist(id: &str, title: &str, track_count: u64) -> Playlist {
+        Playlist {
+            id: id.to_string(),
+            title: title.to_string(),
+            user: sample_user(),
+            artwork_url: None,
+            track_count,
+            duration_ms: track_count * 180_000,
+            permalink_url: format!("https://soundcloud.com/artist/sets/{id}"),
+            is_album: false,
+            relation: Some(PlaylistRelation::Liked),
+            release_date: None,
+            genre: None,
+        }
+    }
+
+    struct DelayedStep<T> {
+        entered: Option<oneshot::Sender<()>>,
+        release: Option<oneshot::Receiver<()>>,
+        result: Result<T, CoreError>,
+    }
+
+    impl<T> DelayedStep<T> {
+        fn immediate(result: Result<T, CoreError>) -> Self {
+            Self {
+                entered: None,
+                release: None,
+                result,
+            }
+        }
+
+        fn gated(
+            result: Result<T, CoreError>,
+        ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let step = Self {
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+                result,
+            };
+            (step, entered_rx, release_tx)
+        }
+    }
+
+    #[derive(Default)]
+    struct MockOfflineProvider {
+        playlists: Mutex<HashMap<String, Playlist>>,
+        playlist_tracks_steps: Mutex<HashMap<String, VecDeque<DelayedStep<Vec<Track>>>>>,
+        stream_steps: Mutex<HashMap<u64, VecDeque<DelayedStep<StreamInfo>>>>,
+    }
+
+    impl MockOfflineProvider {
+        fn set_playlist(&self, playlist: Playlist) {
+            self.playlists
+                .lock()
+                .unwrap()
+                .insert(playlist.id.clone(), playlist);
+        }
+
+        fn push_playlist_tracks_step(&self, playlist_id: &str, step: DelayedStep<Vec<Track>>) {
+            self.playlist_tracks_steps
+                .lock()
+                .unwrap()
+                .entry(playlist_id.to_string())
+                .or_default()
+                .push_back(step);
+        }
+
+        fn push_stream_step(&self, track_id: u64, step: DelayedStep<StreamInfo>) {
+            self.stream_steps
+                .lock()
+                .unwrap()
+                .entry(track_id)
+                .or_default()
+                .push_back(step);
+        }
+    }
+
+    #[async_trait]
+    impl MusicProvider for MockOfflineProvider {
+        async fn get_me(&self) -> Result<Option<User>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_likes(&self, _cursor: Option<&str>) -> Result<Page<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_playlists(&self, _cursor: Option<&str>) -> Result<Page<Playlist>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_playlist(&self, id: &str) -> Result<Playlist, CoreError> {
+            self.playlists
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::Offline("offline".into()))
+        }
+        async fn get_playlist_tracks(
+            &self,
+            id: &str,
+            _cursor: Option<&str>,
+        ) -> Result<Page<Track>, CoreError> {
+            let step = self
+                .playlist_tracks_steps
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .and_then(VecDeque::pop_front);
+            let Some(step) = step else {
+                return Err(CoreError::Offline("offline".into()));
+            };
+            if let Some(entered) = step.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = step.release {
+                let _ = release.await;
+            }
+            step.result.map(|items| Page { items, next: None })
+        }
+        async fn get_user(&self, _id: u64) -> Result<User, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_likes(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<Page<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_tracks(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<Page<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_feed(&self, _cursor: Option<&str>) -> Result<Page<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_user_playlists(
+            &self,
+            _user_id: u64,
+            _cursor: Option<&str>,
+        ) -> Result<Page<Playlist>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_followings(
+            &self,
+            _user_id: UserIdOrMe,
+            _cursor: Option<&str>,
+        ) -> Result<Page<User>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn resolve(&self, _url: &str) -> Result<Resolved, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_tracks(&self, _ids: &[u64]) -> Result<Vec<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_source_ids(&self, _source: &QueueSource) -> Result<Vec<u64>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_track_details(&self, _track_id: u64) -> Result<TrackDetails, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_alternatives(
+            &self,
+            _track_id: u64,
+            _deep: bool,
+        ) -> Result<Vec<Track>, CoreError> {
+            Ok(Vec::new())
+        }
+        async fn get_related(&self, _track_id: u64) -> Result<Vec<Track>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn search(
+            &self,
+            _query: &str,
+            _kind: SearchKind,
+            _cursor: Option<&str>,
+        ) -> Result<SearchPage, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn search_suggestions(&self, _query: &str) -> Result<Vec<String>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_stream_url(&self, track_id: u64) -> Result<StreamInfo, CoreError> {
+            let step = self
+                .stream_steps
+                .lock()
+                .unwrap()
+                .get_mut(&track_id)
+                .and_then(VecDeque::pop_front);
+            let Some(step) = step else {
+                return Err(CoreError::Offline("offline".into()));
+            };
+            if let Some(entered) = step.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = step.release {
+                let _ = release.await;
+            }
+            step.result
+        }
+        async fn get_waveform(&self, _url: &str) -> Result<Vec<f32>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn get_liked_ids(&self, _refresh: bool) -> Result<Vec<u64>, CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn like(&self, _track_id: u64) -> Result<(), CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+        async fn unlike(&self, _track_id: u64) -> Result<(), CoreError> {
+            Err(CoreError::Offline("offline".into()))
+        }
+    }
+
+    async fn offline_test_http() -> Arc<HttpClientFactory> {
+        // Bind and immediately drop a local listener so any *.sndcdn.com cover request fails
+        // deterministically in <1 ms without DNS or real network access, while 127.0.0.1 audio
+        // servers stay directly reachable.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let http = HttpClientFactory::new(Some(BuiltinProxyConfig {
+            url: format!("http://127.0.0.1:{closed_port}"),
+            username: String::new(),
+            password: String::new(),
+        }));
+        http.apply_settings(
+            ProxySettings {
+                mode: ProxyMode::Builtin,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        Arc::new(http)
+    }
+
+    async fn spawn_audio_server(payload: &'static [u8]) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/audio.mp3"), handle)
+    }
+
+    fn build_harness(
+        dir: &Path,
+        provider_impl: Arc<dyn MusicProvider>,
+        http: Arc<HttpClientFactory>,
+    ) -> (
+        Arc<OfflineStore>,
+        Arc<OfflineDownloadManager>,
+        OfflineDownloadContext,
+        broadcast::Receiver<RuntimeEvent>,
+    ) {
+        let store = Arc::new(OfflineStore::open(dir.join("offline")));
+        let (events_tx, events_rx) = broadcast::channel(64);
+        let manager = Arc::new(OfflineDownloadManager::new(Arc::clone(&store), events_tx));
+        let local_tracks = Arc::new(LocalTracksStore::new(dir.to_path_buf()));
+        let local_likes = Arc::new(LocalLikesStore::new(dir.join("local-likes.json")));
+        let local_playlists = Arc::new(LocalPlaylistsStore::new(dir.join("local-playlists.json")));
+        let with_tracks = WithLocalTracks::new(DynProvider(provider_impl), (*local_tracks).clone());
+        let layered = Arc::new(WithLocalLikes::new(
+            with_tracks,
+            (*local_likes).clone(),
+            || false,
+        ));
+        let settings = Arc::new(JsonFile::new(
+            dir.join("settings.json"),
+            RendererState::default(),
+        ));
+        let ctx = OfflineDownloadContext {
+            provider: layered,
+            web_provider: None,
+            local_playlists,
+            settings,
+            http,
+        };
+        (store, manager, ctx, events_rx)
+    }
+
+    async fn wait_for_valid_track(store: &OfflineStore, track_id: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !store.has_valid_track(track_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for track {track_id} to be recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_playlist_state(
+        manager: &OfflineDownloadManager,
+        playlist_id: &str,
+        expected: OfflinePlaylistState,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pl) = manager
+                .overview()
+                .playlists
+                .into_iter()
+                .find(|p| p.playlist_id == playlist_id)
+            {
+                if pl.status == expected {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for playlist {playlist_id} to reach {expected:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_immediate_redownload_ignores_delayed_first_run_success() {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"mp3-audio-payload").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-1", "Race Playlist", 1));
+
+        let stale_track = sample_track(101, "Stale Run 1 Track", None);
+        let fresh_track = sample_track(202, "Fresh Run 2 Track", None);
+
+        let (step1_snapshot, run1_entered, run1_release) =
+            DelayedStep::gated(Ok(vec![stale_track]));
+        provider.push_playlist_tracks_step("pl-1", step1_snapshot);
+        provider.push_playlist_tracks_step("pl-1", DelayedStep::immediate(Ok(vec![fresh_track])));
+
+        let (step2_stream, run2_stream_entered, run2_stream_release) =
+            DelayedStep::gated(Ok(StreamInfo {
+                url: audio_url,
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            }));
+        provider.push_stream_step(202, step2_stream);
+
+        let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, http);
+
+        let m1 = Arc::clone(&manager);
+        let c1 = ctx.clone();
+        let run1_handle = tokio::spawn(async move { m1.start_playlist(&c1, "pl-1".into()).await });
+
+        run1_entered.await.unwrap();
+        let after_cancel = manager.cancel_playlist("pl-1");
+        assert!(after_cancel.playlists.is_empty());
+
+        let after_restart = manager.start_playlist(&ctx, "pl-1".into()).await.unwrap();
+        assert_eq!(after_restart.playlists.len(), 1);
+        assert_eq!(
+            after_restart.playlists[0].status,
+            OfflinePlaylistState::Downloading
+        );
+
+        run2_stream_entered.await.unwrap();
+        // Release run 1's snapshot only after run 2 has already started downloading track 202.
+        let _ = run1_release.send(());
+        let _ = run1_handle.await.unwrap();
+
+        let mid_ov = manager.overview();
+        assert_eq!(mid_ov.playlists.len(), 1);
+        assert_eq!(
+            mid_ov.playlists[0].status,
+            OfflinePlaylistState::Downloading
+        );
+        assert_eq!(mid_ov.playlists[0].active_track_id, Some(202));
+        assert_eq!(mid_ov.active_track_ids, vec![202]);
+        assert_eq!(
+            store.get_playlist_track_ids("pl-1").as_deref(),
+            Some(&[202][..])
+        );
+
+        let _ = run2_stream_release.send(());
+        wait_for_playlist_state(&manager, "pl-1", OfflinePlaylistState::Downloaded).await;
+
+        assert!(store.has_valid_track(202));
+        assert!(!store.has_valid_track(101));
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_immediate_redownload_ignores_delayed_first_run_error_and_allows_cancelling_new_run()
+     {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"mp3-audio-payload").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-err", "Error Race Playlist", 1));
+
+        let fresh_track = sample_track(303, "Fresh Track", None);
+        let (step1_snapshot, run1_entered, run1_release) =
+            DelayedStep::gated(Err(CoreError::Offline("timed out fetching list".into())));
+        provider.push_playlist_tracks_step("pl-err", step1_snapshot);
+        provider.push_playlist_tracks_step("pl-err", DelayedStep::immediate(Ok(vec![fresh_track])));
+
+        let (step2_stream, run2_stream_entered, run2_stream_release) =
+            DelayedStep::gated(Ok(StreamInfo {
+                url: audio_url,
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            }));
+        provider.push_stream_step(303, step2_stream);
+
+        let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, http);
+
+        let m1 = Arc::clone(&manager);
+        let c1 = ctx.clone();
+        let run1_handle =
+            tokio::spawn(async move { m1.start_playlist(&c1, "pl-err".into()).await });
+
+        run1_entered.await.unwrap();
+        let _ = manager.cancel_playlist("pl-err");
+        let _ = manager.start_playlist(&ctx, "pl-err".into()).await.unwrap();
+        run2_stream_entered.await.unwrap();
+
+        // First run fails while fetching the playlist track list AFTER run 2 has started.
+        let _ = run1_release.send(());
+        let run1_res = run1_handle.await.unwrap();
+        assert!(run1_res.is_err());
+
+        // Run 2's active state and cancel flag must still be intact.
+        let mid_ov = manager.overview();
+        assert_eq!(mid_ov.playlists.len(), 1);
+        assert_eq!(mid_ov.playlists[0].active_track_id, Some(303));
+        assert_eq!(mid_ov.active_track_ids, vec![303]);
+
+        // Cancelling the new run must still work cleanly.
+        let cancelled_ov = manager.cancel_playlist("pl-err");
+        assert!(cancelled_ov.playlists.is_empty());
+        assert!(cancelled_ov.active_track_ids.is_empty());
+
+        let _ = run2_stream_release.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!store.is_playlist_present("pl-err"));
+        assert!(!store.has_valid_track(303));
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn late_track_completion_from_cancelled_run_never_clears_new_run_active_track() {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"mp3-bytes").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-late", "Late Track Playlist", 2));
+
+        let t1 = sample_track(401, "Shared Id", None);
+        let t2 = sample_track(402, "Second", None);
+        provider.push_playlist_tracks_step("pl-late", DelayedStep::immediate(Ok(vec![t1.clone()])));
+        provider.push_playlist_tracks_step("pl-late", DelayedStep::immediate(Ok(vec![t1, t2])));
+
+        let (run1_stream, run1_stream_entered, run1_stream_release) =
+            DelayedStep::gated(Ok(StreamInfo {
+                url: audio_url.clone(),
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            }));
+        let (run2_stream_1, run2_stream_entered, run2_stream_release) =
+            DelayedStep::gated(Ok(StreamInfo {
+                url: audio_url.clone(),
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            }));
+        provider.push_stream_step(401, run1_stream);
+        provider.push_stream_step(401, run2_stream_1);
+        provider.push_stream_step(
+            402,
+            DelayedStep::immediate(Ok(StreamInfo {
+                url: audio_url,
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            })),
+        );
+
+        let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, http);
+
+        let _ = manager
+            .start_playlist(&ctx, "pl-late".into())
+            .await
+            .unwrap();
+        run1_stream_entered.await.unwrap();
+        assert!(manager.overview().active_track_ids.contains(&401));
+
+        let _ = manager.cancel_playlist("pl-late");
+        let _ = manager
+            .start_playlist(&ctx, "pl-late".into())
+            .await
+            .unwrap();
+        run2_stream_entered.await.unwrap();
+        assert!(manager.overview().active_track_ids.contains(&401));
+
+        // Let run 1 finish its stream resolution and exit its background task.
+        let _ = run1_stream_release.send(());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Run 2 must still own active_track_ids containing 401 and playlist status Downloading.
+        let mid = manager.overview();
+        assert!(mid.active_track_ids.contains(&401));
+        assert_eq!(mid.playlists.len(), 1);
+        assert_eq!(mid.playlists[0].status, OfflinePlaylistState::Downloading);
+
+        let _ = run2_stream_release.send(());
+        wait_for_playlist_state(&manager, "pl-late", OfflinePlaylistState::Downloaded).await;
+        assert!(store.has_valid_track(401));
+        assert!(store.has_valid_track(402));
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_track_survives_removing_one_playlist_while_second_downloads() {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"shared-audio-bytes").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-a", "Playlist A", 2));
+        provider.set_playlist(sample_playlist("pl-b", "Playlist B", 2));
+
+        let shared = sample_track(
+            100,
+            "Shared",
+            Some("https://i1.sndcdn.com/shared-large.jpg"),
+        );
+        let only_a = sample_track(101, "Only A", None);
+        let only_b = sample_track(102, "Only B", None);
+
+        provider.push_playlist_tracks_step(
+            "pl-a",
+            DelayedStep::immediate(Ok(vec![shared.clone(), only_a])),
+        );
+        provider
+            .push_playlist_tracks_step("pl-b", DelayedStep::immediate(Ok(vec![shared, only_b])));
+
+        // Both playlists start downloading shared track 100 concurrently; cancelling pl-a must
+        // keep 100 active for pl-b.
+        let (stream_a_100, a100_entered, a100_release) = DelayedStep::gated(Ok(StreamInfo {
+            url: audio_url.clone(),
+            protocol: StreamProtocol::Progressive,
+            mime: "audio/mpeg".into(),
+            snipped: false,
+        }));
+        let (stream_b_100, b100_entered, b100_release) = DelayedStep::gated(Ok(StreamInfo {
+            url: audio_url.clone(),
+            protocol: StreamProtocol::Progressive,
+            mime: "audio/mpeg".into(),
+            snipped: false,
+        }));
+        let (stream_b_102, b102_entered, b102_release) = DelayedStep::gated(Ok(StreamInfo {
+            url: audio_url,
+            protocol: StreamProtocol::Progressive,
+            mime: "audio/mpeg".into(),
+            snipped: false,
+        }));
+        provider.push_stream_step(100, stream_a_100);
+        provider.push_stream_step(100, stream_b_100);
+        provider.push_stream_step(102, stream_b_102);
+
+        let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, http);
+
+        let _ = manager.start_playlist(&ctx, "pl-a".into()).await.unwrap();
+        a100_entered.await.unwrap();
+        let _ = manager.start_playlist(&ctx, "pl-b".into()).await.unwrap();
+        b100_entered.await.unwrap();
+
+        let _ = manager.cancel_playlist("pl-a");
+        let _ = a100_release.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Track 100 remains actively owned by pl-b even after pl-a's task cleans up.
+        assert!(manager.overview().active_track_ids.contains(&100));
+
+        let _ = b100_release.send(());
+        wait_for_valid_track(&store, 100).await;
+        b102_entered.await.unwrap();
+        assert!(store.save_cover(100, b"\xff\xd8\xff\xe0shared-cover"));
+
+        // Add pl-c sharing track 100 alongside downloading pl-b, then remove pl-c mid-download.
+        let _ = store.upsert_playlist_start(
+            sample_playlist("pl-c", "Playlist C", 2),
+            vec![
+                sample_track(
+                    100,
+                    "Shared",
+                    Some("https://i1.sndcdn.com/shared-large.jpg"),
+                ),
+                sample_track(101, "Only C", None),
+            ],
+        );
+        std::fs::write(store.tracks_dir().join("101.mp3"), b"only-c").unwrap();
+        store.record_track_downloaded(101, "101.mp3".into(), "audio/mpeg".into(), 6);
+        store.update_playlist_progress("pl-c", OfflinePlaylistState::Downloaded, 2, 0);
+
+        let after_remove = manager.remove_playlist("pl-c");
+        assert_eq!(after_remove.playlists.len(), 1);
+        assert_eq!(after_remove.playlists[0].playlist_id, "pl-b");
+        assert!(!store.has_valid_track(101));
+        assert!(store.has_valid_track(100));
+        assert!(store.cover_path(100).is_some());
+
+        let _ = b102_release.send(());
+        wait_for_playlist_state(&manager, "pl-b", OfflinePlaylistState::Downloaded).await;
+
+        assert!(store.has_valid_track(100));
+        assert!(store.has_valid_track(102));
+        assert!(store.cover_path(100).is_some());
+        assert!(store.track_stream_info(100).is_some());
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cover_repair_skips_cached_bounds_concurrency_retries_and_survives_three_failures() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(OfflineStore::open(dir.path().join("offline")));
+        let (events_tx, _) = broadcast::channel(16);
+        let manager = OfflineDownloadManager::new(Arc::clone(&store), events_tx);
+
+        let tracks: Vec<Track> = (1..=8)
+            .map(|id| {
+                let url = format!("https://i1.sndcdn.com/artworks-{id}-large.jpg");
+                sample_track(id, &format!("Track {id}"), Some(&url))
+            })
+            .collect();
+        let _ = store.upsert_playlist_start(sample_playlist("cov", "Covers", 8), tracks);
+        for id in 1..=8 {
+            let filename = format!("{id}.mp3");
+            std::fs::write(store.tracks_dir().join(&filename), b"audio").unwrap();
+            store.record_track_downloaded(id, filename, "audio/mpeg".into(), 5);
+        }
+        // Track 1 already has a cached cover and must never trigger a network fetch.
+        assert!(store.save_cover(1, b"\xff\xd8\xff\xe0cached-1"));
+        store.update_playlist_progress("cov", OfflinePlaylistState::Downloaded, 8, 0);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+
+        let in_flight_c = Arc::clone(&in_flight);
+        let max_in_flight_c = Arc::clone(&max_in_flight);
+        let attempts_c = Arc::clone(&attempts);
+
+        let config = CoverRepairConfig {
+            concurrency: 3,
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        };
+
+        let result = manager
+            .covers_with(true, config, move |url| {
+                let in_flight = Arc::clone(&in_flight_c);
+                let max_in_flight = Arc::clone(&max_in_flight_c);
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, Ordering::SeqCst);
+                    let attempt = {
+                        let mut guard = attempts.lock().unwrap();
+                        let count = guard.entry(url.clone()).or_insert(0);
+                        *count += 1;
+                        *count
+                    };
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    if url.contains("artworks-2-")
+                        || url.contains("artworks-3-")
+                        || url.contains("artworks-4-")
+                    {
+                        return Err(CoverFetchError::Permanent);
+                    }
+                    if url.contains("artworks-5-") && attempt < 3 {
+                        return Err(CoverFetchError::Transient);
+                    }
+                    Ok(b"\xff\xd8\xff\xe0repaired-jpeg".to_vec())
+                }
+            })
+            .await;
+
+        let attempts_guard = attempts.lock().unwrap();
+        assert!(!attempts_guard.contains_key("https://i1.sndcdn.com/artworks-1-large.jpg"));
+        assert!(!attempts_guard.contains_key("https://i1.sndcdn.com/artworks-1-t500x500.jpg"));
+        // Track 5 retried transient errors up to attempt 3.
+        assert_eq!(
+            attempts_guard.get("https://i1.sndcdn.com/artworks-5-t500x500.jpg"),
+            Some(&3)
+        );
+        drop(attempts_guard);
+
+        assert!(max_in_flight.load(Ordering::SeqCst) <= 3);
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
+
+        assert!(result["https://i1.sndcdn.com/artworks-1-large.jpg"].is_some());
+        assert!(result["https://i1.sndcdn.com/artworks-2-large.jpg"].is_none());
+        assert!(result["https://i1.sndcdn.com/artworks-3-large.jpg"].is_none());
+        assert!(result["https://i1.sndcdn.com/artworks-4-large.jpg"].is_none());
+        // Tracks 5..=8 all succeeded in the same pass after 3 failures.
+        for id in 5..=8 {
+            let key = format!("https://i1.sndcdn.com/artworks-{id}-large.jpg");
+            assert!(
+                result.get(&key).and_then(Option::as_ref).is_some(),
+                "expected cover {id} to be repaired in the same pass"
+            );
+            assert!(store.cover_path(id).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cover_fetch_failure_never_fails_audio_download() {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"playable-audio").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-cov-err", "Broken Art", 1));
+        let track = sample_track(
+            50,
+            "Audio First",
+            Some("https://i1.sndcdn.com/unreachable-large.jpg"),
+        );
+        provider.push_playlist_tracks_step("pl-cov-err", DelayedStep::immediate(Ok(vec![track])));
+        provider.push_stream_step(
+            50,
+            DelayedStep::immediate(Ok(StreamInfo {
+                url: audio_url,
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            })),
+        );
+
+        let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, http);
+        let _ = manager
+            .start_playlist(&ctx, "pl-cov-err".into())
+            .await
+            .unwrap();
+        wait_for_playlist_state(&manager, "pl-cov-err", OfflinePlaylistState::Downloaded).await;
+
+        let ov = manager.overview();
+        assert_eq!(ov.playlists[0].completed, 1);
+        assert_eq!(ov.playlists[0].failed, 0);
+        assert!(store.has_valid_track(50));
+        assert!(store.cover_path(50).is_none());
+
+        manager.shutdown().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_start_offline_playback_and_lookup_work_without_network() {
+        let dir = tempdir().unwrap();
+        let http = offline_test_http().await;
+        let (audio_url, server_handle) = spawn_audio_server(b"offline-cold-start-audio").await;
+        let provider = Arc::new(MockOfflineProvider::default());
+        provider.set_playlist(sample_playlist("pl-cold", "Flight Mix", 1));
+        let track = sample_track(
+            60,
+            "Offline Ready",
+            Some("https://i1.sndcdn.com/cold-large.jpg"),
+        );
+        provider.push_playlist_tracks_step("pl-cold", DelayedStep::immediate(Ok(vec![track])));
+        provider.push_stream_step(
+            60,
+            DelayedStep::immediate(Ok(StreamInfo {
+                url: audio_url,
+                protocol: StreamProtocol::Progressive,
+                mime: "audio/mpeg".into(),
+                snipped: false,
+            })),
+        );
+
+        {
+            let (store, manager, ctx, _rx) = build_harness(dir.path(), provider, Arc::clone(&http));
+            let _ = manager
+                .start_playlist(&ctx, "pl-cold".into())
+                .await
+                .unwrap();
+            wait_for_playlist_state(&manager, "pl-cold", OfflinePlaylistState::Downloaded).await;
+            assert!(store.save_cover(60, b"\x89PNG\r\n\x1a\ncold-cover"));
+            store.flush();
+            manager.shutdown().await;
+        }
+        server_handle.abort();
+
+        // Simulate cold start in airplane mode: brand-new OfflineStore + OfflineDownloadManager
+        // with an always-offline provider and no network server.
+        let offline_provider = Arc::new(MockOfflineProvider::default());
+        let (cold_store, cold_manager, _cold_ctx, _rx) =
+            build_harness(dir.path(), offline_provider, Arc::clone(&http));
+
+        let ov = cold_manager.overview();
+        assert_eq!(ov.playlists.len(), 1);
+        assert_eq!(ov.playlists[0].status, OfflinePlaylistState::Downloaded);
+        assert_eq!(ov.track_ids, vec![60]);
+        assert!(cold_store.has_valid_track(60));
+        assert_eq!(
+            cold_store.get_playlist("pl-cold").map(|p| p.title),
+            Some("Flight Mix".to_string())
+        );
+        assert_eq!(cold_store.get_playlist_track_ids("pl-cold"), Some(vec![60]));
+
+        let stream = cold_store.track_stream_info(60).unwrap();
+        assert!(stream.url.starts_with("file://"));
+        let disk_path = Url::parse(&stream.url).unwrap().to_file_path().unwrap();
+        assert_eq!(
+            std::fs::read(disk_path).unwrap(),
+            b"offline-cold-start-audio"
+        );
+
+        let covers = cold_manager.covers(&http, false).await;
+        assert_eq!(
+            covers.get("https://i1.sndcdn.com/cold-large.jpg"),
+            Some(&cold_store.cover_path(60))
+        );
+    }
 }

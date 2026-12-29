@@ -301,6 +301,14 @@ export const RENDERER_DEFAULTS: RendererState = {
   player: null,
 };
 
+export type LyricsSyncUnavailableReason = "disabled" | "missingModel" | "unsupported";
+
+export type LyricsSyncBefore =
+  | { state: "miss" }
+  | { state: "ready"; result: SyncResult }
+  | { state: "noMatch" }
+  | { state: "unavailable"; reason?: LyricsSyncUnavailableReason };
+
 export interface InvokeMap {
   "auth:status": () => AuthStatus;
   "auth:logout": () => AuthStatus;
@@ -357,10 +365,12 @@ export interface InvokeMap {
   /** starts the model download (progress comes as lyricsSync:status events) */
   "lyricsSync:download": () => LyricsSyncStatus;
   "lyricsSync:deleteModel": () => LyricsSyncStatus;
-  /** a song worked out before: its result, null when the words didn't fit it, undefined when not done yet */
-  "lyricsSync:before": (q: SyncRequest) => SyncResult | null | undefined;
+  /** a song worked out before: explicit state (miss, ready, noMatch, or unavailable with reason) */
+  "lyricsSync:before": (q: SyncRequest) => LyricsSyncBefore;
   /** matches the words to the sound (mono, 16 kHz); null when they don't fit it */
-  "lyricsSync:run": (q: SyncRequest, pcm: Float32Array) => SyncResult | null;
+  "lyricsSync:run": (q: SyncRequest, pcm: Float32Array, force?: boolean) => SyncResult | null;
+  /** cancels an in-flight lyrics auto-sync run so it does not cache a negative result */
+  "lyricsSync:cancel": () => void;
   "data:feed": (cursor: string | null) => Page<Track>;
   /** `refresh`: read them again from SoundCloud (after liking on the site) */
   "data:likedIds": (refresh?: boolean) => number[];
@@ -711,6 +721,7 @@ export const INVOKE_CHANNELS = [
   "lyricsSync:deleteModel",
   "lyricsSync:before",
   "lyricsSync:run",
+  "lyricsSync:cancel",
   "data:feed",
   "data:likedIds",
   "data:setLiked",

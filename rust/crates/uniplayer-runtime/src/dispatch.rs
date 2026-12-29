@@ -1523,11 +1523,21 @@ impl UniPlayerRuntime {
                 ok_json(items)
             }
 
-            "lyricsSync:status" => ok_json(self.lyrics_sync.status()),
+            "lyricsSync:status" => {
+                if !self.host.capabilities().supports_whisper_desktop {
+                    return ok_json(self.lyrics_sync.unavailable_status(
+                        "Local lyrics auto-sync is not available on this platform",
+                    ));
+                }
+                ok_json(self.lyrics_sync.status())
+            }
             "lyricsSync:download" => {
-                if !self.settings.get().prefs.auto_sync_lyrics
-                    || !self.host.capabilities().supports_whisper_desktop
-                {
+                if !self.host.capabilities().supports_whisper_desktop {
+                    return ok_json(self.lyrics_sync.unavailable_status(
+                        "Local lyrics auto-sync is not available on this platform",
+                    ));
+                }
+                if !self.settings.get().prefs.auto_sync_lyrics {
                     return ok_json(self.lyrics_sync.status());
                 }
                 let status = self.lyrics_sync.download_model();
@@ -1535,21 +1545,20 @@ impl UniPlayerRuntime {
                 ok_json(status)
             }
             "lyricsSync:deleteModel" => {
+                if !self.host.capabilities().supports_whisper_desktop {
+                    return ok_json(self.lyrics_sync.unavailable_status(
+                        "Local lyrics auto-sync is not available on this platform",
+                    ));
+                }
                 let status = self.lyrics_sync.delete_model();
                 self.emit_typed(channels::LYRICS_SYNC_STATUS, &status);
                 ok_json(status)
             }
             "lyricsSync:before" => {
                 let req: SyncRequest = arg(args, 0)?;
-                if !self.settings.get().prefs.auto_sync_lyrics
-                    || !self.host.capabilities().supports_whisper_desktop
-                {
-                    return ok_null();
-                }
-                match self.lyrics_sync.synced_before(&req) {
-                    Some(Some(res)) => ok_json(res),
-                    Some(None) | None => ok_null(),
-                }
+                let enabled = self.settings.get().prefs.auto_sync_lyrics;
+                let supported = self.host.capabilities().supports_whisper_desktop;
+                ok_json(self.lyrics_sync.before(&req, enabled, supported))
             }
             "lyricsSync:run" => {
                 // Respect the AI voice-to-text disable flag and platform capability matrix:
@@ -1561,12 +1570,20 @@ impl UniPlayerRuntime {
                 }
                 let req: SyncRequest = arg(args, 0)?;
                 let pcm: Vec<f32> = arg(args, 1)?;
-                let res = self
+                let force = opt_arg::<bool>(args, 2)?.unwrap_or(false);
+                match self
                     .lyrics_sync
-                    .sync_words(&req, &pcm)
+                    .sync_words_with_force(&req, &pcm, force)
                     .await
-                    .map_err(|e| AppErrorInfo::new(ErrorCode::Unavailable, e.to_string()))?;
-                ok_json(res)
+                {
+                    Ok(res) => ok_json(res),
+                    Err(uniplayer_lyrics::LyricsSyncError::Cancelled) => ok_null(),
+                    Err(err) => Err(AppErrorInfo::new(ErrorCode::Unavailable, err.to_string())),
+                }
+            }
+            "lyricsSync:cancel" => {
+                self.lyrics_sync.cancel();
+                ok_null()
             }
 
             "import:read" => {

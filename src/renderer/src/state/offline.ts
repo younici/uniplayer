@@ -49,38 +49,118 @@ export const useOffline = create<OfflineStore>((set) => {
   };
 });
 
-let initialized = false;
-let coverRevision = 0;
-let repairing = false;
-
-async function refreshCovers(repair = false): Promise<void> {
-  const revision = ++coverRevision;
-  const covers = await call("offline:covers", repair).catch(() => null);
-  if (!covers || revision !== coverRevision) return;
-  const entries = new Map<string, string>();
-  let missing = false;
-  for (const [original, path] of Object.entries(covers)) {
-    if (!path) {
-      missing = true;
-      continue;
-    }
-    const asset = localAssetUrl(path);
-    if (asset) entries.set(original, asset);
-  }
-  setOfflineArtwork(entries);
-  // Visible rows may have tried to load before the offline index arrived.
-  for (const img of document.querySelectorAll<HTMLImageElement>("img[data-missing-cover]")) {
-    const local = artwork(img.src, "large");
-    if (local && local !== img.src) {
-      delete img.dataset.missingCover;
-      img.src = local;
-    }
-  }
-  if (!repair && missing && navigator.onLine && !repairing) {
-    repairing = true;
-    void refreshCovers(true).finally(() => { repairing = false; });
-  }
+export interface CoverSyncDeps {
+  fetchCovers: (repair: boolean) => Promise<Record<string, string | null> | null>;
+  isOnline: () => boolean;
+  applyCovers: (covers: Record<string, string | null>) => boolean;
 }
+
+export interface CoverSyncController {
+  sync: (forceRepair?: boolean) => Promise<void>;
+  resumeIfPending: () => Promise<void>;
+  hasPendingRepair: () => boolean;
+}
+
+/**
+ * Serializes cover cache hydration and background repair passes so concurrent `offline:changed`
+ * or `online` events never discard an in-flight repair result and pending missing covers resume
+ * cleanly once connectivity returns.
+ */
+export function createCoverSyncController(deps: CoverSyncDeps): CoverSyncController {
+  let inFlight: Promise<void> | null = null;
+  let pendingRepair = false;
+  let queuedMode: "none" | "check" | "repair" = "none";
+
+  async function runLoop(initialMode: "check" | "repair"): Promise<void> {
+    let mode: "check" | "repair" = initialMode;
+    while (true) {
+      if (mode === "check") {
+        const covers = await deps.fetchCovers(false).catch(() => null);
+        if (covers) {
+          pendingRepair = deps.applyCovers(covers);
+        }
+        if (pendingRepair && deps.isOnline()) {
+          if (queuedMode === "check") queuedMode = "none";
+          mode = "repair";
+          continue;
+        }
+      } else if (deps.isOnline()) {
+        const covers = await deps.fetchCovers(true).catch(() => null);
+        if (covers) {
+          pendingRepair = deps.applyCovers(covers);
+        }
+      } else {
+        const covers = await deps.fetchCovers(false).catch(() => null);
+        if (covers) {
+          pendingRepair = deps.applyCovers(covers);
+        }
+      }
+
+      if (queuedMode === "none") break;
+      mode = queuedMode;
+      queuedMode = "none";
+    }
+  }
+
+  function sync(forceRepair = false): Promise<void> {
+    if (inFlight) {
+      if (forceRepair) {
+        queuedMode = "repair";
+      } else if (queuedMode === "none") {
+        queuedMode = "check";
+      }
+      return inFlight;
+    }
+
+    const mode = forceRepair ? "repair" : "check";
+    inFlight = runLoop(mode).finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  }
+
+  function resumeIfPending(): Promise<void> {
+    if (!pendingRepair || !deps.isOnline()) {
+      return inFlight ?? Promise.resolve();
+    }
+    return sync(true);
+  }
+
+  return {
+    sync,
+    resumeIfPending,
+    hasPendingRepair: () => pendingRepair,
+  };
+}
+
+let initialized = false;
+
+const coverSync = createCoverSyncController({
+  fetchCovers: (repair) => call("offline:covers", repair),
+  isOnline: () => navigator.onLine,
+  applyCovers: (covers) => {
+    const entries = new Map<string, string>();
+    let missing = false;
+    for (const [original, path] of Object.entries(covers)) {
+      if (!path) {
+        missing = true;
+        continue;
+      }
+      const asset = localAssetUrl(path);
+      if (asset) entries.set(original, asset);
+    }
+    setOfflineArtwork(entries);
+    // Visible rows may have tried to load before the offline index arrived.
+    for (const img of document.querySelectorAll<HTMLImageElement>("img[data-missing-cover]")) {
+      const local = artwork(img.src, "large");
+      if (local && local !== img.src) {
+        delete img.dataset.missingCover;
+        img.src = local;
+      }
+    }
+    return missing;
+  },
+});
 
 // Some covers have only the original 100 px variant in the WebView HTTP cache.
 function retryCover(event: Event) {
@@ -96,13 +176,24 @@ export function initOffline() {
   if (initialized) return;
   initialized = true;
   document.addEventListener("error", retryCover, true);
-  window.addEventListener("online", () => void refreshCovers());
+  window.addEventListener("online", () => void coverSync.sync(coverSync.hasPendingRepair()));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      void coverSync.resumeIfPending();
+    }
+  });
   useOffline.subscribe((state, previous) => {
     // Never scan the whole library for each progress tick.
     if (state.activeTrackIds.size || state.playlists.some((p) => p.status === "downloading" || p.status === "queued")) return;
-    if (!previous.ready || state.trackCount !== previous.trackCount || previous.activeTrackIds.size ||
-        previous.playlists.some((p) => p.status === "downloading" || p.status === "queued")) {
-      void refreshCovers();
+    if (
+      !previous.ready ||
+      state.trackCount !== previous.trackCount ||
+      state.playlists.length !== previous.playlists.length ||
+      previous.activeTrackIds.size ||
+      previous.playlists.some((p) => p.status === "downloading" || p.status === "queued") ||
+      (coverSync.hasPendingRepair() && navigator.onLine)
+    ) {
+      void coverSync.sync(false);
     }
   });
   on("offline:changed", (overview) => {

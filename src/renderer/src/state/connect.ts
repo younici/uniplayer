@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { isLocalTrack, type ConnectCommand, type ConnectDevice, type ConnectPlayback, type ConnectState, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { call, on } from "@/lib/sky";
-import { inRoom, player, usePlayer } from "./player";
+import { applyIncomingConnectCommand, didConnectSnapshotChange, isLocalIdle, isRemoteDeviceAvailable, wasDisplacedByRemote } from "@/lib/transport";
+import { inRoom, localPlayer, usePlayer } from "./player";
 
 /**
  * Renderer side of multi-device control. It mirrors the hub state pushed by the Rust client,
@@ -60,7 +61,7 @@ async function sendCommand(cmd: ConnectCommand, target: number | undefined, debo
         resolve(true);
       });
     });
-    if (cancelled || !connectActions.isRemoteControlling() || (target !== undefined && useConnect.getState().state.activeDevice !== target)) return;
+    if (cancelled || inRoom() || !isRemoteDeviceAvailable(useConnect.getState().state) || (target !== undefined && useConnect.getState().state.activeDevice !== target)) return;
   }
   const before = useConnect.getState().state;
   const device = target ?? before.activeDevice;
@@ -77,7 +78,7 @@ async function settleRemoteControls() {
   if (!before) return;
   const updated = () => {
     const { state } = useConnect.getState();
-    return !state.connected || state.activeDevice !== before.target || state.playback?.at !== before.at;
+    return !isRemoteDeviceAvailable(state) || state.activeDevice !== before.target || state.playback?.at !== before.at;
   };
   if (!updated()) {
     await new Promise<void>((resolve, reject) => {
@@ -100,7 +101,7 @@ async function settleRemoteControls() {
 export const connectActions = {
   async transferTo(deviceId?: number): Promise<void> {
     const source = useConnect.getState().state.activeDevice;
-    if (connectActions.isRemoteControlling()) await settleRemoteControls();
+    if (!inRoom() && isRemoteDeviceAvailable(useConnect.getState().state)) await settleRemoteControls();
     const { state } = useConnect.getState();
     if (!state.connected || state.activeDevice !== source || inRoom()) throw new Error("Connect unavailable");
     const p = usePlayer.getState();
@@ -115,6 +116,15 @@ export const connectActions = {
       await call("connect:push", snapshot, false);
     }
     await call("connect:transfer", deviceId, state.playback ? undefined : snapshot);
+    if (deviceId !== undefined && deviceId !== state.selfId) {
+      // Handoff to another device: stop local playback without pushing a stale paused state back over the transfer.
+      handedOff = true;
+      window.clearTimeout(pushTimer);
+      pendingClaim = false;
+      pauseLocalWithoutPush();
+    } else {
+      handedOff = false;
+    }
   },
   async command(cmd: ConnectCommand, targetDevice?: number, debounce = false): Promise<void> {
     const request = sendCommand(cmd, targetDevice, debounce);
@@ -127,7 +137,7 @@ export const connectActions = {
   },
   isRemoteControlling(): boolean {
     const { state } = useConnect.getState();
-    return state.connected && state.activeDevice !== null && state.selfId !== null && state.activeDevice !== state.selfId && !inRoom();
+    return !inRoom() && isRemoteDeviceAvailable(state) && isLocalIdle(usePlayer.getState().status);
   },
   activeDeviceInfo(): ConnectDevice | null {
     const { state } = useConnect.getState();
@@ -195,8 +205,17 @@ let remoteGuardMaxTimer = 0;
 let pushTimer = 0;
 let positionTimer = 0;
 let pendingClaim = false;
+let handedOff = false;
 let wasPlaying = false;
 let lastKey = "";
+
+function pauseLocalWithoutPush() {
+  const p = usePlayer.getState();
+  if (p.status !== "playing" && p.status !== "loading") return;
+  wasPlaying = false;
+  localPlayer.pause();
+  lastKey = playerKey();
+}
 
 function pushNow(claim: boolean, positionOverride?: number) {
   const { state } = useConnect.getState();
@@ -231,7 +250,7 @@ function finishRemoteGuard() {
   wasPlaying = p.status === "playing";
   lastKey = playerKey();
   // Report the settled authoritative state without re-claiming so remote controllers stay in sync.
-  if (isActiveDevice()) pushNow(false);
+  if (!handedOff && isActiveDevice()) pushNow(false);
 }
 
 function beginRemoteGuard() {
@@ -253,76 +272,40 @@ function applyCommand(cmd: ConnectCommand) {
   if (inRoom()) return;
   if (cmd.op === "transfer" && !cmd.playback) return;
   beginRemoteGuard();
-  switch (cmd.op) {
-    case "play":
-      player.play();
-      break;
-    case "pause":
-      player.pause();
-      break;
-    case "toggle":
-      player.toggle();
-      break;
-    case "next":
-      player.next();
-      break;
-    case "prev":
-      player.prev();
-      break;
-    case "seek":
-      player.seek(Math.max(0, cmd.position));
-      break;
-    case "volume":
-      player.setVolume(cmd.volume);
-      if (cmd.muted !== undefined) player.setMuted(cmd.muted);
-      break;
-    case "shuffle":
-      if (usePlayer.getState().shuffle !== cmd.shuffle) player.toggleShuffle();
-      break;
-    case "repeat":
-      player.setRepeat(cmd.repeat);
-      break;
-    case "playTrack": {
-      remotePendingTransfer = true;
-      const queue = cmd.queue?.length ? cmd.queue : [cmd.track];
-      const idx = cmd.index !== undefined && cmd.index >= 0 && cmd.index < queue.length ? cmd.index : 0;
-      player.playFrom(queue, idx, { kind: "static" });
-      break;
-    }
-    case "queueAdd":
-      if (cmd.next) player.playNext(cmd.track);
-      else player.addToQueue(cmd.track);
-      break;
-    case "transfer": {
-      const pb = cmd.playback;
-      if (!pb) return;
-      remotePendingTransfer = true;
-      const queue = pb.queue.length ? pb.queue : pb.track ? [pb.track] : [];
-      let index = pb.index;
-      if (queue.length && (index < 0 || index >= queue.length)) {
-        const match = pb.track ? queue.findIndex((t) => t.id === pb.track!.id) : -1;
-        index = match >= 0 ? match : 0;
-      }
-      player.applyTransfer(queue, index, {
-        position: Math.max(0, pb.position),
-        playing: pb.playing,
-        volume: pb.volume,
-        muted: pb.muted,
-        shuffle: pb.shuffle,
-        repeat: pb.repeat,
-      });
-      break;
-    }
+  if (cmd.op === "playTrack" || cmd.op === "transfer") {
+    remotePendingTransfer = true;
+    handedOff = false;
   }
+  applyIncomingConnectCommand(cmd, localPlayer, {
+    inRoom: inRoom(),
+    currentShuffle: usePlayer.getState().shuffle,
+  });
 }
 
 function handleIncomingConnectState(next: ConnectState) {
   const prev = useConnect.getState().state;
-  if (!next.connected || next.activeDevice !== prev.activeDevice || next.selfId !== prev.selfId) {
+  const prevRemote = isRemoteDeviceAvailable(prev);
+  const nextRemote = isRemoteDeviceAvailable(next);
+  if (!next.connected || next.activeDevice !== prev.activeDevice || next.selfId !== prev.selfId || (prevRemote && !nextRemote)) {
     for (const cancel of delayed.values()) cancel();
     awaitingPlayback = null;
   }
-  useConnect.setState({ state: next, receivedAt: performance.now() });
+  if (next.connected && next.selfId !== null && next.activeDevice === next.selfId) {
+    handedOff = false;
+  }
+  const snapshotChanged = prev === EMPTY_STATE || didConnectSnapshotChange(prev, next);
+  useConnect.setState({
+    state: next,
+    receivedAt: snapshotChanged ? performance.now() : useConnect.getState().receivedAt,
+  });
+
+  // Another device claimed or received active playback while we were playing locally: pause here so only one plays.
+  if (wasDisplacedByRemote(prev, next) && !inRoom() && !pendingClaim && !remotePendingTransfer) {
+    handedOff = true;
+    window.clearTimeout(pushTimer);
+    pauseLocalWithoutPush();
+  }
+
   const transitionedConnected = next.connected && !prev.connected;
   const becameUnclaimed = next.connected && next.activeDevice === null && (prev.activeDevice !== null || !prev.connected);
   if ((transitionedConnected || becameUnclaimed) && !inRoom() && !applyingRemote && !remotePendingTransfer) {
@@ -356,6 +339,18 @@ export function initConnectStore(): void {
     })
     .catch(() => undefined);
 
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      void call("connect:state")
+        .then(handleIncomingConnectState)
+        .catch(() => undefined);
+      if (!applyingRemote && !handedOff && isActiveDevice() && usePlayer.getState().status === "playing") {
+        pushNow(false);
+      }
+    });
+  }
+
   usePlayer.subscribe((p) => {
     if (!useConnect.getState().state.connected || inRoom()) return;
 
@@ -375,9 +370,12 @@ export function initConnectStore(): void {
     lastKey = nextKey;
 
     if (becamePlaying) {
+      handedOff = false;
       const suppressClaim = remotePendingTransfer;
       remotePendingTransfer = false;
       schedulePush(suppressClaim ? false : !isActiveDevice());
+    } else if (handedOff) {
+      if (p.status !== "loading") remotePendingTransfer = false;
     } else if (isActiveDevice()) {
       if (p.status !== "loading") remotePendingTransfer = false;
       schedulePush(false);
@@ -388,7 +386,7 @@ export function initConnectStore(): void {
 
   window.clearInterval(positionTimer);
   positionTimer = window.setInterval(() => {
-    if (!applyingRemote && isActiveDevice() && usePlayer.getState().status === "playing") {
+    if (!applyingRemote && !handedOff && isActiveDevice() && usePlayer.getState().status === "playing") {
       pushNow(false);
     }
   }, POSITION_INTERVAL_MS);

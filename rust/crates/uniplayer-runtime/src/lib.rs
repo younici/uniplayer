@@ -1014,4 +1014,285 @@ mod tests {
 
         rt.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn lyrics_sync_ipc_contract_distinguishes_disabled_and_unsupported_across_platforms() {
+        use uniplayer_lyrics::{LyricsSyncBefore, LyricsSyncUnavailableReason};
+        use uniplayer_types::{LyricsSyncModelState, LyricsSyncStatus};
+
+        let dir = tempdir().unwrap();
+        let desktop = make_runtime(dir.path(), PlatformKind::MacOs, WebViewEngine::WkWebView);
+        let req = json!({
+            "trackId": 1001,
+            "source": "lrclib",
+            "lyricsId": 77,
+            "plain": "line one\nline two"
+        });
+
+        // Disabled pref returns explicit `unavailable` with reason `disabled`.
+        let before_disabled: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            desktop.invoke("lyricsSync:before", vec![req.clone()]).await,
+        ))
+        .unwrap();
+        assert_eq!(
+            before_disabled,
+            LyricsSyncBefore::Unavailable {
+                reason: LyricsSyncUnavailableReason::Disabled
+            }
+        );
+
+        // Enabling the pref without an attached Whisper runner must still report unavailable/error.
+        let _ = unwrap_ipc(
+            desktop
+                .invoke(
+                    "store:set",
+                    vec![json!({ "prefs": { "autoSyncLyrics": true } })],
+                )
+                .await,
+        );
+        let status: LyricsSyncStatus = serde_json::from_value(unwrap_ipc(
+            desktop.invoke("lyricsSync:status", vec![]).await,
+        ))
+        .unwrap();
+        assert_eq!(status.model, LyricsSyncModelState::Error);
+
+        let before_no_runner: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            desktop.invoke("lyricsSync:before", vec![req.clone()]).await,
+        ))
+        .unwrap();
+        assert_eq!(
+            before_no_runner,
+            LyricsSyncBefore::Unavailable {
+                reason: LyricsSyncUnavailableReason::Unsupported
+            }
+        );
+        desktop.shutdown().await;
+
+        // Mobile hosts must always report unsupported even if the pref is enabled.
+        let android_dir = tempdir().unwrap();
+        let android = make_runtime(
+            android_dir.path(),
+            PlatformKind::Android,
+            WebViewEngine::AndroidWebView,
+        );
+        let _ = unwrap_ipc(
+            android
+                .invoke(
+                    "store:set",
+                    vec![json!({ "prefs": { "autoSyncLyrics": true } })],
+                )
+                .await,
+        );
+        let android_status: LyricsSyncStatus = serde_json::from_value(unwrap_ipc(
+            android.invoke("lyricsSync:status", vec![]).await,
+        ))
+        .unwrap();
+        assert_eq!(android_status.model, LyricsSyncModelState::Error);
+
+        let android_before: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            android.invoke("lyricsSync:before", vec![req]).await,
+        ))
+        .unwrap();
+        assert_eq!(
+            android_before,
+            LyricsSyncBefore::Unavailable {
+                reason: LyricsSyncUnavailableReason::Unsupported
+            }
+        );
+        android.shutdown().await;
+    }
+
+    #[cfg(feature = "desktop-whisper")]
+    #[tokio::test]
+    async fn lyrics_sync_ipc_full_lifecycle_miss_ready_no_match_and_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use uniplayer_lyrics::{
+            LyricsSyncBefore, LyricsSyncError, LyricsSyncUnavailableReason, MODELS, WhisperRunner,
+            WindowResult,
+        };
+        use uniplayer_types::{LyricsSyncModelState, LyricsSyncStatus, SyncResult};
+
+        struct RuntimeMockRunner {
+            prob: Mutex<f64>,
+            calls: AtomicUsize,
+            on_forward: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        }
+
+        impl RuntimeMockRunner {
+            fn new(prob: f64) -> Self {
+                Self {
+                    prob: Mutex::new(prob),
+                    calls: AtomicUsize::new(0),
+                    on_forward: Mutex::new(None),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl WhisperRunner for RuntimeMockRunner {
+            fn encode(&self, _word: &str) -> Vec<u32> {
+                vec![1]
+            }
+
+            async fn forward(
+                &self,
+                _window: &[f32],
+                ids: &[u32],
+            ) -> Result<WindowResult, LyricsSyncError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(cb) = self.on_forward.lock().unwrap().as_ref() {
+                    cb();
+                }
+                let prob = *self.prob.lock().unwrap();
+                let starts: Vec<f64> = (0..ids.len()).map(|i| 0.4 + (i as f64) * 0.4).collect();
+                let end = starts.last().copied().unwrap_or(0.4) + 0.4;
+                Ok(WindowResult {
+                    starts,
+                    end,
+                    p: vec![prob; ids.len()],
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let rt = make_runtime(dir.path(), PlatformKind::MacOs, WebViewEngine::WkWebView);
+        let _ = unwrap_ipc(
+            rt.invoke(
+                "store:set",
+                vec![json!({ "prefs": { "autoSyncLyrics": true } })],
+            )
+            .await,
+        );
+
+        let runner = Arc::new(RuntimeMockRunner::new(0.9));
+        rt.set_whisper_runner(Some(runner.clone()));
+
+        let req_ok = json!({
+            "trackId": 3001,
+            "source": "lrclib",
+            "lyricsId": 12,
+            "plain": "hello world\nsecond line"
+        });
+
+        // Runner attached, model files missing -> missingModel.
+        let before_missing: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            rt.invoke("lyricsSync:before", vec![req_ok.clone()]).await,
+        ))
+        .unwrap();
+        assert_eq!(
+            before_missing,
+            LyricsSyncBefore::Unavailable {
+                reason: LyricsSyncUnavailableReason::MissingModel
+            }
+        );
+
+        // Install pinned base model files -> status ready & before miss.
+        let base_dir = dir.path().join("data").join("models").join(MODELS[0].id);
+        for file in MODELS[0].files {
+            let target = base_dir.join(file.path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let f = std::fs::File::create(&target).unwrap();
+            f.set_len(file.size).unwrap();
+        }
+        let ready_status: LyricsSyncStatus =
+            serde_json::from_value(unwrap_ipc(rt.invoke("lyricsSync:status", vec![]).await))
+                .unwrap();
+        assert_eq!(ready_status.model, LyricsSyncModelState::Ready);
+
+        let before_miss: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            rt.invoke("lyricsSync:before", vec![req_ok.clone()]).await,
+        ))
+        .unwrap();
+        assert_eq!(before_miss, LyricsSyncBefore::Miss);
+
+        // Run alignment -> Ready cached result.
+        let pcm = vec![0.0_f32; 5 * 16_000];
+        let run_val = unwrap_ipc(
+            rt.invoke("lyricsSync:run", vec![req_ok.clone(), json!(pcm)])
+                .await,
+        );
+        let run_res: SyncResult = serde_json::from_value(run_val).unwrap();
+        assert!(matches!(run_res, SyncResult::Lines { .. }));
+
+        let before_ready: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            rt.invoke("lyricsSync:before", vec![req_ok]).await,
+        ))
+        .unwrap();
+        assert!(matches!(
+            before_ready,
+            LyricsSyncBefore::Ready {
+                result: SyncResult::Lines { .. }
+            }
+        ));
+
+        // Low-confidence track -> null from run and NoMatch from before; force=true re-runs.
+        *runner.prob.lock().unwrap() = 0.10;
+        let req_nomatch = json!({
+            "trackId": 3002,
+            "source": "lrclib",
+            "lyricsId": 13,
+            "plain": "unmatched words\nsecond line"
+        });
+        let nomatch_val = unwrap_ipc(
+            rt.invoke("lyricsSync:run", vec![req_nomatch.clone(), json!(pcm)])
+                .await,
+        );
+        assert!(nomatch_val.is_null());
+        let calls_after_nomatch = runner.calls.load(Ordering::SeqCst);
+
+        let before_nomatch: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            rt.invoke("lyricsSync:before", vec![req_nomatch.clone()])
+                .await,
+        ))
+        .unwrap();
+        assert_eq!(before_nomatch, LyricsSyncBefore::NoMatch);
+
+        // Without force=true, lyricsSync:run returns cached null without invoking runner.
+        let cached_nomatch = unwrap_ipc(
+            rt.invoke("lyricsSync:run", vec![req_nomatch.clone(), json!(pcm)])
+                .await,
+        );
+        assert!(cached_nomatch.is_null());
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_after_nomatch);
+
+        // With force=true, manual retry re-runs Whisper.
+        *runner.prob.lock().unwrap() = 0.90;
+        let retried_val = unwrap_ipc(
+            rt.invoke(
+                "lyricsSync:run",
+                vec![req_nomatch.clone(), json!(pcm), json!(true)],
+            )
+            .await,
+        );
+        assert!(!retried_val.is_null());
+        assert!(runner.calls.load(Ordering::SeqCst) > calls_after_nomatch);
+
+        // Cancelled run must not write NoMatch into cache.
+        let req_cancel = json!({
+            "trackId": 3003,
+            "source": "lrclib",
+            "lyricsId": 14,
+            "plain": "cancelled words\nsecond line"
+        });
+        *runner.prob.lock().unwrap() = 0.10;
+        let mgr_for_cancel = Arc::clone(&rt.lyrics_sync);
+        *runner.on_forward.lock().unwrap() = Some(Box::new(move || {
+            mgr_for_cancel.cancel();
+        }));
+        let cancel_val = unwrap_ipc(
+            rt.invoke("lyricsSync:run", vec![req_cancel.clone(), json!(pcm)])
+                .await,
+        );
+        assert!(cancel_val.is_null());
+        let before_after_cancel: LyricsSyncBefore = serde_json::from_value(unwrap_ipc(
+            rt.invoke("lyricsSync:before", vec![req_cancel]).await,
+        ))
+        .unwrap();
+        assert_eq!(before_after_cancel, LyricsSyncBefore::Miss);
+
+        rt.shutdown().await;
+    }
 }

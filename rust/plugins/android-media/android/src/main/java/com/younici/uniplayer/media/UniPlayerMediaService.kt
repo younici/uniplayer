@@ -1,5 +1,6 @@
 package com.younici.uniplayer.media
 
+import android.content.Context
 import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -13,10 +14,15 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 
@@ -34,6 +40,7 @@ class UniPlayerMediaService : MediaSessionService() {
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var equalizer: Equalizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val fftTap = AudioFftTap()
 
     override fun onCreate() {
         super.onCreate()
@@ -44,7 +51,22 @@ class UniPlayerMediaService : MediaSessionService() {
             .setContentType(C.CONTENT_TYPE_MUSIC)
             .build()
 
-        val exoPlayer = ExoPlayer.Builder(this)
+        // Tap ExoPlayer's decoded PCM stream via TeeAudioProcessor without requiring RECORD_AUDIO.
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(fftTap)))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+
+        val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -351,6 +373,12 @@ class UniPlayerMediaService : MediaSessionService() {
 
         @Volatile
         var normalizationScaleListener: ((Float) -> Unit)? = null
+
+        @Volatile
+        var fftEnabled: Boolean = true
+
+        @Volatile
+        var fftListener: ((IntArray) -> Unit)? = null
 
         private fun normalizeLevelName(level: String): String {
             return when (level.lowercase()) {

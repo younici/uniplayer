@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { HotkeyAction, PlayerInfo, UpdateStatus } from "@shared/ipc";
 import * as engine from "@/audio/engine";
-import { player, usePlayer, usePosition } from "@/state/player";
+import { transport, usePlayer, usePosition } from "@/state/player";
 import { call, on } from "./sky";
 
 /** What main reports back: updates, global shortcuts that another app holds. */
@@ -16,9 +16,9 @@ export const useSystem = create<{ update: UpdateStatus; hotkeysFailed: HotkeyAct
  */
 export function initSystemBridge() {
   on("player:command", (c) => {
-    if (c === "playPause") player.toggle();
-    else if (c === "next") player.next();
-    else player.prev();
+    if (c === "playPause") transport.toggle();
+    else if (c === "next") transport.next();
+    else transport.prev();
   });
   on("hotkeys:failed", (failed) => useSystem.setState({ hotkeysFailed: failed }));
   on("update:status", (update) => useSystem.setState({ update }));

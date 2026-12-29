@@ -207,6 +207,8 @@ class Deck {
   starting = false;
   /** tracks whether the pending load should begin playback once the stream resolves */
   loadAutoplay = false;
+  /** initial seek target waiting for HTMLAudioElement metadata (e.g. paused Connect transfer) */
+  pendingStartAt: number | null = null;
   /** 0..1, the crossfade's share of this deck */
   level = 1;
   gain: GainNode | null = null;
@@ -266,12 +268,14 @@ class Deck {
   teardown() {
     this.hls?.destroy();
     this.hls = null;
+    this.pendingStartAt = null;
     this.audio.removeAttribute("src");
     this.audio.load();
   }
 
   attach(info: StreamInfo, startAt: number, autoplay: boolean) {
     this.teardown();
+    this.pendingStartAt = startAt > 0 ? startAt : null;
     const H = Hls;
     if (info.protocol === "hls" && H?.isSupported()) {
       // no worker: the page's CSP stays strict, and remuxing a single audio stream is light
@@ -288,9 +292,19 @@ class Deck {
       });
       hls.loadSource(info.url);
       hls.attachMedia(this.audio);
+      if (startAt > 0) this.audio.addEventListener("loadedmetadata", () => (this.pendingStartAt = null), { once: true });
     } else {
       this.audio.src = info.url;
-      if (startAt > 0) this.audio.addEventListener("loadedmetadata", () => (this.audio.currentTime = startAt), { once: true });
+      if (startAt > 0) {
+        this.audio.addEventListener(
+          "loadedmetadata",
+          () => {
+            this.audio.currentTime = startAt;
+            this.pendingStartAt = null;
+          },
+          { once: true },
+        );
+      }
     }
     if (autoplay) {
       this.starting = true;
@@ -334,6 +348,7 @@ class Deck {
     this.loadAutoplay = opts.autoplay;
     this.starting = opts.autoplay;
     this.teardown();
+    this.pendingStartAt = opts.startAt && opts.startAt > 0 ? opts.startAt : null;
     try {
       let info = consumePrefetched(this.streamId);
       if (!info && prefetchingId === this.streamId && prefetchPromise) {
@@ -565,30 +580,30 @@ function watchAndroidPosition() {
 }
 
 function handleRemoteAction(action: NativeRemoteAction) {
-  void import("@/state/player").then(({ player }) => {
+  void import("@/state/player").then(({ transport }) => {
     if (typeof action === "string") {
       switch (action) {
         case "playPause":
-          player.toggle();
+          transport.toggle();
           break;
         case "play":
-          player.play();
+          transport.play();
           break;
         case "pause":
-          player.pause();
+          transport.pause();
           break;
         case "next":
-          player.next();
+          transport.next();
           break;
         case "previous":
-          player.prev();
+          transport.prev();
           break;
       }
       return;
     }
     if (action && typeof action === "object" && "seek" in action) {
       const pos = action.seek?.positionSec;
-      if (Number.isFinite(pos)) player.seek(pos);
+      if (Number.isFinite(pos)) transport.seek(pos);
     }
   });
 }
@@ -875,7 +890,10 @@ function maybeCrossfade() {
 // ---- public -------------------------------------------------------------------------------------------------------
 
 export const currentTime = () => {
-  if (!isTauri()) return active.audio.currentTime;
+  if (!isTauri()) {
+    if (active.pendingStartAt !== null && active.audio.readyState < 1) return active.pendingStartAt;
+    return active.audio.currentTime;
+  }
   if (!nativePlaying || nativePaused) return nativeTime;
   const estimated = nativeTime + Math.min(Math.max(0, (performance.now() - nativeTimeAt) / 1000), 1.0);
   return nativeDuration > 0 ? Math.min(nativeDuration, estimated) : estimated;
@@ -1025,6 +1043,7 @@ export function seek(seconds: number) {
     return;
   }
   endFade();
+  active.pendingStartAt = null;
   active.audio.currentTime = Math.max(0, seconds);
 }
 
