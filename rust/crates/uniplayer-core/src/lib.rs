@@ -208,6 +208,7 @@ mod tests {
             url: String::new(),
             protocol: uniplayer_types::StreamProtocol::Progressive,
             meta: None,
+            transition_id: None,
         };
         let clear_json = serde_json::to_string(&clear_prefetch).unwrap();
         assert_eq!(
@@ -215,6 +216,93 @@ mod tests {
             r#"{"prefetch":{"url":"","protocol":"progressive"}}"#
         );
         let decoded: AudioCommand = serde_json::from_str(&clear_json).unwrap();
-        assert!(matches!(decoded, AudioCommand::Prefetch { meta: None, .. }));
+        assert!(matches!(
+            decoded,
+            AudioCommand::Prefetch {
+                meta: None,
+                transition_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn prefetch_and_advanced_round_trip_with_and_without_optional_fields() {
+        let meta = AudioTrackMeta {
+            id: 202,
+            title: "Next Track".into(),
+            artist: "Next Artist".into(),
+            artwork_url: Some("https://i1.sndcdn.com/art-202.jpg".into()),
+            duration_ms: 24_000,
+        };
+        let prefetch_with_opts = AudioCommand::Prefetch {
+            url: "https://example.com/next.m3u8".into(),
+            protocol: StreamProtocol::Hls,
+            meta: Some(meta.clone()),
+            transition_id: Some(7),
+        };
+        let prefetch_json = serde_json::to_string(&prefetch_with_opts).unwrap();
+        assert!(prefetch_json.contains("\"transitionId\":7"));
+        assert!(prefetch_json.contains("\"meta\":{"));
+        let decoded_prefetch: AudioCommand = serde_json::from_str(&prefetch_json).unwrap();
+        assert!(matches!(
+            decoded_prefetch,
+            AudioCommand::Prefetch {
+                url,
+                protocol: StreamProtocol::Hls,
+                meta: Some(decoded_meta),
+                transition_id: Some(7),
+            } if url == "https://example.com/next.m3u8" && decoded_meta == meta
+        ));
+
+        let legacy_prefetch: AudioCommand = serde_json::from_str(
+            r#"{"prefetch":{"url":"https://example.com/a.mp3","protocol":"progressive"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_prefetch,
+            AudioCommand::Prefetch {
+                url,
+                protocol: StreamProtocol::Progressive,
+                meta: None,
+                transition_id: None,
+            } if url == "https://example.com/a.mp3"
+        ));
+
+        let advanced_plain = AudioEvent::Advanced {
+            track_id: 42,
+            transition_id: None,
+            position_sec: None,
+        };
+        let advanced_plain_json = serde_json::to_string(&advanced_plain).unwrap();
+        assert_eq!(advanced_plain_json, r#"{"advanced":{"trackId":42}}"#);
+        let decoded_plain: AudioEvent = serde_json::from_str(&advanced_plain_json).unwrap();
+        assert!(matches!(
+            decoded_plain,
+            AudioEvent::Advanced {
+                track_id: 42,
+                transition_id: None,
+                position_sec: None,
+            }
+        ));
+
+        let advanced_full = AudioEvent::Advanced {
+            track_id: 202,
+            transition_id: Some(7),
+            position_sec: Some(3.75),
+        };
+        let advanced_full_json = serde_json::to_string(&advanced_full).unwrap();
+        assert!(advanced_full_json.contains("\"trackId\":202"));
+        assert!(advanced_full_json.contains("\"transitionId\":7"));
+        assert!(advanced_full_json.contains("\"positionSec\":3.75"));
+        let decoded_full: AudioEvent = serde_json::from_str(&advanced_full_json).unwrap();
+        assert!(matches!(
+            decoded_full,
+            AudioEvent::Advanced {
+                track_id: 202,
+                transition_id: Some(7),
+                position_sec: Some(pos),
+            } if (pos - 3.75).abs() < f64::EPSILON
+        ));
     }
 }

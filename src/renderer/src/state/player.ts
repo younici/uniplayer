@@ -582,7 +582,7 @@ const topUpController = createTopUpController({
   aheadAuto: AHEAD_AUTO,
   fill: FILL,
   anchorStaleAfter: ANCHOR_STALE_AFTER,
-  isDev: import.meta.env.DEV,
+  isDev: import.meta.env?.DEV ?? false,
   isRemote: () => !!remote,
   isStoppedAtEnd: () => stopAtEnd,
   hasHolds: () => holds > 0,
@@ -739,13 +739,14 @@ engine.bindEngine({
   peekNext: () => {
     const { repeat, index, queue } = get();
     if (repeat === "one" || stopAtEnd || remote || holds) return null;
-    const t = queue[nextIndex(index, repeat === "all")];
+    const nextIdx = nextIndex(index, repeat === "all");
+    const t = queue[nextIdx];
     if (!t) return null;
-    if (!needsSub(t)) return { track: t, streamId: t.id };
+    if (!needsSub(t)) return { track: t, streamId: t.id, queueIndex: nextIdx };
     const alt = substituteFor(t);
-    if (alt) return { track: t, streamId: alt.id };
+    if (alt) return { track: t, streamId: alt.id, queueIndex: nextIdx };
     // not found yet: no crossfade into it (the normal change will search and wait)
-    return t.playability === "preview" && useSubs.getState().byTrack[t.id]?.state === "none" ? { track: t, streamId: t.id } : null;
+    return t.playability === "preview" && useSubs.getState().byTrack[t.id]?.state === "none" ? { track: t, streamId: t.id, queueIndex: nextIdx } : null;
   },
   // SoundCloud sent a 30 s preview for a track its list entry called full (the subscription or region changed since
   // the list was read, or it came from history): from now on it's a preview, and another upload is looked for
@@ -758,9 +759,13 @@ engine.bindEngine({
       void engine.load(track, { autoplay: get().status !== "paused", streamId: alt.id });
     });
   },
-  advanced: (track) => {
+  advanced: (track, opts) => {
     const { queue, index, autoFrom } = get();
-    let at = queue.indexOf(track, index + 1);
+    let at =
+      opts?.queueIndex !== undefined && opts.queueIndex >= 0 && opts.queueIndex < queue.length && queue[opts.queueIndex]?.id === track.id
+        ? opts.queueIndex
+        : -1;
+    if (at < 0) at = queue.indexOf(track, index + 1);
     if (at < 0) at = queue.findIndex((t, i) => i > index && t.id === track.id);
     // with "repeat all" the cross-fade from the last track goes into the first one: the queue starts over
     if (at < 0) at = queue.indexOf(track);
@@ -775,8 +780,9 @@ engine.bindEngine({
     starts++;
     trackLoadedInEngine = true;
     const alt = needsSub(track) ? substituteFor(track) : null;
-    set({ index: at, error: null, duration: (alt ?? track).durationMs / 1000 });
-    usePosition.setState({ position: 0 });
+    const position = opts?.positionSec !== undefined && Number.isFinite(opts.positionSec) ? Math.max(0, opts.positionSec) : 0;
+    set({ index: at, status: "playing", error: null, duration: (alt ?? track).durationMs / 1000 });
+    usePosition.setState({ position });
     remember(track);
     void topUp();
     prefetchNextSub();
@@ -801,12 +807,13 @@ subscribeActivity(() => {
 });
 
 function clearUpcomingAutopilotTail() {
-  const { queue, index, autoFrom } = get();
+  const { queue, index, autoFrom, repeat } = get();
+  const upcomingIdx = nextIndex(index, repeat === "all");
   const cut = autoFrom >= 0 ? Math.max(index + 1, autoFrom) : queue.length;
   rememberRerolled(queue.slice(cut));
   rebuild++;
   topUpController.cancelRetry();
-  if (cut === index + 1) engine.clearPrefetch();
+  if (cut === index + 1 || upcomingIdx >= cut) engine.clearPrefetch();
   const nextAutoFrom = autoFrom >= 0 && autoFrom <= index ? autoFrom : -1;
   set({ queue: queue.slice(0, cut), autoFrom: nextAutoFrom });
 }
@@ -1306,10 +1313,11 @@ export const player = {
     localPlayer.addToQueue(track);
   },
   removeAt(i: number) {
-    const { queue, index, autoFrom } = get();
+    const { queue, index, autoFrom, repeat } = get();
     if (remote || i === index || i < 0 || i >= queue.length) return;
     if (autoFrom >= 0 && i >= autoFrom && queue[i]) recordRejectedTrack(queue[i]!, 1);
-    if (i === index + 1) engine.clearPrefetch();
+    const upcomingIdx = nextIndex(index, repeat === "all");
+    if (i === index + 1 || i === upcomingIdx) engine.clearPrefetch();
     const nextQueue = queue.filter((_, k) => k !== i);
     const nextAutoFrom = autoFrom > i ? autoFrom - 1 : autoFrom;
     set({ queue: nextQueue, index: i < index ? index - 1 : index, autoFrom: clampAutoFrom(nextAutoFrom, nextQueue.length) });
@@ -1348,8 +1356,9 @@ export const player = {
   },
   /** Drag in the queue panel: move upcoming item `from` to `to` (queue indexes). */
   move(from: number, to: number) {
-    const { queue, index, autoFrom } = get();
+    const { queue, index, autoFrom, repeat } = get();
     if (remote || from === to || from === index || to <= index || from < 0 || from >= queue.length || to >= queue.length) return;
+    const upcomingIdx = nextIndex(index, repeat === "all");
     const q = [...queue];
     const [item] = q.splice(from, 1);
     q.splice(to, 0, item!);
@@ -1358,7 +1367,7 @@ export const player = {
       if (from < autoFrom && to >= autoFrom) nextAutoFrom = autoFrom - 1;
       else if (from >= autoFrom && to < autoFrom) nextAutoFrom = autoFrom + 1;
     }
-    if (from === index + 1 || to === index + 1) engine.clearPrefetch();
+    if (from === index + 1 || to === index + 1 || from === upcomingIdx || to === upcomingIdx) engine.clearPrefetch();
     set({ queue: q, autoFrom: clampAutoFrom(nextAutoFrom, q.length) });
   },
   clearUpcoming() {
@@ -1595,7 +1604,7 @@ useSettings.subscribe((s) => {
 });
 
 // dev only: inspect the queue from DevTools (window.__player.getState()) and drive it (window.__actions.playFrom(…))
-if (import.meta.env.DEV) {
+if (import.meta.env?.DEV) {
   Object.assign(window, {
     __player: usePlayer,
     __actions: player,

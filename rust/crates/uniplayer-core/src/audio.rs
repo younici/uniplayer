@@ -95,9 +95,12 @@ pub enum AudioCommand {
         url: String,
         /// Delivery protocol (`hls` or `progressive`).
         protocol: StreamProtocol,
-        /// Optional metadata used by native mobile queues (Media3) for gapless background transitions.
+        /// Optional metadata used by native desktop and mobile queues for gapless/crossfade transitions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<AudioTrackMeta>,
+        /// Optional monotonic transition token distinguishing duplicate track IDs and cancelled preparations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_id: Option<u64>,
     },
     /// Updates system media session metadata for the currently loaded track without reloading audio.
     UpdateMetadata(AudioTrackMeta),
@@ -164,6 +167,12 @@ pub enum AudioEvent {
     Advanced {
         /// Identifier of the track now playing.
         track_id: u64,
+        /// Optional transition token echoed from the triggering `Prefetch` command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_id: Option<u64>,
+        /// Playback position in seconds already elapsed on the incoming track when the event fires.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position_sec: Option<f64>,
     },
     /// Quantized spectrum analyzer frame for cover rings and visualizers.
     FftFrame {

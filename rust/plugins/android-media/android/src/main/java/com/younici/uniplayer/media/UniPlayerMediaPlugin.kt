@@ -20,9 +20,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
@@ -65,6 +62,12 @@ class PrefetchArgs {
     var url: String = ""
     var protocol: String = "progressive"
     var meta: TrackMetaArg? = null
+    var transitionId: Long? = null
+}
+
+@InvokeArg
+class CrossfadeArgs {
+    var seconds: Double = 0.0
 }
 
 @InvokeArg
@@ -188,6 +191,28 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     private val positionTicker = object : Runnable {
         override fun run() {
+            val snapshot = UniPlayerMediaService.activeService?.currentPlaybackSnapshot()
+            if (snapshot != null) {
+                if (snapshot.playing) {
+                    emitEvent(JSObject().apply {
+                        put("time", JSObject().apply { put("positionSec", snapshot.positionSec) })
+                    })
+                    val durMs = (snapshot.durationSec * 1000.0).toLong()
+                    if (durMs > 0L && durMs != pendingDurationMs) {
+                        pendingDurationMs = durMs
+                        emitEvent(JSObject().apply {
+                            put("duration", JSObject().apply { put("durationSec", snapshot.durationSec) })
+                        })
+                    }
+                    val intervalMs = if (isActivityPaused) {
+                        BACKGROUND_POSITION_INTERVAL_MS
+                    } else {
+                        POSITION_INTERVAL_MS
+                    }
+                    mainHandler.postDelayed(this, intervalMs)
+                }
+                return
+            }
             val active = controller
             if (active != null && active.isPlaying) {
                 val posSec = (active.currentPosition.coerceAtLeast(0L)) / 1000.0
@@ -278,36 +303,6 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private val playerListener = object : Player.Listener {
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || mediaItem == null) {
-                return
-            }
-            val active = controller
-            if (active != null && active.currentMediaItemIndex > 0) {
-                // Drop the finished item so the Media3 playlist stays bounded to [current, next].
-                active.removeMediaItems(0, active.currentMediaItemIndex)
-            }
-            pendingDurationMs = -1L
-            wakeWebViewForBackgroundEvent()
-            val trackId = mediaItem.mediaId.toLongOrNull()
-            if (trackId != null && trackId > 0L) {
-                emitEvent(JSObject().apply {
-                    put("advanced", JSObject().apply { put("trackId", trackId) })
-                })
-            }
-            val durMs = active?.duration ?: -1L
-            if (durMs > 0L) {
-                pendingDurationMs = durMs
-                emitEvent(JSObject().apply {
-                    put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
-                })
-            }
-            if (active?.isPlaying == true) {
-                emitEvent("playing")
-                startPositionTicker()
-            }
-        }
-
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
@@ -371,9 +366,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 stopPositionTicker()
                 val active = controller
                 val state = active?.playbackState ?: Player.STATE_IDLE
-                // Suppress phantom "paused" flicker when ExoPlayer buffers mid-seek/track-switch while playWhenReady is true.
+                // Suppress phantom "paused" flicker when ExoPlayer buffers mid-seek/track-switch
+                // or swaps MediaSession players while playWhenReady is true.
                 if (state == Player.STATE_BUFFERING && active?.playWhenReady == true) {
                     emitEvent("loading")
+                } else if (
+                    state == Player.STATE_READY &&
+                    active?.playWhenReady == true &&
+                    active.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                ) {
+                    // Player promotion or audio sink restart with playWhenReady=true is not a pause.
                 } else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
                     emitEmptyFftFrame()
                     emitEvent("paused")
@@ -477,10 +479,49 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 })
             }
         }
+        UniPlayerMediaService.advancedListener = { trackId, transitionId, positionSec ->
+            val emitAdvanced = {
+                pendingDurationMs = -1L
+                wakeWebViewForBackgroundEvent()
+                emitEvent(JSObject().apply {
+                    put("advanced", JSObject().apply {
+                        put("trackId", trackId)
+                        if (transitionId != null && transitionId >= 0L) {
+                            put("transitionId", transitionId)
+                        }
+                        if (positionSec.isFinite() && positionSec >= 0.0) {
+                            put("positionSec", positionSec)
+                        }
+                    })
+                })
+                val snapshot = UniPlayerMediaService.activeService?.currentPlaybackSnapshot()
+                val durMs = if (snapshot != null && snapshot.durationSec > 0.0) {
+                    (snapshot.durationSec * 1000.0).toLong()
+                } else {
+                    controller?.duration ?: -1L
+                }
+                if (durMs > 0L) {
+                    pendingDurationMs = durMs
+                    emitEvent(JSObject().apply {
+                        put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
+                    })
+                }
+                val playing = snapshot?.playing ?: (controller?.isPlaying == true)
+                if (playing) {
+                    emitEvent("playing")
+                    startPositionTicker()
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                emitAdvanced()
+            } else {
+                mainHandler.post { emitAdvanced() }
+            }
+        }
         UniPlayerMediaService.normalizationScaleListener = { scale ->
-            runWithController { active ->
+            mainHandler.post {
                 normalizationScale = scale.coerceIn(0.0f, 1.0f)
-                applyVolume(active)
+                UniPlayerMediaService.updateVolume(savedVolume, isMuted)
             }
         }
         UniPlayerMediaService.fftEnabled = !isActivityPaused
@@ -491,6 +532,8 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 mainHandler.post(fftEmitRunnable)
             }
         }
+        savedVolume = UniPlayerMediaService.savedVolume
+        isMuted = UniPlayerMediaService.isMuted
         normalizationScale = UniPlayerMediaService.normalizationVolumeScale(
             UniPlayerMediaService.normalizationEnabled,
             UniPlayerMediaService.normalizationLevel,
@@ -507,7 +550,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                 val mediaController = future.get()
                 controller = mediaController
                 mediaController.addListener(playerListener)
-                applyVolume(mediaController)
+                UniPlayerMediaService.updateVolume(savedVolume, isMuted)
                 while (pendingCommands.isNotEmpty()) {
                     pendingCommands.removeFirst().invoke()
                 }
@@ -542,39 +585,79 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
+     * Runs [action] on the main Looper against the bound [UniPlayerMediaService], queuing until
+     * [connectController] has started and bound the foreground service.
+     */
+    private fun runWithService(action: (UniPlayerMediaService) -> Unit) {
+        runWithController {
+            UniPlayerMediaService.activeService?.let(action)
+        }
+    }
+
+    /**
      * Pushes the controller's current duration, timeline position, and playback state to Rust
      * so reattaching to a running foreground service or resuming from background stays in sync.
      */
     private fun syncControllerState(active: MediaController) {
         val sync = {
-            val durMs = active.duration
-            if (durMs > 0L && durMs != pendingDurationMs) {
-                pendingDurationMs = durMs
+            val snapshot = UniPlayerMediaService.activeService?.currentPlaybackSnapshot()
+            if (snapshot != null) {
+                val durMs = (snapshot.durationSec * 1000.0).toLong()
+                if (durMs > 0L && durMs != pendingDurationMs) {
+                    pendingDurationMs = durMs
+                    emitEvent(JSObject().apply {
+                        put("duration", JSObject().apply { put("durationSec", snapshot.durationSec) })
+                    })
+                }
                 emitEvent(JSObject().apply {
-                    put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
+                    put("time", JSObject().apply { put("positionSec", snapshot.positionSec) })
                 })
-            }
-            if (active.mediaItemCount > 0) {
-                val posSec = active.currentPosition.coerceAtLeast(0L) / 1000.0
-                emitEvent(JSObject().apply {
-                    put("time", JSObject().apply { put("positionSec", posSec) })
-                })
-            }
-            when {
-                active.isPlaying -> {
-                    emitEvent("playing")
-                    startPositionTicker()
+                when {
+                    snapshot.playing -> {
+                        emitEvent("playing")
+                        startPositionTicker()
+                    }
+                    snapshot.buffering -> {
+                        stopPositionTicker()
+                        emitEvent("loading")
+                    }
+                    !snapshot.ended -> {
+                        stopPositionTicker()
+                        emitEmptyFftFrame()
+                        emitEvent("paused")
+                    }
+                    else -> stopPositionTicker()
                 }
-                active.playbackState == Player.STATE_BUFFERING && active.playWhenReady -> {
-                    stopPositionTicker()
-                    emitEvent("loading")
+            } else {
+                val durMs = active.duration
+                if (durMs > 0L && durMs != pendingDurationMs) {
+                    pendingDurationMs = durMs
+                    emitEvent(JSObject().apply {
+                        put("duration", JSObject().apply { put("durationSec", durMs / 1000.0) })
+                    })
                 }
-                active.playbackState == Player.STATE_READY || active.playbackState == Player.STATE_BUFFERING -> {
-                    stopPositionTicker()
-                    emitEmptyFftFrame()
-                    emitEvent("paused")
+                if (active.mediaItemCount > 0) {
+                    val posSec = active.currentPosition.coerceAtLeast(0L) / 1000.0
+                    emitEvent(JSObject().apply {
+                        put("time", JSObject().apply { put("positionSec", posSec) })
+                    })
                 }
-                else -> stopPositionTicker()
+                when {
+                    active.isPlaying -> {
+                        emitEvent("playing")
+                        startPositionTicker()
+                    }
+                    active.playbackState == Player.STATE_BUFFERING && active.playWhenReady -> {
+                        stopPositionTicker()
+                        emitEvent("loading")
+                    }
+                    active.playbackState == Player.STATE_READY || active.playbackState == Player.STATE_BUFFERING -> {
+                        stopPositionTicker()
+                        emitEmptyFftFrame()
+                        emitEvent("paused")
+                    }
+                    else -> stopPositionTicker()
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -593,50 +676,47 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         mainHandler.removeCallbacks(positionTicker)
     }
 
-    private fun applyVolume(target: MediaController) {
-        val effective = (savedVolume * normalizationScale).coerceIn(0.0f, 1.0f)
-        target.volume = if (isMuted) 0.0f else effective
+    private fun executeSetNormalization(enabled: Boolean, level: String) {
+        // `updateNormalization` updates LoudnessEnhancer and reapplies master volume across active
+        // and fading-out players on the main Looper.
+        UniPlayerMediaService.updateNormalization(enabled, level)
     }
 
-    private fun executeSetNormalization(enabled: Boolean, level: String) {
-        // `updateNormalization` updates LoudnessEnhancer and notifies `normalizationScaleListener`,
-        // which updates `normalizationScale` and calls `applyVolume` on the main Looper.
-        UniPlayerMediaService.updateNormalization(enabled, level)
+    private fun executeSetCrossfade(seconds: Double) {
+        val clamped = if (seconds.isFinite()) seconds.toFloat().coerceIn(0.0f, 12.0f) else 0.0f
+        UniPlayerMediaService.updateCrossfade(clamped)
     }
 
     private fun executeSeek(positionSec: Double) {
         val posMs = (positionSec.coerceAtLeast(0.0) * 1000.0).toLong()
         runWithController { active ->
-            active.seekTo(posMs)
+            val service = UniPlayerMediaService.activeService
+            if (service != null) {
+                service.handleSeek(positionSec)
+            } else {
+                active.seekTo(posMs)
+            }
             emitEvent(JSObject().apply {
                 put("time", JSObject().apply { put("positionSec", posMs / 1000.0) })
             })
         }
     }
 
-    private fun buildMediaMetadata(meta: TrackMetaArg?): MediaMetadata {
-        val builder = MediaMetadata.Builder()
-        if (meta != null) {
-            builder.setTitle(meta.title)
-            builder.setArtist(meta.artist)
-            meta.artworkUrl?.takeIf { it.isNotBlank() }?.let { artwork ->
-                builder.setArtworkUri(Uri.parse(artwork))
+    private fun executeStop() {
+        runWithController { active ->
+            stopPositionTicker()
+            releaseTransitionWakeLock()
+            val service = UniPlayerMediaService.activeService
+            if (service != null) {
+                service.handleStop()
+            } else {
+                active.stop()
+                active.clearMediaItems()
             }
+            emitEmptyFftFrame()
+            emitEvent("stopped")
+            scheduleBackgroundWebViewPauseIfIdle()
         }
-        return builder.build()
-    }
-
-    private fun buildMediaItem(url: String, protocol: String, meta: TrackMetaArg?): MediaItem {
-        val builder = MediaItem.Builder()
-            .setUri(url)
-            .setMediaMetadata(buildMediaMetadata(meta))
-        if (protocol.equals("hls", ignoreCase = true) || url.contains(".m3u8", ignoreCase = true)) {
-            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-        if (meta != null && meta.id > 0L) {
-            builder.setMediaId(meta.id.toString())
-        }
-        return builder.build()
     }
 
     private fun emitEvent(event: Any) {
@@ -687,39 +767,24 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun executeLoad(url: String, protocol: String, startAtSec: Double, autoplay: Boolean, meta: TrackMetaArg?) {
-        runWithController { active ->
+        runWithService { service ->
             if (isActivityPaused && autoplay) {
                 acquireTransitionWakeLock()
                 ensureWebViewActive()
             }
             pendingDurationMs = -1L
-            val item = buildMediaItem(url, protocol, meta)
-            active.setMediaItem(item, (startAtSec.coerceAtLeast(0.0) * 1000.0).toLong())
-            active.playWhenReady = autoplay
-            active.prepare()
-            applyVolume(active)
+            service.handleLoad(url, protocol, startAtSec, autoplay, meta)
         }
     }
 
     /**
-     * Queues (or clears, when [url] is blank) a single upcoming MediaItem directly in ExoPlayer so
-     * track transitions happen gaplessly inside the foreground MediaSessionService even when the
-     * screen is locked.
+     * Prepares (or clears, when [url] is blank) the upcoming track inside [UniPlayerMediaService]
+     * so gapless (`crossfadeSec == 0`) or dual-player crossfade (`crossfadeSec > 0`) transitions
+     * execute natively even when the screen is locked.
      */
-    private fun executePrefetch(url: String, protocol: String, meta: TrackMetaArg?) {
-        runWithController { active ->
-            val currentIdx = active.currentMediaItemIndex
-            val nextStart = if (currentIdx >= 0) currentIdx + 1 else 0
-            if (active.mediaItemCount > nextStart) {
-                active.removeMediaItems(nextStart, active.mediaItemCount)
-            }
-            if (url.isBlank() || meta == null || meta.id <= 0L || active.mediaItemCount == 0) {
-                return@runWithController
-            }
-            if (active.currentMediaItemIndex > 0) {
-                active.removeMediaItems(0, active.currentMediaItemIndex)
-            }
-            active.addMediaItem(buildMediaItem(url, protocol, meta))
+    private fun executePrefetch(url: String, protocol: String, meta: TrackMetaArg?, transitionId: Long?) {
+        runWithService { service ->
+            service.handlePrefetch(url, protocol, meta, transitionId)
         }
     }
 
@@ -768,18 +833,23 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
             cmd.has("setVolume") -> {
                 val volObj = cmd.getJSObject("setVolume")
                 val volume = (volObj?.optDouble("volume", 1.0) ?: 1.0).toFloat().coerceIn(0.0f, 1.0f)
-                runWithController { active ->
+                mainHandler.post {
                     savedVolume = volume
-                    applyVolume(active)
+                    UniPlayerMediaService.updateVolume(savedVolume, isMuted)
                 }
             }
             cmd.has("setMuted") -> {
                 val muteObj = cmd.getJSObject("setMuted")
                 val muted = muteObj?.optBoolean("muted", false) ?: false
-                runWithController { active ->
+                mainHandler.post {
                     isMuted = muted
-                    applyVolume(active)
+                    UniPlayerMediaService.updateVolume(savedVolume, isMuted)
                 }
+            }
+            cmd.has("setCrossfade") -> {
+                val cfObj = cmd.getJSObject("setCrossfade")
+                val seconds = cfObj?.optDouble("seconds", 0.0) ?: 0.0
+                executeSetCrossfade(seconds)
             }
             cmd.has("setNormalization") -> {
                 val normObj = cmd.getJSObject("setNormalization")
@@ -814,42 +884,38 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
                     prefObj.optString("protocol", "progressive")
                 }
                 val meta = parseTrackMeta(prefObj?.getJSObject("meta"))
-                executePrefetch(url, protocol, meta)
+                val transitionId = if (prefObj != null && prefObj.has("transitionId") && !prefObj.isNull("transitionId")) {
+                    prefObj.optLong("transitionId", -1L).takeIf { it >= 0L }
+                } else {
+                    null
+                }
+                executePrefetch(url, protocol, meta, transitionId)
             }
             cmd.has("updateMetadata") -> {
                 val meta = parseTrackMeta(cmd.getJSObject("updateMetadata"))
                 runWithController { active ->
-                    val current = active.currentMediaItem ?: return@runWithController
-                    val updated = current.buildUpon()
-                        .setMediaMetadata(buildMediaMetadata(meta))
-                        .build()
-                    active.replaceMediaItem(active.currentMediaItemIndex, updated)
+                    val service = UniPlayerMediaService.activeService
+                    if (service != null) {
+                        service.handleUpdateMetadata(meta)
+                    } else {
+                        val current = active.currentMediaItem ?: return@runWithController
+                        val updated = current.buildUpon()
+                            .setMediaMetadata(UniPlayerMediaService.buildMediaMetadata(meta))
+                            .build()
+                        active.replaceMediaItem(active.currentMediaItemIndex, updated)
+                    }
                 }
             }
             cmd.has("play") -> runWithController { it.play() }
             cmd.has("pause") -> runWithController { it.pause() }
-            cmd.has("stop") -> runWithController { active ->
-                stopPositionTicker()
-                releaseTransitionWakeLock()
-                active.stop()
-                active.clearMediaItems()
-                emitEmptyFftFrame()
-                emitEvent("stopped")
-                scheduleBackgroundWebViewPauseIfIdle()
-            }
+            cmd.has("stop") -> executeStop()
             else -> {
                 // Accept unit-variant strings ("play", "pause", "stop") passed as JSON values.
                 val raw = cmd.toString()
                 when {
                     raw.contains("\"play\"") -> runWithController { it.play() }
                     raw.contains("\"pause\"") -> runWithController { it.pause() }
-                    raw.contains("\"stop\"") -> runWithController { active ->
-                        stopPositionTicker()
-                        active.stop()
-                        active.clearMediaItems()
-                        emitEmptyFftFrame()
-                        emitEvent("stopped")
-                    }
+                    raw.contains("\"stop\"") -> executeStop()
                 }
             }
         }
@@ -870,7 +936,14 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun prefetch(invoke: Invoke) {
         val args = invoke.parseArgs(PrefetchArgs::class.java)
-        executePrefetch(args.url, args.protocol, args.meta)
+        executePrefetch(args.url, args.protocol, args.meta, args.transitionId)
+        invoke.resolve(JSObject().apply { put("ok", true) })
+    }
+
+    @Command
+    fun setCrossfade(invoke: Invoke) {
+        val args = invoke.parseArgs(CrossfadeArgs::class.java)
+        executeSetCrossfade(args.seconds)
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -878,6 +951,19 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun playbackPosition(invoke: Invoke) {
         mainHandler.post {
+            val snapshot = UniPlayerMediaService.activeService?.currentPlaybackSnapshot()
+            if (snapshot != null) {
+                invoke.resolve(JSObject().apply {
+                    put("mediaId", snapshot.mediaId)
+                    put("positionSec", snapshot.positionSec)
+                    put("durationSec", snapshot.durationSec)
+                    put("playing", snapshot.playing)
+                    put("buffering", snapshot.buffering)
+                    put("ended", snapshot.ended)
+                })
+                if (snapshot.playing) startPositionTicker()
+                return@post
+            }
             val active = controller
             if (active == null || active.mediaItemCount == 0) {
                 invoke.resolve(JSObject())
@@ -910,15 +996,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun stop(invoke: Invoke) {
-        runWithController { active ->
-            stopPositionTicker()
-            releaseTransitionWakeLock()
-            active.stop()
-            active.clearMediaItems()
-            emitEmptyFftFrame()
-            emitEvent("stopped")
-            scheduleBackgroundWebViewPauseIfIdle()
-        }
+        executeStop()
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 
@@ -933,9 +1011,9 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun setVolume(invoke: Invoke) {
         val args = invoke.parseArgs(VolumeArgs::class.java)
         val volume = args.volume.coerceIn(0.0f, 1.0f)
-        runWithController { active ->
+        mainHandler.post {
             savedVolume = volume
-            applyVolume(active)
+            UniPlayerMediaService.updateVolume(savedVolume, isMuted)
         }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
@@ -944,9 +1022,9 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun setMuted(invoke: Invoke) {
         val args = invoke.parseArgs(MutedArgs::class.java)
         val muted = args.muted
-        runWithController { active ->
+        mainHandler.post {
             isMuted = muted
-            applyVolume(active)
+            UniPlayerMediaService.updateVolume(savedVolume, isMuted)
         }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
@@ -970,11 +1048,16 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun updateMetadata(invoke: Invoke) {
         val args = invoke.parseArgs(UpdateMetadataArgs::class.java)
         runWithController { active ->
-            val current = active.currentMediaItem ?: return@runWithController
-            val updated = current.buildUpon()
-                .setMediaMetadata(buildMediaMetadata(args.meta))
-                .build()
-            active.replaceMediaItem(active.currentMediaItemIndex, updated)
+            val service = UniPlayerMediaService.activeService
+            if (service != null) {
+                service.handleUpdateMetadata(args.meta)
+            } else {
+                val current = active.currentMediaItem ?: return@runWithController
+                val updated = current.buildUpon()
+                    .setMediaMetadata(UniPlayerMediaService.buildMediaMetadata(args.meta))
+                    .build()
+                active.replaceMediaItem(active.currentMediaItemIndex, updated)
+            }
         }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
@@ -1292,6 +1375,7 @@ class UniPlayerMediaPlugin(private val activity: Activity) : Plugin(activity) {
         clearPendingFftFrame()
         UniPlayerMediaService.remoteActionListener = null
         UniPlayerMediaService.errorListener = null
+        UniPlayerMediaService.advancedListener = null
         UniPlayerMediaService.normalizationScaleListener = null
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }

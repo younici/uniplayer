@@ -468,9 +468,15 @@ pub enum CrossfadeCurve {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ActiveFade {
-    elapsed_sec: f64,
-    duration_sec: f64,
+enum ActiveFade {
+    Seconds {
+        elapsed_sec: f64,
+        duration_sec: f64,
+    },
+    Frames {
+        elapsed_frames: u64,
+        duration_frames: u64,
+    },
 }
 
 /// Dual-deck crossfade and master volume ramp state using `volume * volume * deck_level`.
@@ -557,9 +563,21 @@ impl CrossfadeState {
             self.active_fade = None;
             return;
         }
-        self.active_fade = Some(ActiveFade {
+        self.active_fade = Some(ActiveFade::Seconds {
             elapsed_sec: 0.0,
             duration_sec,
+        });
+    }
+
+    /// Begins a frame-exact crossfade over `duration_frames`; zero immediately cancels fading.
+    pub fn start_fade_frames(&mut self, duration_frames: u64) {
+        if duration_frames == 0 {
+            self.active_fade = None;
+            return;
+        }
+        self.active_fade = Some(ActiveFade::Frames {
+            elapsed_frames: 0,
+            duration_frames,
         });
     }
 
@@ -580,7 +598,16 @@ impl CrossfadeState {
         let Some(fade) = self.active_fade else {
             return (0.0, 1.0);
         };
-        let k = (fade.elapsed_sec / fade.duration_sec).clamp(0.0, 1.0);
+        let k = match fade {
+            ActiveFade::Seconds {
+                elapsed_sec,
+                duration_sec,
+            } => (elapsed_sec / duration_sec).clamp(0.0, 1.0),
+            ActiveFade::Frames {
+                elapsed_frames,
+                duration_frames,
+            } => (elapsed_frames as f64 / duration_frames as f64).clamp(0.0, 1.0),
+        };
         match self.curve {
             CrossfadeCurve::Linear => ((1.0 - k) as f32, k as f32),
             CrossfadeCurve::EqualPower => {
@@ -588,6 +615,23 @@ impl CrossfadeState {
                 (angle.cos() as f32, angle.sin() as f32)
             }
         }
+    }
+
+    /// Returns the current `(outgoing_level, incoming_level)` deck multipliers (`0.0..=1.0`,
+    /// before master volume) and advances a frame-based fade by one frame.
+    pub fn step(&mut self) -> (f32, f32) {
+        let levels = self.current_levels();
+        if let Some(ActiveFade::Frames {
+            elapsed_frames,
+            duration_frames,
+        }) = &mut self.active_fade
+        {
+            *elapsed_frames = elapsed_frames.saturating_add(1);
+            if *elapsed_frames >= *duration_frames {
+                self.active_fade = None;
+            }
+        }
+        levels
     }
 
     /// Returns the current `(outgoing_gain, incoming_gain)` sample multipliers after the volume curve.
@@ -602,13 +646,28 @@ impl CrossfadeState {
 
     /// Advances the active fade by `frames` samples at `sample_rate` and returns `(outgoing_gain, incoming_gain)`.
     pub fn advance_samples(&mut self, frames: usize, sample_rate: f64) -> (f32, f32) {
-        if let Some(fade) = &mut self.active_fade {
-            if sample_rate.is_finite() && sample_rate > 0.0 {
-                fade.elapsed_sec += frames as f64 / sample_rate;
+        match &mut self.active_fade {
+            Some(ActiveFade::Seconds {
+                elapsed_sec,
+                duration_sec,
+            }) => {
+                if sample_rate.is_finite() && sample_rate > 0.0 {
+                    *elapsed_sec += frames as f64 / sample_rate;
+                }
+                if *elapsed_sec >= *duration_sec {
+                    self.active_fade = None;
+                }
             }
-            if fade.elapsed_sec >= fade.duration_sec {
-                self.active_fade = None;
+            Some(ActiveFade::Frames {
+                elapsed_frames,
+                duration_frames,
+            }) => {
+                *elapsed_frames = elapsed_frames.saturating_add(frames as u64);
+                if *elapsed_frames >= *duration_frames {
+                    self.active_fade = None;
+                }
             }
+            None => {}
         }
         self.current_gains()
     }
@@ -1108,6 +1167,36 @@ mod tests {
         let expected = 0.64 * FRAC_1_SQRT_2 as f32;
         assert!((ep_out - expected).abs() < 1e-4);
         assert!((ep_in - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn crossfade_frame_stepping_is_exact_and_ignores_mid_fade_config_changes() {
+        let mut cf = CrossfadeState::new(0.5, 4.0);
+        cf.start_fade_frames(192_000);
+        assert!(cf.is_fading());
+
+        let (g0_a, g0_b) = cf.step();
+        assert_eq!(g0_a, 1.0);
+        assert_eq!(g0_b, 0.0);
+
+        // Changing crossfade duration mid-fade must not alter the active fade.
+        cf.set_crossfade_sec(1.0);
+        assert_eq!(cf.crossfade_sec(), 1.0);
+
+        for _ in 1..96_000 {
+            let _ = cf.step();
+        }
+        let (mid_a, mid_b) = cf.step();
+        assert!((mid_a - 0.5).abs() < 1e-6);
+        assert!((mid_b - 0.5).abs() < 1e-6);
+        assert!(cf.is_fading());
+
+        for _ in 96_001..192_000 {
+            assert!(cf.is_fading());
+            let _ = cf.step();
+        }
+        assert!(!cf.is_fading());
+        assert_eq!(cf.current_levels(), (0.0, 1.0));
     }
 
     #[test]

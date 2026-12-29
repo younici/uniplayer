@@ -28,6 +28,9 @@ import kotlin.math.sqrt
 @OptIn(UnstableApi::class)
 internal class AudioFftTap : TeeAudioProcessor.AudioBufferSink {
 
+    @Volatile
+    var isActiveSource: Boolean = true
+
     private var sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ
     private var channelCount: Int = 2
     private var encoding: Int = C.ENCODING_PCM_16BIT
@@ -92,7 +95,7 @@ internal class AudioFftTap : TeeAudioProcessor.AudioBufferSink {
 
     override fun handleBuffer(buffer: ByteBuffer) {
         val listener = UniPlayerMediaService.fftListener
-        if (!UniPlayerMediaService.fftEnabled || listener == null) {
+        if (!isActiveSource || !UniPlayerMediaService.fftEnabled || listener == null) {
             return
         }
 

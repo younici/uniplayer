@@ -129,10 +129,19 @@ struct EqArgs {
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CrossfadeArgs {
+    seconds: f32,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PrefetchArgs<'a> {
     url: &'a str,
     protocol: StreamProtocol,
     meta: Option<&'a AudioTrackMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition_id: Option<u64>,
 }
 
 #[cfg(target_os = "android")]
@@ -277,6 +286,7 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                 url,
                 protocol,
                 meta,
+                transition_id,
             } => self
                 .plugin
                 .run_mobile_plugin::<serde_json::Value>(
@@ -285,12 +295,18 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                         url: &url,
                         protocol,
                         meta: meta.as_ref(),
+                        transition_id,
                     },
                 )
                 .map(|_| ())
                 .map_err(map_err),
-            // Crossfade and desktop device routing are desktop DSP features not handled by Media3.
-            AudioCommand::SetCrossfade { .. } | AudioCommand::SetOutputDevice { .. } => Ok(()),
+            AudioCommand::SetCrossfade { seconds } => self
+                .plugin
+                .run_mobile_plugin::<serde_json::Value>("setCrossfade", CrossfadeArgs { seconds })
+                .map(|_| ())
+                .map_err(map_err),
+            // Desktop audio device routing is not applicable on Android Media3.
+            AudioCommand::SetOutputDevice { .. } => Ok(()),
         }
     }
 
