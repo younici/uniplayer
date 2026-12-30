@@ -2,7 +2,7 @@ import type HlsType from "hls.js";
 import type { ErrorData } from "hls.js";
 import { EQ_BANDS } from "@shared/ipc";
 import { isAndroid, isTauri } from "@shared/platform";
-import type { ErrorCode, NormalizeLevel, StreamInfo, Track } from "@shared/types";
+import type { AudioDiagnostics, AudioOutputDevice, ErrorCode, NormalizeLevel, StreamInfo, Track } from "@shared/types";
 import { call, errorCode, invokeRaw, onRaw } from "@/lib/sky";
 
 /**
@@ -20,6 +20,25 @@ export interface NextTrackInfo {
   queueIndex?: number;
 }
 
+export interface OutputChangedInfo {
+  requestedId?: string | null;
+  activeId?: string | null;
+  activeName?: string | null;
+  fallbackToDefault: boolean;
+  reason?: string | null;
+}
+
+export interface DeviceLostInfo {
+  deviceId?: string | null;
+  deviceName?: string | null;
+  message: string;
+}
+
+export interface ConfirmedOutput {
+  id: string;
+  activeName: string | null;
+}
+
 export interface EngineEvents {
   loading(): void;
   playing(): void;
@@ -34,6 +53,10 @@ export interface EngineEvents {
   snippet(track: Track): void;
   /** a crossfade moved playback on to `track` */
   advanced(track: Track, opts?: { queueIndex?: number; positionSec?: number }): void;
+  /** active native audio output device changed or fell back to system default */
+  outputChanged?(info: OutputChangedInfo): void;
+  /** explicitly selected output device disconnected */
+  deviceLost?(info: DeviceLostInfo): void;
 }
 
 let Hls: typeof HlsType | null = null;
@@ -107,7 +130,7 @@ function graph() {
   applyMasterGain();
   applyEq();
   applyNormalization();
-  if (sinkId) void applySink();
+  if (sinkId) void applySink(sinkId).catch(() => undefined);
   return ctx;
 }
 
@@ -417,8 +440,7 @@ type NativeAudioCommand =
   | "pause"
   | "stop"
   | { seek: { positionSec: number } }
-  | { setVolume: { volume: number } }
-  | { setMuted: { muted: boolean } }
+  | { setGain: { volume: number; muted: boolean; seq: number } }
   | { setEq: { enabled: boolean; gains: number[] } }
   | { setNormalization: { enabled: boolean; level: NormalizeLevel } }
   | { setCrossfade: { seconds: number } }
@@ -445,7 +467,10 @@ type NativeAudioEvent =
   | { snippetDetected: { trackId: number } }
   | { advanced: { trackId: number; transitionId?: number; positionSec?: number } }
   | { fftFrame: { bands: number[] } }
-  | { remoteAction: NativeRemoteAction };
+  | { remoteAction: NativeRemoteAction }
+  | { gainApplied: { volume: number; muted: boolean; seq: number } }
+  | { outputChanged: OutputChangedInfo }
+  | { deviceLost: DeviceLostInfo };
 
 const NATIVE_FFT_SIZE = 1024;
 const NATIVE_FFT_BINS = NATIVE_FFT_SIZE / 2;
@@ -511,11 +536,105 @@ let nativeDuration = 0;
 let nativePaused = true;
 let nativePlaying = false;
 let nativeLoadAutoplay = false;
+let nativeTrackEnded = false;
 let nativeOffEvent: (() => void) | null = null;
 let nativePrefetchSentId = 0;
 let nativeEndedForGen = 0;
 let nativeTransitionSeq = 0;
 let pendingNativeTransition: PendingNativeTransition | null = null;
+
+interface GainState {
+  volume: number;
+  muted: boolean;
+  seq: number;
+}
+
+const GAIN_RETRY_DELAYS_MS = [150, 400, 900];
+let gainSeq = 0;
+let desiredGain: GainState = { volume: 0.8, muted: false, seq: 0 };
+let confirmedGain: GainState | null = null;
+let gainRetryTimer = 0;
+let gainRetryAttempt = 0;
+let gainResyncBudget = 0;
+let gainSendInFlight = false;
+
+let confirmedOutput: ConfirmedOutput = { id: "", activeName: null };
+const outputListeners = new Set<(output: ConfirmedOutput) => void>();
+
+function notifyOutputListeners() {
+  const snapshot = { ...confirmedOutput };
+  for (const fn of outputListeners) fn(snapshot);
+}
+
+function gainMatches(a: { volume: number; muted: boolean } | null, b: { volume: number; muted: boolean }): boolean {
+  if (!a) return false;
+  return a.muted === b.muted && Math.abs(a.volume - b.volume) <= 1e-4;
+}
+
+function isGainConfirmed(): boolean {
+  return !!confirmedGain && confirmedGain.seq === desiredGain.seq && gainMatches(confirmedGain, desiredGain);
+}
+
+function cancelGainRetry() {
+  if (gainRetryTimer) {
+    window.clearTimeout(gainRetryTimer);
+    gainRetryTimer = 0;
+  }
+}
+
+function scheduleGainRetry() {
+  if (gainRetryTimer || gainRetryAttempt >= GAIN_RETRY_DELAYS_MS.length) return;
+  const delay = GAIN_RETRY_DELAYS_MS[gainRetryAttempt]!;
+  gainRetryAttempt++;
+  gainRetryTimer = window.setTimeout(() => {
+    gainRetryTimer = 0;
+    if (!isTauri() || isGainConfirmed()) return;
+    const next: GainState = { volume: desiredGain.volume, muted: desiredGain.muted, seq: ++gainSeq };
+    desiredGain = next;
+    void sendGainCommand(next);
+  }, delay);
+}
+
+async function sendGainCommand(target: GainState): Promise<void> {
+  gainSendInFlight = true;
+  try {
+    await invokeRaw<void>("audio:command", { setGain: target } satisfies NativeAudioCommand);
+  } catch {
+    if (target.seq === desiredGain.seq && !isGainConfirmed()) {
+      scheduleGainRetry();
+    }
+    return;
+  } finally {
+    if (target.seq === desiredGain.seq) gainSendInFlight = false;
+  }
+  if (isAndroid()) {
+    // Android applies SetGain synchronously via the Media3 bridge without emitting gainApplied.
+    if (target.seq >= (confirmedGain?.seq ?? 0)) {
+      confirmedGain = { ...target };
+    }
+    if (target.seq === desiredGain.seq) {
+      cancelGainRetry();
+      gainRetryAttempt = 0;
+      gainResyncBudget = 0;
+    }
+    return;
+  }
+  if (target.seq === desiredGain.seq && !isGainConfirmed()) {
+    scheduleGainRetry();
+  }
+}
+
+function syncGainIfNeeded() {
+  if (!isTauri()) return;
+  if (gainSeq === 0 && confirmedGain === null) return;
+  if (isGainConfirmed() || gainSendInFlight) return;
+  cancelGainRetry();
+  gainRetryAttempt = 0;
+  gainResyncBudget = Math.max(gainResyncBudget, 1);
+  const next: GainState = { volume: desiredGain.volume, muted: desiredGain.muted, seq: ++gainSeq };
+  desiredGain = next;
+  void sendGainCommand(next);
+}
 
 function nativeTrackMeta(track: Track): NativeTrackMeta {
   return {
@@ -646,9 +765,11 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         break;
       case "playing":
         watchAndroidPosition();
+        nativeTrackEnded = false;
         nativePaused = false;
         nativePlaying = true;
         nativeTimeAt = performance.now();
+        syncGainIfNeeded();
         events?.playing();
         maybeNativePrefetch();
         break;
@@ -662,6 +783,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         break;
       case "stopped":
         stopPositionCheck();
+        nativeTrackEnded = false;
         nativePlaying = false;
         nativePaused = true;
         nativeFftBins.fill(0);
@@ -669,6 +791,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
       case "ended":
         if (nativeEndedForGen === nativeGen) break;
         nativeEndedForGen = nativeGen;
+        nativeTrackEnded = true;
         stopPositionCheck();
         nativePlaying = false;
         nativePaused = true;
@@ -696,7 +819,69 @@ function handleNativeEvent(ev: NativeAudioEvent) {
   }
   if ("error" in ev) {
     stopPositionCheck();
+    if (ev.error.code === "audio_device") {
+      nativeTime = currentTime();
+      nativeTimeAt = performance.now();
+      nativeLoadAutoplay = false;
+      nativePlaying = false;
+      nativePaused = true;
+    }
     events?.error(ev.error.code);
+    return;
+  }
+  if ("gainApplied" in ev) {
+    const applied = ev.gainApplied;
+    if (confirmedGain && applied.seq < confirmedGain.seq) return;
+    confirmedGain = {
+      volume: applied.volume,
+      muted: applied.muted,
+      seq: applied.seq,
+    };
+    if (applied.seq === desiredGain.seq && gainMatches(confirmedGain, desiredGain)) {
+      cancelGainRetry();
+      gainRetryAttempt = 0;
+      gainResyncBudget = 0;
+      return;
+    }
+    if (applied.seq < desiredGain.seq && (gainSendInFlight || gainRetryTimer !== 0)) {
+      return;
+    }
+    if (!gainMatches(confirmedGain, desiredGain) && gainResyncBudget > 0) {
+      gainResyncBudget--;
+      cancelGainRetry();
+      gainRetryAttempt = 0;
+      const next: GainState = { volume: desiredGain.volume, muted: desiredGain.muted, seq: ++gainSeq };
+      desiredGain = next;
+      void sendGainCommand(next);
+    }
+    return;
+  }
+  if ("outputChanged" in ev) {
+    const info = ev.outputChanged;
+    const requestedDefault = info.requestedId == null || info.requestedId === "";
+    const activeId = info.activeId ?? "";
+    sinkId = info.fallbackToDefault || requestedDefault ? "" : activeId;
+    confirmedOutput = {
+      id: info.fallbackToDefault ? "" : activeId,
+      activeName: info.activeName ?? null,
+    };
+    notifyOutputListeners();
+    events?.outputChanged?.(info);
+    return;
+  }
+  if ("deviceLost" in ev) {
+    stopPositionCheck();
+    nativeTime = currentTime();
+    nativeTimeAt = performance.now();
+    nativeLoadAutoplay = false;
+    nativePlaying = false;
+    nativePaused = true;
+    if (sinkId && (!ev.deviceLost.deviceId || ev.deviceLost.deviceId === sinkId)) {
+      sinkId = "";
+    }
+    confirmedOutput = { id: "", activeName: null };
+    notifyOutputListeners();
+    events?.deviceLost?.(ev.deviceLost);
     return;
   }
   if ("snippetDetected" in ev) {
@@ -729,6 +914,7 @@ function handleNativeEvent(ev: NativeAudioEvent) {
         : 0;
     nativeGen++;
     nativeEndedForGen = 0;
+    nativeTrackEnded = false;
     nativeTrack = resolved.track;
     nativeStreamId = resolved.streamId;
     nativeTime = positionSec;
@@ -1029,6 +1215,8 @@ export const currentTime = () => {
 };
 /** whose stream the current deck plays (the track's own id, or a substitute upload's) */
 export const activeStreamId = () => (isTauri() ? nativeStreamId : active.streamId);
+/** Whether the active track has reached the end of playback and requires a fresh load to replay. */
+export const hasEnded = () => (isTauri() ? nativeTrackEnded : active.audio.ended);
 
 export function bindEngine(handlers: EngineEvents): EngineEvents | null {
   const prev = events;
@@ -1044,6 +1232,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
     lastPositionEvent = performance.now();
     const gen = ++nativeGen;
     nativeEndedForGen = 0;
+    nativeTrackEnded = false;
     const targetStreamId = opts.streamId ?? track.id;
     nativeTrack = track;
     nativeStreamId = targetStreamId;
@@ -1068,6 +1257,7 @@ export async function load(track: Track, opts: { autoplay: boolean; startAt?: nu
       if (gen !== nativeGen) return;
       const shouldPlay = nativeLoadAutoplay;
       nativePaused = !shouldPlay;
+      syncGainIfNeeded();
       await invokeRaw<void>("audio:command", {
         load: {
           url: info.url,
@@ -1107,6 +1297,7 @@ export function stop() {
     stopPositionCheck();
     nativeGen++;
     nativeEndedForGen = 0;
+    nativeTrackEnded = false;
     nativeTrack = null;
     nativeStreamId = 0;
     nativeTime = 0;
@@ -1130,6 +1321,14 @@ export function stop() {
 export function play() {
   if (isTauri()) {
     if (!nativeTrack) return;
+    if (nativeTrackEnded) {
+      void load(nativeTrack, {
+        autoplay: true,
+        startAt: 0,
+        streamId: nativeStreamId || nativeTrack.id,
+      });
+      return;
+    }
     if (nativePrefetchSentId !== 0 && (!prefetched || Date.now() - prefetched.at >= PREFETCH_TTL)) {
       clearPrefetch();
     }
@@ -1201,9 +1400,14 @@ export function setVolume(v: number, m: boolean) {
   volume = Math.max(0, Math.min(1, v));
   muted = m;
   if (isTauri()) {
-    // Rust DSP applies the quadratic volume curve internally, so pass the linear 0..1 slider value.
-    void sendNativeCommand({ setVolume: { volume } });
-    void sendNativeCommand({ setMuted: { muted } });
+    ensureNativeListener();
+    cancelGainRetry();
+    gainRetryAttempt = 0;
+    gainResyncBudget = 1;
+    const next: GainState = { volume, muted, seq: ++gainSeq };
+    desiredGain = next;
+    // Rust DSP applies the quadratic volume curve and mute state atomically.
+    void sendGainCommand(next);
     return;
   }
   applyMasterGain();
@@ -1264,40 +1468,97 @@ export function analyser(): AnalyserNode {
   return analyserNode;
 }
 
-/** Audio output device ("" = the system default). */
-export async function setOutput(id: string) {
+/** Returns the latest backend-confirmed output device ID and name. */
+export function getConfirmedOutput(): ConfirmedOutput {
+  return { ...confirmedOutput };
+}
+
+/** Subscribes to confirmed output device changes from the native backend or local switches. */
+export function subscribeOutput(listener: (output: ConfirmedOutput) => void): () => void {
+  outputListeners.add(listener);
+  return () => {
+    outputListeners.delete(listener);
+  };
+}
+
+/** Lists available audio output devices via the native backend on Tauri or Web MediaDevices elsewhere. */
+export async function listOutputDevices(): Promise<AudioOutputDevice[]> {
+  if (isTauri()) {
+    if (isAndroid()) return [];
+    const list = await call("audio:devices");
+    return Array.isArray(list) ? list : [];
+  }
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return [];
+  const all = await navigator.mediaDevices.enumerateDevices();
+  let unnamed = 0;
+  return all
+    .filter((d) => d.kind === "audiooutput" && d.deviceId !== "default" && d.deviceId !== "communications")
+    .map((d) => ({
+      id: d.deviceId,
+      name: d.label || `Output ${++unnamed}`,
+      isDefault: false,
+    }));
+}
+
+/** Queries the native audio backend's live diagnostics snapshot (returns null outside Tauri or on failure). */
+export async function getAudioDiagnostics(): Promise<AudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  try {
+    return await call("audio:diagnostics");
+  } catch {
+    return null;
+  }
+}
+
+/** Audio output device ("" = the system default). Only memorizes the ID after the backend confirms it. */
+export async function setOutput(id: string, opts?: { force?: boolean }) {
   // the default device needs no call: setSinkId starts Chromium's media device service (and its video capture
   // helper, ~60 MB) even for ""
-  if (id === sinkId) return;
-  sinkId = id;
+  if (id === sinkId && !opts?.force) return;
   if (isTauri()) {
+    await invokeRaw<void>("audio:command", { setOutputDevice: { deviceId: id || null } });
+    sinkId = id;
+    confirmedOutput = {
+      id,
+      activeName: confirmedOutput.id === id ? confirmedOutput.activeName : null,
+    };
+    notifyOutputListeners();
     // Desktop cancels Deck B when switching audio output devices, so re-arm native prefetch afterward.
     nativePrefetchSentId = 0;
     pendingNativeTransition = null;
-    await sendNativeCommand({ setOutputDevice: { deviceId: id || null } });
     if (!nativePaused) maybeNativePrefetch();
     return;
   }
-  await applySink();
+  await applySink(id);
+  sinkId = id;
+  confirmedOutput = { id, activeName: null };
+  notifyOutputListeners();
 }
 
-async function applySink() {
-  const id = sinkId;
-  try {
-    if (ctx && "setSinkId" in ctx) await (ctx as AudioContext & { setSinkId(id: string): Promise<void> }).setSinkId(id);
-    else await Promise.all(decks.map((d) => d.audio.setSinkId(id)));
-  } catch {
-    /* the device is gone: stay on the current one */
-  }
+async function applySink(id: string) {
+  if (ctx && "setSinkId" in ctx) await (ctx as AudioContext & { setSinkId(id: string): Promise<void> }).setSinkId(id);
+  else await Promise.all(decks.map((d) => d.audio.setSinkId(id)));
 }
 
 /** Resets internal native engine state between isolated unit tests. */
 export function resetEngineForTest() {
   stopPositionCheck();
+  cancelGainRetry();
   nativeOffEvent?.();
   nativeOffEvent = null;
   events = null;
+  volume = 0.8;
+  muted = false;
   crossfade = 0;
+  sinkId = "";
+  confirmedOutput = { id: "", activeName: null };
+  outputListeners.clear();
+  gainSeq = 0;
+  desiredGain = { volume: 0.8, muted: false, seq: 0 };
+  confirmedGain = null;
+  gainRetryAttempt = 0;
+  gainResyncBudget = 0;
+  gainSendInFlight = false;
   nativeTrack = null;
   nativeStreamId = 0;
   nativeGen = 0;
@@ -1307,6 +1568,7 @@ export function resetEngineForTest() {
   nativePaused = true;
   nativePlaying = false;
   nativeLoadAutoplay = false;
+  nativeTrackEnded = false;
   nativePrefetchSentId = 0;
   nativeEndedForGen = 0;
   nativeTransitionSeq = 0;

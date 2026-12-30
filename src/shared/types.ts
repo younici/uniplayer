@@ -115,7 +115,7 @@ export interface StreamInfo {
 export type Resolved = { kind: "user"; user: User } | { kind: "track"; track: Track } | { kind: "playlist"; playlist: Playlist };
 
 /** verify: SoundCloud's bot protection (DataDome) wants the person checked before an action (like, add to playlist) */
-export type ErrorCode = "offline" | "unauthorized" | "rate_limited" | "api_changed" | "not_found" | "unavailable" | "verify" | "subscription" | "device_limit_reached" | "unknown";
+export type ErrorCode = "offline" | "unauthorized" | "rate_limited" | "api_changed" | "not_found" | "unavailable" | "verify" | "subscription" | "device_limit_reached" | "audio_device" | "unknown";
 
 export interface AppErrorInfo {
   code: ErrorCode;
@@ -454,4 +454,31 @@ export interface OfflineOverview {
   activeTrackIds: number[];
   totalBytes: number;
   trackCount: number;
+}
+
+/** Audio output device reported by the native audio backend. */
+export interface AudioOutputDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+/** Snapshot of native audio backend diagnostics and signal levels. */
+export interface AudioDiagnostics {
+  backend: string;
+  available: boolean;
+  positionSec: number;
+  bufferFrames: number;
+  outputRate: number;
+  callbacksTotal: number;
+  framesRendered: number;
+  preGainPeak: number;
+  postGainPeak: number;
+  volume: number;
+  muted: boolean;
+  gainSeq: number;
+  requestedDeviceId: string | null;
+  activeDeviceId: string | null;
+  activeDeviceName: string | null;
+  outputError: string | null;
 }

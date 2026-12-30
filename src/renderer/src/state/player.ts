@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { PlayerSnapshot, RepeatMode } from "@shared/ipc";
+import { isAndroid, isTauri } from "@shared/platform";
 import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
@@ -34,6 +35,7 @@ interface PlayerStore {
   autoFrom: number;
   status: PlayerStatus;
   error: ErrorCode | null;
+  audioUnavailable: boolean;
   duration: number;
   volume: number;
   muted: boolean;
@@ -128,6 +130,7 @@ export const usePlayer = create<PlayerStore>(() => ({
   autoFrom: -1,
   status: "idle",
   error: null,
+  audioUnavailable: false,
   duration: 0,
   volume: 0.8,
   muted: false,
@@ -660,8 +663,10 @@ const topUpController = createTopUpController({
   onStart: (index) => start(index),
   onRetryLoading: () => set({ status: "loading" }),
   onStopPaused: () => {
+    if (remote) return;
     engine.pause();
     engine.seek(0);
+    usePosition.setState({ position: 0 });
     set({ status: "paused" });
   },
   scheduleTimer: (fn, ms) => window.setTimeout(fn, ms),
@@ -700,7 +705,7 @@ function scheduleSkip(delay: number) {
 
 engine.bindEngine({
   loading: () => set({ status: "loading" }),
-  playing: () => set({ status: "playing", error: null }),
+  playing: () => set({ status: "playing", error: null, audioUnavailable: false }),
   paused: () => set({ status: get().status === "error" ? "error" : "paused" }),
   duration: (d) => set({ duration: d }),
   // nobody sees the time while the window is hidden: no DOM updates then (they kept the GPU process busy)
@@ -714,6 +719,7 @@ engine.bindEngine({
       onStopAtEnd?.();
       if (remote) return remote.sleep();
       engine.seek(0);
+      usePosition.setState({ position: 0 });
       set({ status: "paused" });
       return;
     }
@@ -724,8 +730,18 @@ engine.bindEngine({
       return;
     }
     if (get().repeat === "one") {
-      engine.seek(0);
-      engine.play();
+      const track = currentTrack();
+      if (track) {
+        cancelPendingSkip();
+        topUpController.cancelRetry();
+        trackLoadedInEngine = true;
+        usePosition.setState({ position: 0 });
+        void engine.load(track, {
+          autoplay: true,
+          startAt: 0,
+          streamId: engine.activeStreamId() || track.id,
+        });
+      }
       return;
     }
     const endedTrack = currentTrack();
@@ -789,10 +805,22 @@ engine.bindEngine({
   },
   error: (code) => {
     set({ status: "error", error: code });
-    // a track SoundCloud won't stream to us (DRM, region): skip it; network trouble waits for "retry" (in a room it
-    // just stays quiet here until the room's next track)
+    // a track SoundCloud won't stream to us (DRM, region): skip it; audio device and network trouble preserve queue
+    // and wait for user retry or device selection (in a room it stays quiet until the room's next track)
     cancelPendingSkip();
+    if (code === "audio_device") return;
     if (code === "unavailable" || code === "not_found") scheduleSkip(1200);
+  },
+  outputChanged: (info) => {
+    if (!info.fallbackToDefault) {
+      set({ audioUnavailable: false });
+    }
+  },
+  deviceLost: () => {
+    cancelPendingSkip();
+    topUpController.cancelRetry();
+    set({ status: "paused" });
+    useUi.getState().showToast(tr.audioDeviceLost);
   },
 });
 
@@ -891,15 +919,21 @@ export const localPlayer = {
     if (status === "playing" || status === "loading") {
       cancelPendingSkip();
       engine.pause();
-    } else if (status === "error" || !trackLoadedInEngine) start(index, { startAt: usePosition.getState().position });
-    else engine.play();
+    } else if (status === "error" || !trackLoadedInEngine || engine.hasEnded()) {
+      start(index, { startAt: engine.hasEnded() ? 0 : usePosition.getState().position });
+    } else {
+      engine.play();
+    }
   },
   play() {
     if (remote) return remote.play();
     const { status, index } = get();
     if (index < 0) return;
-    if (status === "error" || !trackLoadedInEngine) start(index, { startAt: usePosition.getState().position });
-    else engine.play();
+    if (status === "error" || !trackLoadedInEngine || engine.hasEnded()) {
+      start(index, { startAt: engine.hasEnded() ? 0 : usePosition.getState().position });
+    } else {
+      engine.play();
+    }
   },
   pause() {
     cancelPendingSkip();
@@ -1391,8 +1425,34 @@ export const player = {
     void topUp();
   },
   retry() {
-    const { index } = get();
-    if (index >= 0) start(index, { startAt: usePosition.getState().position });
+    const { index, error, audioUnavailable } = get();
+    if (index < 0 && !audioUnavailable && error !== "audio_device") return;
+    const pos = usePosition.getState().position;
+    if (error === "audio_device" || audioUnavailable) {
+      void (async () => {
+        const diag = await engine.getAudioDiagnostics();
+        if (diag && !diag.available) {
+          await engine.setOutput("", { force: true }).catch(() => undefined);
+        } else if (error === "audio_device") {
+          const prefDevice = useSettings.getState().prefs.outputDevice;
+          if (prefDevice) {
+            await engine.setOutput(prefDevice, { force: true }).catch(() => engine.setOutput("", { force: true }).catch(() => undefined));
+          } else {
+            await engine.setOutput("", { force: true }).catch(() => undefined);
+          }
+        }
+        const after = await engine.getAudioDiagnostics();
+        const stillUnavailable = !!after && !after.available;
+        set({ audioUnavailable: stillUnavailable });
+        if (index >= 0 && get().index === index) {
+          start(index, { startAt: pos });
+        } else if (!stillUnavailable && get().error === "audio_device") {
+          set({ status: "idle", error: null });
+        }
+      })();
+      return;
+    }
+    start(index, { startAt: pos });
   },
   /** "Wrong version?": the next found upload for the current protected track, from the start. */
   /**
@@ -1516,11 +1576,16 @@ function saveVolume() {
   }, 300);
 }
 
-/** At start: the remembered volume. */
+/** At start: the remembered volume and startup native audio health check. */
 export function initVolume() {
   const { volume, muted } = useSettings.getState();
   set({ volume: Math.max(0, Math.min(1, volume)), muted });
   engine.setVolume(get().volume, get().muted);
+  if (isTauri() && !isAndroid()) {
+    void engine.getAudioDiagnostics().then((diag) => {
+      if (diag && !diag.available) set({ audioUnavailable: true });
+    });
+  }
 }
 
 // ---- reactive autopilot subscriptions ------------------------------------------------------------------------------

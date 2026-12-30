@@ -59,6 +59,7 @@ export function errorText(t: Dict, code: ErrorCode) {
     verify: t.errVerify,
     subscription: t.errSubscription,
     device_limit_reached: t.subDeviceLimit,
+    audio_device: t.audioDeviceLost,
     unknown: t.errUnknown,
   };
   return map[code];

@@ -247,23 +247,55 @@ jobs:
           '
           tauri build
 
+      - name: Run desktop-audio test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test --manifest-path rust/Cargo.toml -p uniplayer-audio --features desktop-audio
+
       - name: Smoke test desktop binary startup (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $logsDir = Join-Path $env:LOCALAPPDATA "com.younici.uniplayer/logs"
+          $sessionLog = Join-Path $logsDir "session.log"
+          $crashLog = Join-Path $logsDir "crash.log"
+          if (Test-Path $sessionLog) { Remove-Item -Force $sessionLog }
+          if (Test-Path $crashLog) { Remove-Item -Force $crashLog }
+
           $exe = Resolve-Path "rust/apps/tauri-app/target/release/uniplayer.exe"
           $proc = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 8
           if ($proc.HasExited) {
             Write-Error "uniplayer.exe exited prematurely with code $($proc.ExitCode)"
-            $crash = Join-Path $env:LOCALAPPDATA "com.younici.uniplayer/logs/crash.log"
-            if (Test-Path $crash) { Get-Content $crash }
+            if (Test-Path $crashLog) { Get-Content $crashLog }
+            if (Test-Path $sessionLog) { Get-Content $sessionLog }
             $tmpCrash = Join-Path $env:TEMP "uniplayer-startup-error.log"
             if (Test-Path $tmpCrash) { Get-Content $tmpCrash }
             exit 1
           }
           Write-Host "SMOKE OK: uniplayer.exe stayed running for 8s"
           Stop-Process -Id $proc.Id -Force
+
+          if (-not (Test-Path $sessionLog)) {
+            Write-Error "Expected session.log to exist at $sessionLog"
+            exit 1
+          }
+          $sessionText = Get-Content -Raw $sessionLog
+          Write-Host "--- session.log ---"
+          Write-Host $sessionText
+          if ($sessionText -notmatch "startup") {
+            Write-Error "session.log did not record startup event"
+            exit 1
+          }
+          if (Test-Path $crashLog) {
+            $crashText = Get-Content -Raw $crashLog
+            Write-Host "--- crash.log ---"
+            Write-Host $crashText
+            if ($crashText -match "PANIC") {
+              Write-Error "crash.log recorded a panic during startup smoke test"
+              exit 1
+            }
+          }
 
       - name: Upload desktop bundle artifacts
         uses: actions/upload-artifact@v4

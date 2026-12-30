@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { afterEach, beforeEach, test } from "node:test";
 import { create } from "zustand";
-import type { StreamInfo, Track } from "../../../shared/types.ts";
+import type { AudioDiagnostics, AudioOutputDevice, StreamInfo, Track } from "../../../shared/types.ts";
 
 // ---- Minimal DOM / Tauri / Sky test environment -------------------------------------------------------------------
 
@@ -75,9 +75,14 @@ Object.defineProperty(globalThis, "navigator", {
 
 const sentCommands: unknown[] = [];
 const nativeEventListeners = new Set<(payload: unknown) => void>();
+const toasts: string[] = [];
+let audioCommandHandler: ((cmd: unknown) => Promise<unknown>) | null = null;
+let devicesResponse: AudioOutputDevice[] = [];
+let diagnosticsResponse: AudioDiagnostics | null = null;
 let streamHandler: (id: number) => Promise<StreamInfo> = async (id) => ({
   url: `https://stream.test/${id}.mp3`,
   protocol: "progressive",
+  mime: "audio/mpeg",
   snipped: false,
 });
 const skyCalls: Array<{ channel: string; args: unknown[] }> = [];
@@ -86,6 +91,8 @@ g.__crossfadeTestBridge = {
   call: async (channel: string, ...args: unknown[]) => {
     skyCalls.push({ channel, args });
     if (channel === "data:stream") return streamHandler(args[0] as number);
+    if (channel === "audio:devices") return devicesResponse;
+    if (channel === "audio:diagnostics") return diagnosticsResponse;
     if (channel === "data:likes" || channel === "data:userLikes" || channel === "data:userTracks" || channel === "data:playlistTracks" || channel === "data:feed" || channel === "data:search") {
       return { items: [], nextCursor: null };
     }
@@ -103,7 +110,9 @@ g.__crossfadeTestBridge = {
   },
   invokeRaw: async (channel: string, ...args: unknown[]) => {
     if (channel === "audio:command") {
-      sentCommands.push(args[0]);
+      const cmd = args[0];
+      sentCommands.push(cmd);
+      if (audioCommandHandler) return audioCommandHandler(cmd);
       return undefined;
     }
     if (channel === "audio:position") return null;
@@ -124,7 +133,12 @@ g.__crossfadeTestBridge = {
   })),
   connectActions: { isRemoteControlling: () => false, command: async () => {} },
   notifySeek: () => {},
-  useUi: create(() => ({ showToast: () => {}, noteSkipped: () => {} })),
+  useUi: create(() => ({
+    showToast: (text: string) => {
+      toasts.push(text);
+    },
+    noteSkipped: () => {},
+  })),
 };
 
 registerHooks({
@@ -148,7 +162,7 @@ registerHooks({
     if (specifier === "@/i18n") {
       return {
         shortCircuit: true,
-        url: "data:text/javascript,export const tr = { connectFailed: 'connectFailed' };",
+        url: "data:text/javascript,export const tr = { connectFailed: 'connectFailed', audioDeviceLost: 'audioDeviceLost', audioOutputSwitchFailed: 'audioOutputSwitchFailed', audioEngineUnavailable: 'audioEngineUnavailable', audioOutputRetry: 'audioOutputRetry' };",
       };
     }
     if (specifier === "@/lib/hidden") {
@@ -225,23 +239,50 @@ function flushMicrotasks() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+function waitMs(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 beforeEach(() => {
   currentUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
   docHidden = false;
   sentCommands.length = 0;
   skyCalls.length = 0;
+  toasts.length = 0;
+  audioCommandHandler = null;
+  devicesResponse = [];
+  diagnosticsResponse = null;
   streamHandler = async (id) => ({
     url: `https://stream.test/${id}.mp3`,
     protocol: "progressive",
+    mime: "audio/mpeg",
     snipped: false,
   });
   engine.resetEngineForTest();
 });
 
 afterEach(() => {
+  roomPlayer.leave();
   stopAfterTrack(false);
   useSubs.setState({ byTrack: {} });
-  useSettings.setState({ history: [] });
+  useSettings.setState((s) => ({
+    history: [],
+    prefs: { ...s.prefs, autopilot: true, outputDevice: "" },
+  }));
+  usePlayer.setState({
+    queue: [],
+    index: -1,
+    source: { kind: "static" },
+    shuffle: false,
+    original: null,
+    pending: [],
+    autoFrom: -1,
+    status: "idle",
+    error: null,
+    audioUnavailable: false,
+    duration: 0,
+    repeat: "off",
+  });
 });
 
 test("shouldNativePrefetch enforces Desktop and Android lead times including short tracks", () => {
@@ -715,5 +756,302 @@ test("player repeat modes, stopAfterTrack, holdTrack, room mode, and wrapped que
   emitNativeEvent({ time: { positionSec: 15 } });
   await flushMicrotasks();
   assert.equal(sentCommands.filter((c) => typeof c === "object" && c !== null && "prefetch" in c).length, 0);
+  roomPlayer.leave();
+});
+
+test("atomic setGain retries failed unmute IPC with newer seq, ignores stale gainApplied, and preserves mute across loads", async () => {
+  engine.bindEngine(playerEvents);
+
+  // 1. Mute at 80% and confirm via gainApplied.
+  engine.setVolume(0.8, true);
+  await flushMicrotasks();
+  const firstGain = sentCommands.find((c) => typeof c === "object" && c !== null && "setGain" in c) as {
+    setGain: { volume: number; muted: boolean; seq: number };
+  };
+  assert.ok(firstGain);
+  assert.equal(firstGain.setGain.volume, 0.8);
+  assert.equal(firstGain.setGain.muted, true);
+  emitNativeEvent({ gainApplied: firstGain.setGain });
+
+  // 2. Unmute at 65%, but reject the first setGain IPC attempt -> bounded retry should fire with newer seq.
+  sentCommands.length = 0;
+  let failUnmuteOnce = true;
+  audioCommandHandler = async (cmd) => {
+    if (typeof cmd === "object" && cmd !== null && "setGain" in cmd) {
+      const gCmd = (cmd as { setGain: { volume: number; muted: boolean; seq: number } }).setGain;
+      if (failUnmuteOnce) {
+        failUnmuteOnce = false;
+        throw new Error("ipc busy");
+      }
+      emitNativeEvent({ gainApplied: gCmd });
+    }
+    return undefined;
+  };
+
+  engine.setVolume(0.65, false);
+  await flushMicrotasks();
+  assert.equal(sentCommands.length, 1);
+
+  // Stale gainApplied with older seq (< confirmedGain.seq) must be ignored and not prevent retry.
+  emitNativeEvent({ gainApplied: { volume: 0.8, muted: true, seq: 0 } });
+
+  await waitMs(180);
+  const gainCmds = sentCommands
+    .filter((c) => typeof c === "object" && c !== null && "setGain" in c)
+    .map((c) => (c as { setGain: { volume: number; muted: boolean; seq: number } }).setGain);
+  assert.equal(gainCmds.length, 2, "expected initial attempt + 1 retry after failure");
+  assert.equal(gainCmds[1]!.volume, 0.65);
+  assert.equal(gainCmds[1]!.muted, false);
+  assert.ok(gainCmds[1]!.seq > gainCmds[0]!.seq, "retry must carry a newer seq");
+
+  // 3. Intentional mute must be preserved on subsequent load() and playing when unconfirmed,
+  // and confirmed gain must not send redundant setGain on load().
+  audioCommandHandler = null;
+  sentCommands.length = 0;
+  engine.setVolume(0.5, true);
+  await flushMicrotasks();
+  const trackA = makeTrack(701, 24_000);
+  sentCommands.length = 0;
+  await engine.load(trackA, { autoplay: true });
+  const resyncGain = sentCommands.find((c) => typeof c === "object" && c !== null && "setGain" in c) as
+    | { setGain: { volume: number; muted: boolean; seq: number } }
+    | undefined;
+  assert.ok(resyncGain, "unconfirmed gain should resync on load()");
+  assert.equal(resyncGain.setGain.volume, 0.5);
+  assert.equal(resyncGain.setGain.muted, true);
+
+  // Confirm that exact seq -> playing and next load() must NOT emit redundant setGain.
+  emitNativeEvent({ gainApplied: resyncGain.setGain });
+  sentCommands.length = 0;
+  emitNativeEvent("playing");
+  await engine.load(makeTrack(702, 24_000), { autoplay: true });
+  assert.equal(
+    sentCommands.filter((c) => typeof c === "object" && c !== null && "setGain" in c).length,
+    0,
+    "confirmed gain should not emit redundant setGain",
+  );
+});
+
+test("listOutputDevices uses native audio:devices and failed setOutput does not memorize sinkId", async () => {
+  devicesResponse = [
+    { id: "dev-1", name: "Speakers", isDefault: true },
+    { id: "dev-2", name: "Headphones", isDefault: false },
+  ];
+  const listed = await engine.listOutputDevices();
+  assert.deepEqual(listed, devicesResponse);
+  assert.ok(skyCalls.some((c) => c.channel === "audio:devices"));
+
+  engine.bindEngine(playerEvents);
+  let rejectOnce = true;
+  audioCommandHandler = async (cmd) => {
+    if (typeof cmd === "object" && cmd !== null && "setOutputDevice" in cmd && rejectOnce) {
+      rejectOnce = false;
+      throw new Error("device busy");
+    }
+    return undefined;
+  };
+
+  await assert.rejects(() => engine.setOutput("dev-2"));
+  assert.equal(engine.getConfirmedOutput().id, "");
+
+  // Retrying the exact same device ID must reach the bridge again and succeed.
+  sentCommands.length = 0;
+  await engine.setOutput("dev-2");
+  assert.deepEqual(sentCommands, [{ setOutputDevice: { deviceId: "dev-2" } }]);
+  assert.equal(engine.getConfirmedOutput().id, "dev-2");
+
+  // OutputChanged fallback resets confirmed output so dev-2 can be selected again later.
+  emitNativeEvent({
+    outputChanged: {
+      requestedId: "dev-2",
+      activeId: "dev-1",
+      activeName: "Speakers",
+      fallbackToDefault: true,
+      reason: "open failed",
+    },
+  });
+  assert.equal(engine.getConfirmedOutput().id, "");
+  assert.equal(engine.getConfirmedOutput().activeName, "Speakers");
+
+  sentCommands.length = 0;
+  await engine.setOutput("dev-2");
+  assert.deepEqual(sentCommands, [{ setOutputDevice: { deviceId: "dev-2" } }]);
+});
+
+test("deviceLost and error('audio_device') pause playback, preserve queue & position, and never auto-skip", async () => {
+  const t1 = makeTrack(801, 30_000);
+  const t2 = makeTrack(802, 30_000);
+
+  engine.bindEngine(playerEvents);
+  player.playFrom([t1, t2], 0, { kind: "static" });
+  await flushMicrotasks();
+  emitNativeEvent("playing");
+  emitNativeEvent({ time: { positionSec: 12.5 } });
+  assert.equal(usePlayer.getState().status, "playing");
+
+  // 1. DeviceLost pauses playback, preserves queue/index/position, surfaces toast, never skips.
+  emitNativeEvent({
+    deviceLost: { deviceId: "dev-2", deviceName: "Headphones", message: "unplugged" },
+  });
+  await waitMs(50);
+  assert.equal(usePlayer.getState().status, "paused");
+  assert.equal(usePlayer.getState().index, 0);
+  assert.equal(usePlayer.getState().queue.length, 2);
+  assert.ok(usePosition.getState().position >= 12.5);
+  assert.ok(toasts.includes("audioDeviceLost"));
+
+  // 2. audio_device error sets error state without scheduling auto-skip (even after >1200ms).
+  emitNativeEvent({ error: { code: "audio_device", message: "WASAPI error" } });
+  assert.equal(usePlayer.getState().status, "error");
+  assert.equal(usePlayer.getState().error, "audio_device");
+  await waitMs(1300);
+  assert.equal(usePlayer.getState().index, 0, "audio_device must never auto-skip");
+  assert.equal(usePlayer.getState().queue.length, 2);
+  assert.ok(usePosition.getState().position >= 12.5);
+
+  // 3. retry() recovers via setOutput("") when diagnostics reports unavailable, then reloads at preserved position.
+  diagnosticsResponse = {
+    backend: "cpal",
+    available: false,
+    positionSec: 0,
+    bufferFrames: 0,
+    outputRate: 48000,
+    callbacksTotal: 0,
+    framesRendered: 0,
+    preGainPeak: 0,
+    postGainPeak: 0,
+    volume: 0.8,
+    muted: false,
+    gainSeq: 1,
+    requestedDeviceId: null,
+    activeDeviceId: null,
+    activeDeviceName: null,
+    outputError: "no device",
+  };
+  sentCommands.length = 0;
+  player.retry();
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  assert.ok(
+    sentCommands.some((c) => typeof c === "object" && c !== null && "setOutputDevice" in c),
+    "retry should attempt setOutputDevice reset when backend unavailable",
+  );
+  const reloadCmd = sentCommands.find((c) => typeof c === "object" && c !== null && "load" in c) as
+    | { load: { startAtSec: number; autoplay: boolean } }
+    | undefined;
+  assert.ok(reloadCmd, "retry should reload current track");
+  assert.ok(reloadCmd.load.startAtSec >= 12.5);
+  assert.equal(reloadCmd.load.autoplay, true);
+});
+
+test("repeat === 'one' reloads cleanly from 0 across 3 consecutive Ended events without history spam", async () => {
+  const track = makeTrack(901, 20_000);
+  engine.bindEngine(playerEvents);
+  player.setRepeat("one");
+  player.playFrom([track], 0, { kind: "static" });
+  await flushMicrotasks();
+  emitNativeEvent("playing");
+  assert.equal(useSettings.getState().history.length, 1);
+
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    sentCommands.length = 0;
+    emitNativeEvent("ended");
+    await flushMicrotasks();
+
+    const loadCmd = sentCommands.find((c) => typeof c === "object" && c !== null && "load" in c) as
+      | { load: { startAtSec: number; autoplay: boolean; meta: { id: number } } }
+      | undefined;
+    assert.ok(loadCmd, `repeat-one cycle ${cycle} must send a fresh Load command`);
+    assert.equal(loadCmd.load.startAtSec, 0);
+    assert.equal(loadCmd.load.autoplay, true);
+    assert.equal(loadCmd.load.meta.id, 901);
+
+    emitNativeEvent("playing");
+    assert.equal(usePlayer.getState().status, "playing");
+  }
+
+  assert.equal(useSettings.getState().history.length, 1, "repeat-one must not duplicate history entries");
+});
+
+test("stopAfterTrack and end-of-queue pause on Ended, reload on manual Play, and never self-resume in a room", async () => {
+  const t1 = makeTrack(911, 20_000);
+  const t2 = makeTrack(912, 20_000);
+
+  engine.bindEngine(playerEvents);
+  useSettings.setState((s) => ({ prefs: { ...s.prefs, autopilot: false } }));
+
+  // 1. Sleep timer stopAfterTrack(true) stops at Ended without advancing and waits for manual Play.
+  player.playFrom([t1, t2], 0, { kind: "static" });
+  await flushMicrotasks();
+  emitNativeEvent("playing");
+  stopAfterTrack(true);
+  sentCommands.length = 0;
+  emitNativeEvent("ended");
+  await flushMicrotasks();
+
+  assert.equal(usePlayer.getState().index, 0);
+  assert.equal(usePlayer.getState().status, "paused");
+  assert.equal(usePosition.getState().position, 0);
+  assert.equal(sentCommands.filter((c) => typeof c === "object" && c !== null && "load" in c).length, 0);
+
+  // Manual Play after stopAfterTrack must send a fresh Load from 0 (not ignored bare "play").
+  sentCommands.length = 0;
+  player.play();
+  await flushMicrotasks();
+  const manualReload = sentCommands.find((c) => typeof c === "object" && c !== null && "load" in c) as
+    | { load: { startAtSec: number; autoplay: boolean; meta: { id: number } } }
+    | undefined;
+  assert.ok(manualReload, "manual play after Ended must send fresh Load");
+  assert.equal(manualReload.load.startAtSec, 0);
+  assert.equal(manualReload.load.autoplay, true);
+  assert.equal(manualReload.load.meta.id, 911);
+
+  // 2. End of queue (no autopilot) pauses on Ended, does not advance, and reloads on manual Play.
+  player.playFrom([t1], 0, { kind: "static" });
+  await flushMicrotasks();
+  emitNativeEvent("playing");
+  sentCommands.length = 0;
+  emitNativeEvent("ended");
+  await flushMicrotasks();
+  assert.equal(usePlayer.getState().index, 0);
+  assert.equal(usePlayer.getState().status, "paused");
+  assert.equal(sentCommands.filter((c) => typeof c === "object" && c !== null && "load" in c).length, 0);
+
+  sentCommands.length = 0;
+  player.toggle();
+  await flushMicrotasks();
+  const eoqReload = sentCommands.find((c) => typeof c === "object" && c !== null && "load" in c) as
+    | { load: { startAtSec: number; autoplay: boolean; meta: { id: number } } }
+    | undefined;
+  assert.ok(eoqReload, "manual toggle after end-of-queue Ended must send fresh Load");
+  assert.equal(eoqReload.load.startAtSec, 0);
+  assert.equal(eoqReload.load.autoplay, true);
+
+  // 3. In a listening room, Ended never auto-advances or self-resumes even if repeat === 'one'.
+  let roomSleepCount = 0;
+  roomPlayer.enter({
+    playFrom: () => {},
+    toggle: () => {},
+    play: () => {},
+    pause: () => {},
+    next: () => {},
+    prev: () => {},
+    seek: () => {},
+    playNext: () => {},
+    addToQueue: () => {},
+    sleep: () => {
+      roomSleepCount++;
+    },
+  });
+  usePlayer.setState({ repeat: "one" });
+  roomPlayer.load(t1, 0, true);
+  await flushMicrotasks();
+  emitNativeEvent("playing");
+  sentCommands.length = 0;
+  emitNativeEvent("ended");
+  await flushMicrotasks();
+  assert.equal(sentCommands.filter((c) => typeof c === "object" && c !== null && "load" in c).length, 0);
+  assert.equal(roomSleepCount, 0);
   roomPlayer.leave();
 });

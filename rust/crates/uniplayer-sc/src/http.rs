@@ -191,6 +191,7 @@ fn core_error_from_parts(code: ErrorCode, msg: String) -> CoreError {
         ErrorCode::Verify => CoreError::Verify(msg),
         ErrorCode::Subscription => CoreError::Subscription(msg),
         ErrorCode::DeviceLimitReached => CoreError::DeviceLimitReached(msg),
+        ErrorCode::AudioDevice => CoreError::AudioDevice(msg),
         ErrorCode::Unknown => CoreError::Other(msg),
     }
 }

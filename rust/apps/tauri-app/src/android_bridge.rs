@@ -255,6 +255,16 @@ impl<R: Runtime + 'static> AndroidMediaBridge<R> {
                 .run_mobile_plugin::<serde_json::Value>("setMuted", MutedArgs { muted })
                 .map(|_| ())
                 .map_err(map_err),
+            AudioCommand::SetGain { volume, muted, .. } => {
+                self.plugin
+                    .run_mobile_plugin::<serde_json::Value>("setVolume", VolumeArgs { volume })
+                    .map(|_| ())
+                    .map_err(map_err)?;
+                self.plugin
+                    .run_mobile_plugin::<serde_json::Value>("setMuted", MutedArgs { muted })
+                    .map(|_| ())
+                    .map_err(map_err)
+            }
             AudioCommand::SetNormalization { enabled, level } => self
                 .plugin
                 .run_mobile_plugin::<serde_json::Value>(

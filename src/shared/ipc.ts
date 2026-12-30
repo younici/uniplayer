@@ -1,6 +1,6 @@
 import type { SearchKind } from "./provider";
 import type { Friends, Message, ModRoles, Room, RoomOp, RoomState, SocialStatus, SocialTrack, SocialUpdate, SubscriptionStatus, WsPage, WsReported, WsSort, WsThemeFull, SharedPlaylist } from "./social";
-import type { AppErrorInfo, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, NormalizeLevel, OfflineOverview, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
+import type { AppErrorInfo, AudioDiagnostics, AudioOutputDevice, AutopilotMode, ConnectCommand, ConnectPlayback, ConnectState, HistoryPlaylistEntry, ImportItem, ImportList, ImportMatch, ListeningHistory, Lyrics, LyricsHit, LyricsSyncStatus, NormalizeLevel, OfflineOverview, Page, Playlist, QueueSource, Resolved, SavedProfile, StreamInfo, SyncRequest, SyncResult, Track, TrackDetails, User, LyricsForReview, LyricsDecided, LyricsSuggestionState, SteamWallpaper, SyncStatus, AccountDevice } from "./types";
 
 /**
  * The one contract between main and renderer. main registers a handler for every InvokeMap channel, preload exposes
@@ -471,6 +471,8 @@ export interface InvokeMap {
   /** a report file the person saves (version, Windows, a few settings, the computer and the app's load, the end of the log), then the page to write on; false when cancelled */
   "diag:report": () => boolean;
   "diag:clearCache": () => void;
+  "audio:devices": () => AudioOutputDevice[];
+  "audio:diagnostics": () => AudioDiagnostics;
   /** the proxy password, kept encrypted; "" removes it. Returns whether one is set. */
   "proxy:setPassword": (password: string) => boolean;
   "proxy:hasPassword": () => boolean;
@@ -761,6 +763,8 @@ export const INVOKE_CHANNELS = [
   "diag:report",
   "diag:netcheck",
   "diag:clearCache",
+  "audio:devices",
+  "audio:diagnostics",
   "proxy:setPassword",
   "proxy:hasPassword",
   "update:check",

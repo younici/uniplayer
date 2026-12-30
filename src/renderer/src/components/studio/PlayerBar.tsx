@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { isLocalTrack, artwork, type Track } from "@shared/types";
+import { isLocalTrack, artwork, type AudioOutputDevice, type Track } from "@shared/types";
+import * as engine from "@/audio/engine";
 import { errorText, useT } from "@/i18n";
 import { duration } from "@/lib/format";
 import { useReducedMotion } from "@/lib/reduced-motion";
@@ -92,10 +93,15 @@ function MoreControls({ track, rooms, inRoom, canSend, sideQueue, toggleSideQueu
   const sleepActive = !!endsAt || endOfTrack;
   const outputDevice = useSettings((s) => s.prefs.outputDevice);
   const setPref = useSettings((s) => s.setPref);
+  const toast = useUi((s) => s.showToast);
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"main" | "sleep" | "device">("main");
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [devices, setDevices] = useState<AudioOutputDevice[]>([]);
+  const [confirmedOutput, setConfirmedOutput] = useState<engine.ConfirmedOutput>(() => engine.getConfirmedOutput());
+  const [switchingDevice, setSwitchingDevice] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => engine.subscribeOutput(setConfirmedOutput), []);
 
   useEffect(() => {
     if (!open) return;
@@ -114,13 +120,13 @@ function MoreControls({ track, rooms, inRoom, canSend, sideQueue, toggleSideQueu
   useEffect(() => {
     if (!open || view !== "device") return;
     let alive = true;
-    void navigator.mediaDevices.enumerateDevices().then((d) => {
-      if (alive) setDevices(d.filter((x) => x.kind === "audiooutput" && x.deviceId !== "default" && x.deviceId !== "communications"));
-    });
+    void engine.listOutputDevices().then((d) => {
+      if (alive) setDevices(d);
+    }, () => undefined);
     return () => {
       alive = false;
     };
-  }, [open, view]);
+  }, [open, view, confirmedOutput]);
 
   const toggle = () => {
     setOpen((o) => {
@@ -129,7 +135,27 @@ function MoreControls({ track, rooms, inRoom, canSend, sideQueue, toggleSideQueu
     });
   };
   const close = () => setOpen(false);
-  const options = [{ id: "", label: t.systemDefault }, ...devices.map((d, i) => ({ id: d.deviceId, label: d.label || `${t.outputDevice} ${i + 1}` }))];
+  const defaultLabel = confirmedOutput.id === "" && confirmedOutput.activeName ? `${t.systemDefault} (${confirmedOutput.activeName})` : t.systemDefault;
+  const options = [{ id: "", label: defaultLabel }, ...devices.map((d, i) => ({ id: d.id, label: d.name || `${t.outputDevice} ${i + 1}` }))];
+  if (outputDevice && !options.some((o) => o.id === outputDevice)) {
+    options.push({
+      id: outputDevice,
+      label: confirmedOutput.id === outputDevice && confirmedOutput.activeName ? confirmedOutput.activeName : outputDevice,
+    });
+  }
+  const selectDevice = async (id: string) => {
+    if (switchingDevice) return;
+    setSwitchingDevice(true);
+    try {
+      await engine.setOutput(id);
+      setPref("outputDevice", id);
+      close();
+    } catch {
+      toast(t.audioOutputSwitchFailed);
+    } finally {
+      setSwitchingDevice(false);
+    }
+  };
   const sleepLabel = endOfTrack ? "♪" : left ? `${left}m` : null;
   const hasActive = inRoom || sleepActive;
 
@@ -238,11 +264,9 @@ function MoreControls({ track, rooms, inRoom, canSend, sideQueue, toggleSideQueu
             <button
               key={o.id || "default"}
               type="button"
+              disabled={switchingDevice}
               className={`s-opt ${o.id === outputDevice ? "on" : ""}`}
-              onClick={() => {
-                setPref("outputDevice", o.id);
-                close();
-              }}
+              onClick={() => void selectDevice(o.id)}
             >
               <span className="min-w-0 flex-1 truncate">{o.label}</span>
               {o.id === outputDevice && <Icon name="check" size={14} />}
@@ -287,6 +311,7 @@ export default function StudioPlayerBar() {
   const localRepeat = usePlayer((s) => s.repeat);
   const localShuffle = usePlayer((s) => s.shuffle);
   const error = usePlayer((s) => (s.status === "error" ? s.error : null));
+  const audioUnavailable = usePlayer((s) => s.audioUnavailable);
   const localTotal = usePlayer((s) => s.duration);
   const sideQueue = useUi((s) => s.sideQueue);
   const toggleSideQueue = useUi((s) => s.toggleSideQueue);
@@ -370,16 +395,18 @@ export default function StudioPlayerBar() {
           </div>
         )}
 
-        {error && !showRemote && (
+        {(error || audioUnavailable) && !showRemote && (
           <div
             role="alert"
             className={`s-pop s-glass !absolute ${remoteActive ? "-top-[76px]" : "-top-9"} right-2 !z-40 flex items-center gap-2 rounded-full !px-3 !py-1 text-[11.5px] text-text shadow-[0_6px_20px_rgba(0,0,0,0.4)]`}
             style={{ borderColor: "color-mix(in srgb, #d9645a 55%, transparent)" }}
           >
             <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[#d9645a]" aria-hidden="true" />
-            <span className="max-w-[18rem] truncate text-[#f09d96]">{errorText(t, error)}</span>
+            <span className="max-w-[18rem] truncate text-[#f09d96]">
+              {audioUnavailable && !error ? t.audioEngineUnavailable : errorText(t, error!)}
+            </span>
             <button type="button" onClick={player.retry} className="s-btn !h-6 !px-2 text-[11px]">
-              {t.retry}
+              {error === "audio_device" || audioUnavailable ? t.audioOutputRetry : t.retry}
             </button>
           </div>
         )}

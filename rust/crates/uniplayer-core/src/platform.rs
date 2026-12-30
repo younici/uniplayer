@@ -133,4 +133,11 @@ pub trait PlatformHost: Send + Sync {
 
     /// Writes plain text to the system clipboard.
     async fn clipboard_write(&self, text: &str) -> Result<(), CoreError>;
+
+    /// Opens a local directory or file in the OS file manager (for example the logs folder).
+    async fn open_path(&self, _path: &std::path::Path) -> Result<(), CoreError> {
+        Err(CoreError::Unavailable(
+            "opening local paths is not supported on this host".into(),
+        ))
+    }
 }

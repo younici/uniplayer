@@ -29,6 +29,8 @@ pub enum ErrorCode {
     Subscription,
     /// The account has reached its maximum number of signed-in devices.
     DeviceLimitReached,
+    /// The local audio output device failed or is unavailable.
+    AudioDevice,
     /// Any other unclassified error.
     #[default]
     Unknown,

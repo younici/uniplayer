@@ -184,4 +184,37 @@ impl<R: Runtime + 'static> PlatformHost for TauriPlatformHost<R> {
             .write_text(text)
             .map_err(|err| CoreError::Other(format!("failed to write clipboard: {err}")))
     }
+
+    async fn open_path(&self, path: &std::path::Path) -> Result<(), CoreError> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = path;
+            Err(CoreError::Unavailable(
+                "opening local paths is not supported on mobile".into(),
+            ))
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if !path.exists() {
+                return Err(CoreError::NotFound(format!(
+                    "path does not exist: {}",
+                    path.display()
+                )));
+            }
+            let program = if cfg!(target_os = "windows") {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(program)
+                .arg(path)
+                .spawn()
+                .map_err(|err| {
+                    CoreError::Other(format!("failed to open path with {program}: {err}"))
+                })?;
+            Ok(())
+        }
+    }
 }

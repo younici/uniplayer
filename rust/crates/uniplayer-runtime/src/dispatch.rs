@@ -1,8 +1,10 @@
 //! Complete IPC channel dispatcher covering every channel in `src/shared/ipc.ts` `InvokeMap`
 //! plus `"update:installNow"`, `"audio:command"`, and `"app:capabilities"`.
 
+use std::fmt::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -14,6 +16,7 @@ use uniplayer_lyrics::LyricsQuery;
 use uniplayer_net::run_netcheck;
 use uniplayer_sc::{is_valid_token, parse_flexible_token};
 use uniplayer_social::{CreateRoomRequest, FriendAction, ProfilePatch, PublishThemeRequest};
+use uniplayer_store::{AtomicWriteOptions, write_file_atomic_async};
 use uniplayer_sync::DirtyKind;
 use uniplayer_types::{
     AppErrorInfo, AppInfo, BgFileType, BgSource, ConnectCommand, ConnectPlayback, ErrorCode,
@@ -27,10 +30,569 @@ use crate::runtime::{SECRET_PROXY_PASSWORD, UniPlayerRuntime};
 
 const BG_DIR_NAME: &str = "backgrounds";
 
+/// Maximum size of a single rotating log file (`session.log` / `crash.log`) before rotation to `.1`.
+pub const LOG_MAX_BYTES: u64 = 512 * 1024;
+const REPORT_LOG_TAIL_BYTES: usize = 64 * 1024;
+const REPORT_MAX_BYTES: usize = 256 * 1024;
+
+static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Formats a Unix epoch timestamp in milliseconds as an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+#[must_use]
+pub fn format_utc_timestamp_ms(unix_ms: u64) -> String {
+    let total_secs = unix_ms / 1_000;
+    let millis = unix_ms % 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Appends a single log line to `path`, rotating the file to `<path>.1` once it reaches [`LOG_MAX_BYTES`].
+pub fn append_rotating_log(path: &Path, line: &str) -> std::io::Result<()> {
+    let _guard = match LOG_FILE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= LOG_MAX_BYTES) {
+        let mut backup_os = path.as_os_str().to_os_string();
+        backup_os.push(".1");
+        let backup = PathBuf::from(backup_os);
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    writeln!(file, "{trimmed}")
+}
+
+fn is_home_stop_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'/'
+            | b'\\'
+            | b'"'
+            | b'\''
+            | b','
+            | b';'
+            | b')'
+            | b']'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b'&'
+            | b':'
+    )
+}
+
+fn is_url_stop_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b'`'
+    )
+}
+
+fn is_value_stop_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+    )
+}
+
+fn has_ascii_case_prefix(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(prefix))
+}
+
+fn replace_home_literal(input: &str, needle: &str, case_insensitive: bool) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let hay = input.as_bytes();
+    let ned = needle.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < hay.len() {
+        let matched = if case_insensitive {
+            has_ascii_case_prefix(&hay[i..], ned)
+        } else {
+            hay[i..].starts_with(ned)
+        };
+        let end = i.saturating_add(ned.len());
+        let next_ok = matched && hay.get(end).copied().is_none_or(is_home_stop_byte);
+        if next_ok {
+            out.push_str("<HOME>");
+            i = end;
+        } else if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_home_paths(input: &str) -> String {
+    let mut s = input.to_string();
+    for var_name in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var_name) {
+            let trimmed = val.trim();
+            if trimmed.len() > 1 {
+                let is_windows_style = trimmed.contains('\\');
+                s = replace_home_literal(&s, trimmed, is_windows_style);
+                if is_windows_style {
+                    let forward = trimmed.replace('\\', "/");
+                    s = replace_home_literal(&s, &forward, true);
+                }
+            }
+        }
+    }
+
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        // Match `/Users/<name>` or `/home/<name>`.
+        let unix_prefix_len = if bytes[i..].starts_with(b"/Users/") {
+            Some(7)
+        } else if bytes[i..].starts_with(b"/home/") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(plen) = unix_prefix_len {
+            let mut end = i + plen;
+            while end < bytes.len() && !is_home_stop_byte(bytes[end]) {
+                end += 1;
+            }
+            if end > i + plen {
+                out.push_str("<HOME>");
+                i = end;
+                continue;
+            }
+        }
+
+        // Match `<drive>:\Users\<name>` or `<drive>:/Users/<name>` case-insensitively.
+        if prev_ok
+            && i + 9 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (has_ascii_case_prefix(&bytes[i + 2..], b"\\users\\")
+                || has_ascii_case_prefix(&bytes[i + 2..], b"/users/"))
+        {
+            let prefix_len = 9;
+            let mut end = i + prefix_len;
+            while end < bytes.len() && !is_home_stop_byte(bytes[end]) {
+                end += 1;
+            }
+            if end > i + prefix_len {
+                out.push_str("<HOME>");
+                i = end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_urls(input: &str) -> String {
+    const SCHEMES: [&[u8]; 5] = [
+        b"https://",
+        b"http://",
+        b"wss://",
+        b"ws://",
+        b"uniplayer://",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let matched = if prev_ok {
+            SCHEMES
+                .iter()
+                .find(|scheme| has_ascii_case_prefix(&bytes[i..], scheme))
+                .copied()
+        } else {
+            None
+        };
+        if let Some(scheme) = matched {
+            let mut end = i + scheme.len();
+            while end < bytes.len() && !is_url_stop_byte(bytes[end]) {
+                end += 1;
+            }
+            if end > i + scheme.len()
+                && matches!(bytes[end - 1], b',' | b';' | b'.')
+                && (end == bytes.len() || bytes[end].is_ascii_whitespace())
+            {
+                end -= 1;
+            }
+            out.push_str("<REDACTED_URL>");
+            i = end;
+            continue;
+        }
+        if let Some(ch) = input.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn skip_hspace(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    idx
+}
+
+fn find_quoted_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    let quote = bytes[quote_idx];
+    let mut j = quote_idx + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == quote {
+            return Some(j);
+        }
+        if matches!(bytes[j], b'\r' | b'\n') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn is_oauth_prose_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "token"
+            | "deep"
+            | "deep-link"
+            | "session"
+            | "csrf"
+            | "url"
+            | "flow"
+            | "login"
+            | "popup"
+            | "callback"
+            | "callbacks"
+            | "authorization"
+            | "error"
+            | "failed"
+            | "window"
+            | "helper"
+            | "sign-in"
+            | "signin"
+    )
+}
+
+fn redact_secrets(input: &str) -> String {
+    const HEADER_KEYS: [&[u8]; 5] = [
+        b"x-session-token",
+        b"authorization",
+        b"set-cookie",
+        b"x-session",
+        b"cookie",
+    ];
+    const KV_KEYS: [&[u8]; 18] = [
+        b"x-session-token",
+        b"x_session_token",
+        b"moderator_token",
+        b"session_token",
+        b"refresh_token",
+        b"client_secret",
+        b"social_secret",
+        b"access_token",
+        b"oauth_token",
+        b"auth_token",
+        b"client_id",
+        b"x-session",
+        b"x_session",
+        b"id_token",
+        b"password",
+        b"passwd",
+        b"secret",
+        b"token",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let word_start = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+
+        if word_start {
+            // 1. Header-style secrets (`Authorization:`, `Cookie:`, `Set-Cookie:`, `X-Session:`).
+            if let Some(&hkey) = HEADER_KEYS
+                .iter()
+                .find(|k| has_ascii_case_prefix(&bytes[i..], k))
+            {
+                let mut pos = i + hkey.len();
+                if i > 0
+                    && matches!(bytes[i - 1], b'"' | b'\'')
+                    && pos < bytes.len()
+                    && bytes[pos] == bytes[i - 1]
+                {
+                    pos += 1;
+                }
+                pos = skip_hspace(bytes, pos);
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    let val_start = skip_hspace(bytes, pos + 1);
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        let close_opt = find_quoted_end(bytes, val_start);
+                        if let Some(close_idx) = close_opt {
+                            let prefix = &input[i..=val_start];
+                            let quote = bytes[val_start] as char;
+                            out.push_str(prefix);
+                            out.push_str("<REDACTED>");
+                            out.push(quote);
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    } else if val_start < bytes.len() && !matches!(bytes[val_start], b'\r' | b'\n')
+                    {
+                        let mut end = val_start;
+                        while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
+                            end += 1;
+                        }
+                        out.push_str(&input[i..val_start]);
+                        out.push_str("<REDACTED>");
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. `Bearer <token>` and `OAuth <token>` schemes.
+            let scheme = if has_ascii_case_prefix(&bytes[i..], b"bearer") {
+                Some((6_usize, true))
+            } else if has_ascii_case_prefix(&bytes[i..], b"oauth") {
+                Some((5_usize, false))
+            } else {
+                None
+            };
+            if let Some((slen, always_redact)) = scheme {
+                let after_kw = i + slen;
+                if after_kw < bytes.len() && matches!(bytes[after_kw], b' ' | b'\t') {
+                    let tok_start = skip_hspace(bytes, after_kw);
+                    if tok_start < bytes.len()
+                        && !has_ascii_case_prefix(&bytes[tok_start..], b"<REDACTED")
+                    {
+                        let mut tok_end = tok_start;
+                        while tok_end < bytes.len()
+                            && !is_value_stop_byte(bytes[tok_end])
+                            && !matches!(bytes[tok_end], b'<' | b'>')
+                        {
+                            tok_end += 1;
+                        }
+                        if tok_end > tok_start {
+                            let tok_slice = &input[tok_start..tok_end];
+                            if always_redact || !is_oauth_prose_word(tok_slice) {
+                                out.push_str(&input[i..tok_start]);
+                                out.push_str("<REDACTED>");
+                                i = tok_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Key-value secrets (`token=...`, `"password": "..."`, `client_id=...`).
+            if let Some(&kkey) = KV_KEYS
+                .iter()
+                .find(|k| has_ascii_case_prefix(&bytes[i..], k))
+            {
+                let mut pos = i + kkey.len();
+                if i > 0
+                    && matches!(bytes[i - 1], b'"' | b'\'')
+                    && pos < bytes.len()
+                    && bytes[pos] == bytes[i - 1]
+                {
+                    pos += 1;
+                }
+                pos = skip_hspace(bytes, pos);
+                if pos < bytes.len() && matches!(bytes[pos], b'=' | b':') {
+                    let val_start = skip_hspace(bytes, pos + 1);
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        let close_opt = find_quoted_end(bytes, val_start);
+                        if let Some(close_idx) = close_opt {
+                            let quote = bytes[val_start] as char;
+                            out.push_str(&input[i..=val_start]);
+                            out.push_str("<REDACTED>");
+                            out.push(quote);
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    } else if val_start < bytes.len()
+                        && !is_value_stop_byte(bytes[val_start])
+                        && !has_ascii_case_prefix(&bytes[val_start..], b"<REDACTED")
+                    {
+                        let mut end = val_start;
+                        while end < bytes.len() && !is_value_stop_byte(bytes[end]) {
+                            end += 1;
+                        }
+                        if end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("<REDACTED>");
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = input.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Sanitizes diagnostic logs and reports by redacting credentials, tokens, URLs, and home paths.
+#[must_use]
+pub fn sanitize_diagnostic_text(input: &str) -> String {
+    let without_homes = redact_home_paths(input);
+    let without_urls = redact_urls(&without_homes);
+    redact_secrets(&without_urls)
+}
+
+fn read_sanitized_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return "(not present)\n".to_string();
+    };
+    let Ok(meta) = file.metadata() else {
+        return "(unreadable)\n".to_string();
+    };
+    let total_len = meta.len();
+    if total_len == 0 {
+        return "(empty)\n".to_string();
+    }
+    let truncated = total_len > max_bytes as u64;
+    if truncated {
+        let offset = total_len.saturating_sub(max_bytes as u64);
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return "(unreadable)\n".to_string();
+        }
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(total_len as usize));
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return "(unreadable)\n".to_string();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let slice = if truncated {
+        raw.find('\n')
+            .and_then(|idx| raw.get(idx + 1..))
+            .unwrap_or(raw.as_ref())
+    } else {
+        raw.as_ref()
+    };
+    let sanitized = sanitize_diagnostic_text(slice);
+    if truncated {
+        format!("... (truncated to last {max_bytes} bytes)\n{sanitized}")
+    } else {
+        sanitized
+    }
+}
+
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const NOTICE: &str = "\n... [report truncated at 256 KiB]\n";
+    let budget = max_bytes.saturating_sub(NOTICE.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + NOTICE.len());
+    out.push_str(&s[..end]);
+    out.push_str(NOTICE);
+    out
+}
+
+fn clear_dir_contents(dir: &Path, protected: &[&Path]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_name() == "offline"
+            || protected.iter().any(|p| path == *p || p.starts_with(&path))
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => {
+                clear_dir_contents(&path, protected);
+                let _ = std::fs::remove_dir(&path);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn clear_cache_dir_safely(cache_dir: &Path, data_dir: &Path, logs_dir: &Path) {
+    if !cache_dir.exists() {
+        return;
+    }
+    let offline_dir = data_dir.join("offline");
+    let protected = [data_dir, logs_dir, offline_dir.as_path()];
+    clear_dir_contents(cache_dir, &protected);
 }
 
 fn bad_arg(msg: impl Into<String>) -> AppErrorInfo {
@@ -1628,6 +2190,8 @@ impl UniPlayerRuntime {
                 self.audio.send(cmd).await.map_err(core_err)?;
                 ok_null()
             }
+            "audio:devices" => ok_json(self.audio.list_output_devices().await.map_err(core_err)?),
+            "audio:diagnostics" => ok_json(self.audio.diagnostics().await),
             "app:capabilities" => ok_json(self.host.capabilities()),
             "app:info" => {
                 let info = AppInfo {
@@ -1749,11 +2313,161 @@ impl UniPlayerRuntime {
 
             "log:write" => {
                 let message: String = arg(args, 0)?;
-                tracing::info!(target: "renderer", "{message}");
+                let sanitized = sanitize_diagnostic_text(&message);
+                tracing::info!(target: "renderer", "{sanitized}");
+                let log_path = self.host.paths().logs_dir.join("session.log");
+                let ts = format_utc_timestamp_ms(now_unix_ms());
+                let line = format!("[{ts}] [renderer] {sanitized}");
+                if let Err(err) = append_rotating_log(&log_path, &line) {
+                    tracing::warn!(error = %err, "failed to append renderer log line");
+                }
                 ok_null()
             }
-            "diag:openLogs" | "diag:clearCache" => ok_null(),
-            "diag:report" => ok_json(false),
+            "diag:openLogs" => {
+                let logs_dir = self.host.paths().logs_dir.clone();
+                std::fs::create_dir_all(&logs_dir)
+                    .map_err(|e| AppErrorInfo::new(ErrorCode::Unknown, e.to_string()))?;
+                self.host.open_path(&logs_dir).await.map_err(core_err)?;
+                ok_null()
+            }
+            "diag:clearCache" => {
+                let cache_dir = self.host.paths().cache_dir.clone();
+                let data_dir = self.host.paths().data_dir.clone();
+                let logs_dir = self.host.paths().logs_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    clear_cache_dir_safely(&cache_dir, &data_dir, &logs_dir);
+                })
+                .await;
+                ok_null()
+            }
+            "diag:report" => {
+                let now_ms = now_unix_ms();
+                let unix_ts = now_ms / 1_000;
+                let logs_dir = self.host.paths().logs_dir.clone();
+                let audio_diag = self.audio.diagnostics().await;
+                let devices_res = self.audio.list_output_devices().await;
+                let prefs = self.settings.get().prefs;
+
+                let mut raw = String::new();
+                let _ = writeln!(raw, "UniPlayer Diagnostic Report");
+                let _ = writeln!(raw, "Generated: {}", format_utc_timestamp_ms(now_ms));
+                let _ = writeln!(raw, "App Version: {}", self.config.app_version);
+                let _ = writeln!(raw, "OS: {:?}", self.host.platform());
+                let _ = writeln!(raw, "Packaged: {}", self.config.packaged);
+                let _ = writeln!(raw, "Portable: {}", self.config.portable);
+                let _ = writeln!(raw, "Memory Saver: {}", self.config.memory_saver);
+                let _ = writeln!(raw, "PID: {}", std::process::id());
+                let _ = writeln!(raw);
+
+                let _ = writeln!(raw, "=== Audio Diagnostics ===");
+                let _ = writeln!(raw, "Backend: {}", audio_diag.backend);
+                let _ = writeln!(raw, "Available: {}", audio_diag.available);
+                let _ = writeln!(raw, "Position Sec: {:.3}", audio_diag.position_sec);
+                let _ = writeln!(raw, "Buffer Frames: {}", audio_diag.buffer_frames);
+                let _ = writeln!(raw, "Output Rate Hz: {}", audio_diag.output_rate);
+                let _ = writeln!(raw, "Callbacks Total: {}", audio_diag.callbacks_total);
+                let _ = writeln!(raw, "Frames Rendered: {}", audio_diag.frames_rendered);
+                let _ = writeln!(raw, "Pre-Gain Peak: {:.4}", audio_diag.pre_gain_peak);
+                let _ = writeln!(raw, "Post-Gain Peak: {:.4}", audio_diag.post_gain_peak);
+                let _ = writeln!(raw, "Volume: {:.3}", audio_diag.volume);
+                let _ = writeln!(raw, "Muted: {}", audio_diag.muted);
+                let _ = writeln!(raw, "Gain Seq: {}", audio_diag.gain_seq);
+                let _ = writeln!(
+                    raw,
+                    "Requested Device ID: {}",
+                    audio_diag
+                        .requested_device_id
+                        .as_deref()
+                        .unwrap_or("default")
+                );
+                let _ = writeln!(
+                    raw,
+                    "Active Device ID: {}",
+                    audio_diag.active_device_id.as_deref().unwrap_or("none")
+                );
+                let _ = writeln!(
+                    raw,
+                    "Active Device Name: {}",
+                    audio_diag.active_device_name.as_deref().unwrap_or("none")
+                );
+                let _ = writeln!(
+                    raw,
+                    "Output Error: {}",
+                    audio_diag.output_error.as_deref().unwrap_or("none")
+                );
+                match devices_res {
+                    Ok(devices) => {
+                        let _ = writeln!(raw, "Output Devices ({}):", devices.len());
+                        for dev in devices {
+                            let mark = if dev.is_default { "*" } else { " " };
+                            let _ = writeln!(raw, "  [{mark}] {} (id={})", dev.name, dev.id);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = writeln!(raw, "Output Devices: error ({err})");
+                    }
+                }
+                let _ = writeln!(raw);
+
+                let _ = writeln!(raw, "=== Settings Snapshot (non-sensitive) ===");
+                let _ = writeln!(raw, "Proxy Mode: {:?}", prefs.proxy.mode);
+                let _ = writeln!(raw, "Crossfade Sec: {:.2}", prefs.crossfade);
+                let _ = writeln!(raw, "Normalize Volume: {}", prefs.normalize_volume);
+                let _ = writeln!(raw, "Normalize Level: {:?}", prefs.normalize_level);
+                let _ = writeln!(raw, "EQ Enabled: {}", prefs.eq.enabled);
+                let _ = writeln!(raw, "Lite Mode: {}", prefs.look.lite);
+                let _ = writeln!(raw, "Check Updates: {}", prefs.check_updates);
+                let _ = writeln!(raw, "Close To Tray: {}", prefs.close_to_tray);
+                let _ = writeln!(raw);
+
+                let session_path = logs_dir.join("session.log");
+                let crash_path = logs_dir.join("crash.log");
+                let (session_tail, crash_tail) = tokio::task::spawn_blocking(move || {
+                    (
+                        read_sanitized_log_tail(&session_path, REPORT_LOG_TAIL_BYTES),
+                        read_sanitized_log_tail(&crash_path, REPORT_LOG_TAIL_BYTES),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| ("(read error)\n".to_string(), "(read error)\n".to_string()));
+
+                let _ = writeln!(raw, "=== session.log (tail <= 64 KiB) ===");
+                raw.push_str(&session_tail);
+                if !session_tail.ends_with('\n') {
+                    raw.push('\n');
+                }
+                let _ = writeln!(raw, "=== crash.log (tail <= 64 KiB) ===");
+                raw.push_str(&crash_tail);
+                if !crash_tail.ends_with('\n') {
+                    raw.push('\n');
+                }
+
+                let sanitized = sanitize_diagnostic_text(&raw);
+                let bounded = truncate_utf8_to_bytes(&sanitized, REPORT_MAX_BYTES);
+
+                if let Err(err) = tokio::fs::create_dir_all(&logs_dir).await {
+                    tracing::warn!(error = %err, "failed to create logs dir for diagnostic report");
+                    return ok_json(false);
+                }
+                let report_path = logs_dir.join(format!("uniplayer-report-{unix_ts}.txt"));
+                match write_file_atomic_async(
+                    &report_path,
+                    bounded.as_bytes(),
+                    &AtomicWriteOptions::default(),
+                    || false,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let _ = self.host.open_path(&logs_dir).await;
+                        ok_json(true)
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to write diagnostic report");
+                        ok_json(false)
+                    }
+                }
+            }
             "diag:netcheck" => ok_json(run_netcheck(&self.http).await),
 
             "proxy:setPassword" => {

@@ -34,6 +34,9 @@ pub enum CoreError {
     /// The account reached its maximum number of signed-in devices.
     #[error("{0}")]
     DeviceLimitReached(String),
+    /// The local audio output device failed, disconnected, or could not be opened.
+    #[error("{0}")]
+    AudioDevice(String),
     /// A local persistence operation failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -56,6 +59,7 @@ impl CoreError {
             Self::Verify(_) => ErrorCode::Verify,
             Self::Subscription(_) => ErrorCode::Subscription,
             Self::DeviceLimitReached(_) => ErrorCode::DeviceLimitReached,
+            Self::AudioDevice(_) => ErrorCode::AudioDevice,
             Self::Store(_) | Self::Other(_) => ErrorCode::Unknown,
         }
     }

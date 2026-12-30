@@ -4,20 +4,19 @@
 //! iOS) never pull in `cpal` or `symphonia`. The `cpal::Stream` lives on a dedicated OS thread so
 //! [`DesktopAudioBackend`] stays `Send + Sync` across Windows, macOS, and Linux.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Sample, SampleFormat, Stream, StreamConfig};
-use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -26,8 +25,10 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
-use tokio::sync::{Notify, broadcast, mpsc};
-use uniplayer_core::{AudioBackend, AudioCommand, AudioEvent, AudioTrackMeta, CoreError};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
+use uniplayer_core::{
+    AudioBackend, AudioCommand, AudioDiagnostics, AudioEvent, AudioTrackMeta, CoreError,
+};
 use uniplayer_types::{ErrorCode, StreamProtocol};
 use url::{Host, Url};
 
@@ -67,54 +68,287 @@ const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum progressive remote audio response body size (128 MiB).
 const MAX_PROGRESSIVE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Maximum number of concurrent remote HTTP audio fetches across decks.
+const MAX_CONCURRENT_STREAMS: usize = 3;
+
 /// Maximum number of HTTP redirects followed for remote audio fetches.
 const MAX_REDIRECTS: usize = 10;
+
+/// Maximum consecutive recovery attempts after a CPAL/WASAPI output stream error.
+const MAX_RECOVERY_ATTEMPTS: usize = 3;
+
+/// Backoff delays between consecutive output stream recovery attempts.
+const RECOVERY_RETRY_DELAYS: [Duration; MAX_RECOVERY_ATTEMPTS] = [
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(900),
+];
+
+/// Interval at which system-default output routing changes are checked when following OS default.
+const DEFAULT_DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Decay time constant (seconds) for lock-free pre/post-gain peak telemetry.
+const PEAK_DECAY_TIME_SEC: f32 = 0.25;
+
+/// Atomic stream error codes signaled by the CPAL error callback without allocating.
+const STREAM_ERR_NONE: u8 = 0;
+const STREAM_ERR_DEVICE_NOT_AVAILABLE: u8 = 1;
+const STREAM_ERR_BACKEND_SPECIFIC: u8 = 2;
 
 /// Allowed lowercase file extensions for `file://` progressive audio playback.
 const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "aac", "flac", "ogg", "opus", "wav"];
 
-/// Metadata describing an available desktop audio output device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioOutputDevice {
-    /// Device identifier accepted by [`AudioCommand::SetOutputDevice`].
-    pub id: String,
-    /// Human-readable device name reported by the OS.
-    pub name: String,
-    /// `true` when this device is currently the system default output.
-    pub is_default: bool,
+pub use uniplayer_core::AudioOutputDevice;
+
+type StreamErrorCallback = Box<dyn FnMut(cpal::StreamError) + Send + 'static>;
+
+/// Builds deterministic, unique [`AudioOutputDevice`] entries from enumerated `(name, is_default_candidate)` pairs.
+fn disambiguate_output_devices<T>(
+    entries: Vec<(T, String)>,
+    default_name: Option<&str>,
+) -> Vec<(T, AudioOutputDevice)> {
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for (_, name) in &entries {
+        *name_counts.entry(name.clone()).or_insert(0) += 1;
+    }
+
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut default_assigned = false;
+    let mut out = Vec::with_capacity(entries.len());
+
+    for (item, name) in entries {
+        let occ = seen.entry(name.clone()).or_insert(0);
+        *occ += 1;
+        let total = name_counts.get(&name).copied().unwrap_or(1);
+        let id = if total > 1 {
+            format!("{name} #{occ}")
+        } else {
+            name.clone()
+        };
+        let is_default = if !default_assigned && default_name == Some(name.as_str()) {
+            default_assigned = true;
+            true
+        } else {
+            false
+        };
+        out.push((
+            item,
+            AudioOutputDevice {
+                id,
+                name,
+                is_default,
+            },
+        ));
+    }
+
+    out
+}
+
+trait OutputStreamHandle {
+    fn play(&self) -> Result<(), CoreError>;
+}
+
+struct OpenedOutputStream {
+    info: AudioOutputDevice,
+    sample_rate: u32,
+    stream: Box<dyn OutputStreamHandle>,
+}
+
+trait OutputHost: Send + Sync {
+    fn list_devices(&self) -> Result<Vec<AudioOutputDevice>, CoreError>;
+    fn default_device_info(&self) -> Option<AudioOutputDevice>;
+    fn open_stream(
+        &self,
+        device_id: Option<&str>,
+        shared: Arc<SharedAudioState>,
+        on_error: StreamErrorCallback,
+    ) -> Result<OpenedOutputStream, CoreError>;
+}
+
+struct CpalStreamHandle(Stream);
+
+impl OutputStreamHandle for CpalStreamHandle {
+    fn play(&self) -> Result<(), CoreError> {
+        self.0
+            .play()
+            .map_err(|err| CoreError::AudioDevice(format!("failed to start audio stream: {err}")))
+    }
+}
+
+struct CpalOutputHost;
+
+impl CpalOutputHost {
+    fn enumerate_cpal_devices() -> Result<Vec<(Device, AudioOutputDevice)>, CoreError> {
+        let host = cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|device| device.name().ok());
+        let devices = host.output_devices().map_err(|err| {
+            CoreError::AudioDevice(format!("failed to list audio devices: {err}"))
+        })?;
+
+        let mut raw = Vec::new();
+        for device in devices {
+            if let Ok(name) = device.name() {
+                raw.push((device, name));
+            }
+        }
+        Ok(disambiguate_output_devices(raw, default_name.as_deref()))
+    }
+}
+
+impl OutputHost for CpalOutputHost {
+    fn list_devices(&self) -> Result<Vec<AudioOutputDevice>, CoreError> {
+        Ok(Self::enumerate_cpal_devices()?
+            .into_iter()
+            .map(|(_, info)| info)
+            .collect())
+    }
+
+    fn default_device_info(&self) -> Option<AudioOutputDevice> {
+        Self::enumerate_cpal_devices()
+            .ok()?
+            .into_iter()
+            .map(|(_, info)| info)
+            .find(|info| info.is_default)
+    }
+
+    fn open_stream(
+        &self,
+        device_id: Option<&str>,
+        shared: Arc<SharedAudioState>,
+        on_error: StreamErrorCallback,
+    ) -> Result<OpenedOutputStream, CoreError> {
+        let (device, info) = match device_id.filter(|id| !id.is_empty()) {
+            Some(target_id) => {
+                let mut candidates = Self::enumerate_cpal_devices()?;
+                if let Some(pos) = candidates.iter().position(|(_, info)| info.id == target_id) {
+                    candidates.swap_remove(pos)
+                } else if let Some(pos) = candidates
+                    .iter()
+                    .position(|(_, info)| info.name == target_id)
+                {
+                    candidates.swap_remove(pos)
+                } else {
+                    return Err(CoreError::AudioDevice(format!(
+                        "audio output device not found: {target_id}"
+                    )));
+                }
+            }
+            None => {
+                let host = cpal::default_host();
+                let device = host.default_output_device().ok_or_else(|| {
+                    CoreError::AudioDevice("no default audio output device available".into())
+                })?;
+                let fallback_name = device
+                    .name()
+                    .unwrap_or_else(|_| "Default Output".to_string());
+                let info = Self::enumerate_cpal_devices()
+                    .ok()
+                    .and_then(|list| list.into_iter().map(|(_, d)| d).find(|d| d.is_default))
+                    .unwrap_or(AudioOutputDevice {
+                        id: fallback_name.clone(),
+                        name: fallback_name,
+                        is_default: true,
+                    });
+                (device, info)
+            }
+        };
+
+        let supported = device.default_output_config().map_err(|err| {
+            CoreError::AudioDevice(format!("no default output config for {}: {err}", info.name))
+        })?;
+        let sample_format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let sample_rate = config.sample_rate.0.max(8_000);
+        let channels = usize::from(config.channels.max(1));
+
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                build_typed_stream::<f32>(&device, &config, channels, shared, on_error)?
+            }
+            SampleFormat::I16 => {
+                build_typed_stream::<i16>(&device, &config, channels, shared, on_error)?
+            }
+            SampleFormat::U16 => {
+                build_typed_stream::<u16>(&device, &config, channels, shared, on_error)?
+            }
+            SampleFormat::I32 => {
+                build_typed_stream::<i32>(&device, &config, channels, shared, on_error)?
+            }
+            other => {
+                return Err(CoreError::AudioDevice(format!(
+                    "unsupported output sample format: {other:?}"
+                )));
+            }
+        };
+
+        Ok(OpenedOutputStream {
+            info,
+            sample_rate,
+            stream: Box::new(CpalStreamHandle(stream)),
+        })
+    }
+}
+
+#[cfg(test)]
+struct HeadlessOutputHost;
+
+#[cfg(test)]
+impl OutputHost for HeadlessOutputHost {
+    fn list_devices(&self) -> Result<Vec<AudioOutputDevice>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    fn default_device_info(&self) -> Option<AudioOutputDevice> {
+        None
+    }
+
+    fn open_stream(
+        &self,
+        _device_id: Option<&str>,
+        _shared: Arc<SharedAudioState>,
+        _on_error: StreamErrorCallback,
+    ) -> Result<OpenedOutputStream, CoreError> {
+        Err(CoreError::Unavailable("headless test output host".into()))
+    }
 }
 
 /// Enumerates all audio output devices visible to `cpal` on the current host.
 pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>, CoreError> {
-    let host = cpal::default_host();
-    let default_name = host
-        .default_output_device()
-        .and_then(|device| device.name().ok());
-    let devices = host
-        .output_devices()
-        .map_err(|err| CoreError::Unavailable(format!("failed to list audio devices: {err}")))?;
-
-    let mut out = Vec::new();
-    for device in devices {
-        if let Ok(name) = device.name() {
-            let is_default = default_name.as_deref() == Some(name.as_str());
-            out.push(AudioOutputDevice {
-                id: name.clone(),
-                name,
-                is_default,
-            });
-        }
-    }
-    Ok(out)
+    CpalOutputHost.list_devices()
 }
 
 /// Desktop [`AudioBackend`] powered by `symphonia` (HLS + progressive decoding) and `cpal` output.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DesktopAudioBackend {
-    cmd_tx: mpsc::Sender<AudioCommand>,
+    cmd_tx: mpsc::Sender<CoordinatorMsg>,
     event_tx: broadcast::Sender<AudioEvent>,
     generation: Arc<AtomicU64>,
+    shared: Arc<SharedAudioState>,
+    output_host: Arc<dyn OutputHost>,
+}
+
+impl std::fmt::Debug for DesktopAudioBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopAudioBackend")
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+struct OutputThreadConfig {
+    poll_interval: Duration,
+    retry_delays: [Duration; MAX_RECOVERY_ATTEMPTS],
+}
+
+impl Default for OutputThreadConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: DEFAULT_DEVICE_POLL_INTERVAL,
+            retry_delays: RECOVERY_RETRY_DELAYS,
+        }
+    }
 }
 
 impl DesktopAudioBackend {
@@ -137,17 +371,45 @@ impl DesktopAudioBackend {
             .build()
             .map_err(|err| CoreError::Other(format!("failed to build HTTP client: {err}")))?;
 
+        let output_host: Arc<dyn OutputHost> = Arc::new(CpalOutputHost);
+        Self::start_with_host(
+            http,
+            output_host,
+            48_000,
+            OutputThreadConfig::default(),
+            false,
+        )
+    }
+
+    fn start_with_host(
+        http: reqwest::Client,
+        output_host: Arc<dyn OutputHost>,
+        initial_rate: u32,
+        output_config: OutputThreadConfig,
+        allow_test_loopback: bool,
+    ) -> Result<Self, CoreError> {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
         let (device_tx, device_rx) = std_mpsc::channel();
+        let (decode_err_tx, decode_err_rx) = mpsc::channel(COMMAND_CAPACITY);
         let generation = Arc::new(AtomicU64::new(0));
 
-        let shared = Arc::new(SharedAudioState::new(48_000));
+        let shared = Arc::new(SharedAudioState::new(initial_rate, false));
         let output_shared = Arc::clone(&shared);
+        let thread_host = Arc::clone(&output_host);
+        let thread_events = event_tx.clone();
 
         thread::Builder::new()
             .name("uniplayer-cpal-output".into())
-            .spawn(move || run_output_thread(output_shared, device_rx))
+            .spawn(move || {
+                run_output_thread(
+                    thread_host,
+                    output_shared,
+                    thread_events,
+                    device_rx,
+                    output_config,
+                );
+            })
             .map_err(|err| {
                 CoreError::Unavailable(format!("failed to spawn audio output thread: {err}"))
             })?;
@@ -155,13 +417,23 @@ impl DesktopAudioBackend {
         let coordinator = Coordinator {
             http,
             cmd_rx,
+            decode_err_rx,
+            decode_err_tx,
             event_tx: event_tx.clone(),
             generation: Arc::clone(&generation),
             next_deck_id: Arc::new(AtomicU64::new(1)),
-            shared,
-            device_tx,
+            shared: Arc::clone(&shared),
+            device_tx: Some(device_tx),
+            stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
             current_load: None,
             prepared_load: None,
+            current_primary_deck_id: None,
+            primary_cancel: None,
+            prepared_cancel: None,
+            outgoing_cancel: None,
+            playing_confirmed_deck_id: None,
+            awaiting_playing_confirm: false,
+            allow_test_loopback,
         };
         let rt = tokio::runtime::Handle::try_current().map_err(|err| {
             CoreError::Unavailable(format!(
@@ -174,6 +446,8 @@ impl DesktopAudioBackend {
             cmd_tx,
             event_tx,
             generation,
+            shared,
+            output_host,
         })
     }
 
@@ -185,6 +459,21 @@ impl DesktopAudioBackend {
 
     #[cfg(test)]
     fn new_headless(sample_rate: u32) -> Result<(Self, Arc<SharedAudioState>), CoreError> {
+        Self::new_headless_inner(sample_rate, false)
+    }
+
+    #[cfg(test)]
+    fn new_headless_with_loopback(
+        sample_rate: u32,
+    ) -> Result<(Self, Arc<SharedAudioState>), CoreError> {
+        Self::new_headless_inner(sample_rate, true)
+    }
+
+    #[cfg(test)]
+    fn new_headless_inner(
+        sample_rate: u32,
+        allow_test_loopback: bool,
+    ) -> Result<(Self, Arc<SharedAudioState>), CoreError> {
         let http = reqwest::Client::builder()
             .user_agent("UniPlayer-Test/4.0")
             .build()
@@ -192,20 +481,31 @@ impl DesktopAudioBackend {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
-        let (device_tx, _device_rx) = std_mpsc::channel();
+        let (decode_err_tx, decode_err_rx) = mpsc::channel(COMMAND_CAPACITY);
         let generation = Arc::new(AtomicU64::new(0));
-        let shared = Arc::new(SharedAudioState::new(sample_rate.max(8_000)));
+        let shared = Arc::new(SharedAudioState::new(sample_rate.max(8_000), true));
+        shared.available.store(true, Ordering::Release);
 
         let coordinator = Coordinator {
             http,
             cmd_rx,
+            decode_err_rx,
+            decode_err_tx,
             event_tx: event_tx.clone(),
             generation: Arc::clone(&generation),
             next_deck_id: Arc::new(AtomicU64::new(1)),
             shared: Arc::clone(&shared),
-            device_tx,
+            device_tx: None,
+            stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
             current_load: None,
             prepared_load: None,
+            current_primary_deck_id: None,
+            primary_cancel: None,
+            prepared_cancel: None,
+            outgoing_cancel: None,
+            playing_confirmed_deck_id: None,
+            awaiting_playing_confirm: false,
+            allow_test_loopback,
         };
         let rt = tokio::runtime::Handle::try_current().map_err(|err| {
             CoreError::Unavailable(format!(
@@ -219,17 +519,47 @@ impl DesktopAudioBackend {
                 cmd_tx,
                 event_tx,
                 generation,
+                shared: Arc::clone(&shared),
+                output_host: Arc::new(HeadlessOutputHost),
             },
             shared,
         ))
+    }
+
+    #[cfg(test)]
+    fn new_with_output_host(
+        output_host: Arc<dyn OutputHost>,
+        output_config: OutputThreadConfig,
+    ) -> Result<(Self, Arc<SharedAudioState>), CoreError> {
+        let http = reqwest::Client::builder()
+            .user_agent("UniPlayer-Test/4.0")
+            .build()
+            .map_err(|err| CoreError::Other(format!("failed to build HTTP client: {err}")))?;
+        let backend = Self::start_with_host(http, output_host, 48_000, output_config, true)?;
+        let shared = Arc::clone(&backend.shared);
+        Ok((backend, shared))
     }
 }
 
 #[async_trait]
 impl AudioBackend for DesktopAudioBackend {
     async fn send(&self, cmd: AudioCommand) -> Result<(), CoreError> {
+        if matches!(cmd, AudioCommand::SetOutputDevice { .. }) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.cmd_tx
+                .send(CoordinatorMsg {
+                    cmd,
+                    reply: Some(reply_tx),
+                })
+                .await
+                .map_err(|_| CoreError::Unavailable("desktop audio backend has stopped".into()))?;
+            return reply_rx
+                .await
+                .map_err(|_| CoreError::Unavailable("desktop audio backend has stopped".into()))?;
+        }
+
         self.cmd_tx
-            .send(cmd)
+            .send(CoordinatorMsg { cmd, reply: None })
             .await
             .map_err(|_| CoreError::Unavailable("desktop audio backend has stopped".into()))
     }
@@ -241,10 +571,58 @@ impl AudioBackend for DesktopAudioBackend {
     fn backend_name(&self) -> &'static str {
         "desktop-symphonia-cpal"
     }
+
+    async fn list_output_devices(&self) -> Result<Vec<AudioOutputDevice>, CoreError> {
+        let host = Arc::clone(&self.output_host);
+        tokio::task::spawn_blocking(move || host.list_devices())
+            .await
+            .map_err(|err| CoreError::AudioDevice(format!("device enumeration failed: {err}")))?
+    }
+
+    async fn diagnostics(&self) -> AudioDiagnostics {
+        let (position_sec, buffer_frames, output_rate, volume, muted, gain_seq) = {
+            let dsp = self.shared.lock_dsp();
+            (
+                dsp.current_position_sec().unwrap_or(0.0),
+                dsp.primary.as_ref().map_or(0, |d| d.ring.len() / 2),
+                dsp.output_rate,
+                dsp.crossfade.volume(),
+                dsp.crossfade.is_muted(),
+                dsp.last_gain_seq,
+            )
+        };
+        let status = self.shared.lock_output_status().clone();
+        AudioDiagnostics {
+            backend: self.backend_name().to_string(),
+            available: self.shared.available.load(Ordering::Acquire),
+            position_sec,
+            buffer_frames,
+            output_rate,
+            callbacks_total: self.shared.callbacks_total.load(Ordering::Relaxed),
+            frames_rendered: self.shared.frames_rendered_total.load(Ordering::Relaxed),
+            pre_gain_peak: f32::from_bits(self.shared.pre_gain_peak_bits.load(Ordering::Relaxed)),
+            post_gain_peak: f32::from_bits(self.shared.post_gain_peak_bits.load(Ordering::Relaxed)),
+            volume,
+            muted,
+            gain_seq,
+            requested_device_id: status.requested_device_id,
+            active_device_id: status.active_device_id,
+            active_device_name: status.active_device_name,
+            output_error: status.output_error,
+        }
+    }
+}
+
+struct CoordinatorMsg {
+    cmd: AudioCommand,
+    reply: Option<oneshot::Sender<Result<(), CoreError>>>,
 }
 
 enum OutputThreadCmd {
-    SetDevice(Option<String>),
+    SetDevice {
+        device_id: Option<String>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     Shutdown,
 }
 
@@ -265,6 +643,32 @@ struct DeckMeta {
     track_id: u64,
     duration_ms: u64,
     transition_id: Option<u64>,
+}
+
+fn resample_stereo_interleaved(samples: &[f32], old_rate: u32, new_rate: u32) -> Vec<f32> {
+    let old_frames = samples.len() / 2;
+    if old_frames == 0 || old_rate == new_rate {
+        return samples.to_vec();
+    }
+    let src_rate = old_rate.max(8_000);
+    let dst_rate = new_rate.max(8_000);
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    let new_frames =
+        ((old_frames as f64 * f64::from(dst_rate) / f64::from(src_rate)).round() as usize).max(1);
+    let mut out = Vec::with_capacity(new_frames * 2);
+    for i in 0..new_frames {
+        let src_pos = i as f64 * step;
+        let idx0 = (src_pos as usize).min(old_frames - 1);
+        let idx1 = (idx0 + 1).min(old_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        let l0 = samples.get(idx0 * 2).copied().unwrap_or(0.0);
+        let r0 = samples.get(idx0 * 2 + 1).copied().unwrap_or(0.0);
+        let l1 = samples.get(idx1 * 2).copied().unwrap_or(l0);
+        let r1 = samples.get(idx1 * 2 + 1).copied().unwrap_or(r0);
+        out.push(l0 + (l1 - l0) * frac);
+        out.push(r0 + (r1 - r0) * frac);
+    }
+    out
 }
 
 struct DeckBuffer {
@@ -320,9 +724,21 @@ impl DeckBuffer {
         if self.output_rate == clamped {
             return;
         }
-        let ratio = f64::from(clamped) / f64::from(self.output_rate);
+        let old_rate = self.output_rate;
+        if !self.ring.is_empty() {
+            let contiguous = self.ring.make_contiguous();
+            let mut resampled =
+                VecDeque::from(resample_stereo_interleaved(contiguous, old_rate, clamped));
+            let min_cap = RING_CAPACITY_SAMPLES + 16_384;
+            if resampled.capacity() < min_cap {
+                resampled.reserve(min_cap - resampled.capacity());
+            }
+            self.ring = resampled;
+        }
+        let ratio = f64::from(clamped) / f64::from(old_rate);
         self.base_frames = (self.base_frames as f64 * ratio).round() as u64;
         self.rendered_frames = (self.rendered_frames as f64 * ratio).round() as u64;
+        self.decoded_frames = (self.decoded_frames as f64 * ratio).round() as u64;
         if let Some(total) = self.total_frames {
             self.total_frames = Some((total as f64 * ratio).round() as u64);
         }
@@ -398,6 +814,7 @@ struct DspState {
     retired: Vec<DeckBuffer>,
     pending_transition: Option<TransitionNotice>,
     pending_ended: bool,
+    last_gain_seq: u64,
     eq: TenBandEq,
     crossfade: CrossfadeState,
     normalizer: LoudnessNormalizer,
@@ -416,6 +833,7 @@ impl DspState {
             retired: Vec::with_capacity(4),
             pending_transition: None,
             pending_ended: false,
+            last_gain_seq: 0,
             eq: TenBandEq::new(rate_f64),
             crossfade: CrossfadeState::default(),
             normalizer: LoudnessNormalizer::new(),
@@ -491,21 +909,45 @@ impl DspState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct OutputStatus {
+    requested_device_id: Option<String>,
+    active_device_id: Option<String>,
+    active_device_name: Option<String>,
+    output_error: Option<String>,
+}
+
 struct SharedAudioState {
     playing: AtomicBool,
+    available: AtomicBool,
+    headless: bool,
     output_rate: AtomicU64,
+    callbacks_total: AtomicU64,
+    frames_rendered_total: AtomicU64,
+    pre_gain_peak_bits: AtomicU32,
+    post_gain_peak_bits: AtomicU32,
+    rendered_deck_id: AtomicU64,
     state_notify: Arc<Notify>,
     dsp: Mutex<DspState>,
+    output_status: Mutex<OutputStatus>,
 }
 
 impl SharedAudioState {
-    fn new(initial_rate: u32) -> Self {
+    fn new(initial_rate: u32, headless: bool) -> Self {
         let rate = initial_rate.max(8_000);
         Self {
             playing: AtomicBool::new(false),
+            available: AtomicBool::new(false),
+            headless,
             output_rate: AtomicU64::new(u64::from(rate)),
+            callbacks_total: AtomicU64::new(0),
+            frames_rendered_total: AtomicU64::new(0),
+            pre_gain_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            post_gain_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rendered_deck_id: AtomicU64::new(0),
             state_notify: Arc::new(Notify::new()),
             dsp: Mutex::new(DspState::new(rate)),
+            output_status: Mutex::new(OutputStatus::default()),
         }
     }
 
@@ -514,26 +956,111 @@ impl SharedAudioState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn lock_output_status(&self) -> std::sync::MutexGuard<'_, OutputStatus> {
+        self.output_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_output_rate(&self, rate: u32) {
+        let clamped = rate.max(8_000);
+        self.output_rate
+            .store(u64::from(clamped), Ordering::Relaxed);
+        self.lock_dsp().set_output_rate(clamped);
+    }
+
+    fn update_peaks(&self, block_pre: f32, block_post: f32, block_frames: usize, rate: u32) {
+        let dt = block_frames as f32 / rate.max(8_000) as f32;
+        let decay = (1.0 - (dt / PEAK_DECAY_TIME_SEC)).clamp(0.0, 0.99);
+        update_decaying_peak(&self.pre_gain_peak_bits, block_pre, decay);
+        update_decaying_peak(&self.post_gain_peak_bits, block_post, decay);
+    }
+
+    fn decay_peaks_zero(&self, block_frames: usize, rate: u32) {
+        self.update_peaks(0.0, 0.0, block_frames, rate);
+    }
+}
+
+fn update_decaying_peak(atom: &AtomicU32, block_peak: f32, decay: f32) {
+    let prev = f32::from_bits(atom.load(Ordering::Relaxed));
+    let prev_clean = if prev.is_finite() { prev } else { 0.0 };
+    let peak_clean = if block_peak.is_finite() {
+        block_peak.max(0.0)
+    } else {
+        0.0
+    };
+    let next = peak_clean.max(prev_clean * decay);
+    let snapped = if next < 1e-6 { 0.0 } else { next };
+    atom.store(snapped.to_bits(), Ordering::Relaxed);
+}
+
+struct DecodeErrorNotice {
+    load_generation: u64,
+    deck_id: u64,
+    code: ErrorCode,
+    message: String,
+}
+
+#[derive(Clone)]
+struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelSignal {
+    fn new() -> (Self, watch::Sender<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (
+            Self {
+                flag: Arc::new(AtomicBool::new(false)),
+                rx,
+            },
+            tx,
+        )
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) || *self.rx.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.rx.clone()
+    }
 }
 
 struct Coordinator {
     http: reqwest::Client,
-    cmd_rx: mpsc::Receiver<AudioCommand>,
+    cmd_rx: mpsc::Receiver<CoordinatorMsg>,
+    decode_err_rx: mpsc::Receiver<DecodeErrorNotice>,
+    decode_err_tx: mpsc::Sender<DecodeErrorNotice>,
     event_tx: broadcast::Sender<AudioEvent>,
     generation: Arc<AtomicU64>,
     next_deck_id: Arc<AtomicU64>,
     shared: Arc<SharedAudioState>,
-    device_tx: std_mpsc::Sender<OutputThreadCmd>,
+    device_tx: Option<std_mpsc::Sender<OutputThreadCmd>>,
+    stream_semaphore: Arc<Semaphore>,
     current_load: Option<LoadedTrack>,
     prepared_load: Option<PreparedTrack>,
+    current_primary_deck_id: Option<u64>,
+    primary_cancel: Option<watch::Sender<bool>>,
+    prepared_cancel: Option<watch::Sender<bool>>,
+    outgoing_cancel: Option<watch::Sender<bool>>,
+    playing_confirmed_deck_id: Option<u64>,
+    awaiting_playing_confirm: bool,
+    allow_test_loopback: bool,
 }
 
 #[derive(Clone)]
 struct DecodeTarget {
+    load_generation: u64,
     deck_id: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
     shared: Arc<SharedAudioState>,
     event_tx: broadcast::Sender<AudioEvent>,
+    decode_err_tx: mpsc::Sender<DecodeErrorNotice>,
+    stream_semaphore: Arc<Semaphore>,
+    allow_test_loopback: bool,
 }
 
 impl Coordinator {
@@ -545,10 +1072,15 @@ impl Coordinator {
 
         loop {
             tokio::select! {
-                cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(command) => self.handle_command(command).await,
+                msg = self.cmd_rx.recv() => {
+                    match msg {
+                        Some(CoordinatorMsg { cmd, reply }) => self.handle_command(cmd, reply).await,
                         None => break,
+                    }
+                }
+                err_notice = self.decode_err_rx.recv() => {
+                    if let Some(err) = err_notice {
+                        self.handle_decode_error(err);
                     }
                 }
                 _ = self.shared.state_notify.notified() => {
@@ -571,23 +1103,81 @@ impl Coordinator {
             }
         }
 
+        self.shutdown_cleanup();
+    }
+
+    fn shutdown_cleanup(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.shared.playing.store(false, Ordering::Release);
+        self.cancel_all_watches();
         self.shared.lock_dsp().cancel_all();
-        let _ = self.device_tx.send(OutputThreadCmd::Shutdown);
+        if let Some(tx) = &self.device_tx {
+            let _ = tx.send(OutputThreadCmd::Shutdown);
+        }
+    }
+
+    fn cancel_primary_watch(&mut self) {
+        if let Some(tx) = self.primary_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn cancel_prepared_watch(&mut self) {
+        if let Some(tx) = self.prepared_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn cancel_outgoing_watch(&mut self) {
+        if let Some(tx) = self.outgoing_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn cancel_all_watches(&mut self) {
+        self.cancel_primary_watch();
+        self.cancel_prepared_watch();
+        self.cancel_outgoing_watch();
+    }
+
+    fn handle_decode_error(&mut self, err: DecodeErrorNotice) {
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        let is_current_primary = self.current_primary_deck_id == Some(err.deck_id)
+            && self.shared.lock_dsp().is_primary(err.deck_id);
+        if is_current_primary && err.load_generation == current_gen {
+            self.shared.playing.store(false, Ordering::Release);
+            self.shared.rendered_deck_id.store(0, Ordering::Release);
+            self.playing_confirmed_deck_id = None;
+            self.awaiting_playing_confirm = false;
+            let _ = self.event_tx.send(AudioEvent::Error {
+                code: err.code,
+                message: err.message,
+            });
+        }
     }
 
     fn flush_playback_notifications(&mut self) {
-        let (pending_transition, pending_ended) = {
+        let (pending_transition, pending_ended, has_outgoing) = {
             let mut dsp = self.shared.lock_dsp();
             dsp.retired.clear();
             (
                 dsp.pending_transition.take(),
                 std::mem::take(&mut dsp.pending_ended),
+                dsp.outgoing.is_some(),
             )
         };
 
         if let Some(notice) = pending_transition {
+            self.cancel_outgoing_watch();
+            if has_outgoing {
+                self.outgoing_cancel = self.primary_cancel.take();
+            } else {
+                self.cancel_primary_watch();
+            }
+            self.primary_cancel = self.prepared_cancel.take();
+            self.current_primary_deck_id = Some(notice.deck_id);
+            self.playing_confirmed_deck_id = Some(notice.deck_id);
+            self.awaiting_playing_confirm = false;
             if let Some(prepared) = self
                 .prepared_load
                 .take()
@@ -603,15 +1193,41 @@ impl Coordinator {
             if let Some(duration_sec) = notice.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
                 let _ = self.event_tx.send(AudioEvent::Duration { duration_sec });
             }
+        } else if !has_outgoing {
+            self.cancel_outgoing_watch();
+        }
+
+        if self.awaiting_playing_confirm
+            && !pending_ended
+            && self.shared.playing.load(Ordering::Acquire)
+        {
+            if let Some(deck_id) = self.current_primary_deck_id {
+                if self.shared.rendered_deck_id.load(Ordering::Acquire) == deck_id
+                    && self.playing_confirmed_deck_id != Some(deck_id)
+                {
+                    self.playing_confirmed_deck_id = Some(deck_id);
+                    self.awaiting_playing_confirm = false;
+                    let _ = self.event_tx.send(AudioEvent::Playing);
+                }
+            }
         }
 
         if pending_ended {
+            self.cancel_primary_watch();
             self.current_load = None;
+            self.current_primary_deck_id = None;
+            self.playing_confirmed_deck_id = None;
+            self.awaiting_playing_confirm = false;
+            self.shared.rendered_deck_id.store(0, Ordering::Release);
             let _ = self.event_tx.send(AudioEvent::Ended);
         }
     }
 
-    async fn handle_command(&mut self, cmd: AudioCommand) {
+    async fn handle_command(
+        &mut self,
+        cmd: AudioCommand,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
         match cmd {
             AudioCommand::Load {
                 url,
@@ -620,7 +1236,8 @@ impl Coordinator {
                 autoplay,
                 meta,
             } => {
-                self.generation.fetch_add(1, Ordering::SeqCst);
+                let load_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                self.cancel_all_watches();
                 self.prepared_load = None;
                 let loaded = LoadedTrack {
                     url,
@@ -629,42 +1246,109 @@ impl Coordinator {
                 };
                 self.current_load = Some(loaded.clone());
                 self.shared.lock_dsp().normalizer.reset();
-                self.start_primary_decode(loaded, start_at_sec.max(0.0), autoplay);
+                self.start_primary_decode(loaded, start_at_sec.max(0.0), autoplay, load_gen);
             }
             AudioCommand::Play => {
                 self.flush_playback_notifications();
                 if self.current_load.is_some() {
                     self.shared.playing.store(true, Ordering::Release);
-                    let _ = self.event_tx.send(AudioEvent::Playing);
+                    if self.shared.headless {
+                        self.playing_confirmed_deck_id = self.current_primary_deck_id;
+                        self.awaiting_playing_confirm = false;
+                        let _ = self.event_tx.send(AudioEvent::Playing);
+                    } else if let Some(deck_id) = self.current_primary_deck_id {
+                        if self.shared.rendered_deck_id.load(Ordering::Acquire) == deck_id
+                            && self.playing_confirmed_deck_id == Some(deck_id)
+                        {
+                            let _ = self.event_tx.send(AudioEvent::Playing);
+                        } else {
+                            self.awaiting_playing_confirm = true;
+                        }
+                    }
                 }
             }
             AudioCommand::Pause => {
                 self.flush_playback_notifications();
                 self.shared.playing.store(false, Ordering::Release);
+                self.shared.rendered_deck_id.store(0, Ordering::Release);
+                self.playing_confirmed_deck_id = None;
+                self.awaiting_playing_confirm = false;
                 let _ = self.event_tx.send(AudioEvent::Paused);
             }
             AudioCommand::Stop => {
                 self.generation.fetch_add(1, Ordering::SeqCst);
+                self.cancel_all_watches();
                 self.current_load = None;
                 self.prepared_load = None;
+                self.current_primary_deck_id = None;
+                self.playing_confirmed_deck_id = None;
+                self.awaiting_playing_confirm = false;
                 self.shared.playing.store(false, Ordering::Release);
+                self.shared.rendered_deck_id.store(0, Ordering::Release);
                 self.shared.lock_dsp().cancel_all();
                 let _ = self.event_tx.send(AudioEvent::Stopped);
             }
             AudioCommand::Seek { position_sec } => {
                 self.flush_playback_notifications();
                 if let Some(loaded) = self.current_load.clone() {
-                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    let load_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                     let was_playing = self.shared.playing.load(Ordering::Acquire);
+                    self.cancel_all_watches();
                     self.prepared_load = None;
-                    self.start_primary_decode(loaded, position_sec.max(0.0), was_playing);
+                    self.start_primary_decode(loaded, position_sec.max(0.0), was_playing, load_gen);
                 }
             }
             AudioCommand::SetVolume { volume } => {
-                self.shared.lock_dsp().crossfade.set_volume(volume);
+                let (applied_vol, applied_muted, seq) = {
+                    let mut dsp = self.shared.lock_dsp();
+                    dsp.crossfade.set_volume(volume);
+                    (
+                        dsp.crossfade.volume(),
+                        dsp.crossfade.is_muted(),
+                        dsp.last_gain_seq,
+                    )
+                };
+                let _ = self.event_tx.send(AudioEvent::GainApplied {
+                    volume: applied_vol,
+                    muted: applied_muted,
+                    seq,
+                });
             }
             AudioCommand::SetMuted { muted } => {
-                self.shared.lock_dsp().crossfade.set_muted(muted);
+                let (applied_vol, applied_muted, seq) = {
+                    let mut dsp = self.shared.lock_dsp();
+                    dsp.crossfade.set_muted(muted);
+                    (
+                        dsp.crossfade.volume(),
+                        dsp.crossfade.is_muted(),
+                        dsp.last_gain_seq,
+                    )
+                };
+                let _ = self.event_tx.send(AudioEvent::GainApplied {
+                    volume: applied_vol,
+                    muted: applied_muted,
+                    seq,
+                });
+            }
+            AudioCommand::SetGain { volume, muted, seq } => {
+                let applied = {
+                    let mut dsp = self.shared.lock_dsp();
+                    if seq > 0 && seq < dsp.last_gain_seq {
+                        None
+                    } else {
+                        dsp.last_gain_seq = seq;
+                        dsp.crossfade.set_volume(volume);
+                        dsp.crossfade.set_muted(muted);
+                        Some((dsp.crossfade.volume(), dsp.crossfade.is_muted(), seq))
+                    }
+                };
+                if let Some((applied_vol, applied_muted, applied_seq)) = applied {
+                    let _ = self.event_tx.send(AudioEvent::GainApplied {
+                        volume: applied_vol,
+                        muted: applied_muted,
+                        seq: applied_seq,
+                    });
+                }
             }
             AudioCommand::SetEq { enabled, gains } => {
                 let mut dsp = self.shared.lock_dsp();
@@ -680,6 +1364,8 @@ impl Coordinator {
             }
             AudioCommand::SetOutputDevice { device_id } => {
                 self.flush_playback_notifications();
+                self.cancel_prepared_watch();
+                self.cancel_outgoing_watch();
                 self.prepared_load = None;
                 {
                     let mut dsp = self.shared.lock_dsp();
@@ -687,7 +1373,36 @@ impl Coordinator {
                     dsp.cancel_outgoing();
                     dsp.crossfade.cancel_fade();
                 }
-                let _ = self.device_tx.send(OutputThreadCmd::SetDevice(device_id));
+                match (&self.device_tx, reply) {
+                    (Some(tx), Some(reply_tx)) => {
+                        if tx
+                            .send(OutputThreadCmd::SetDevice {
+                                device_id,
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            tracing::warn!("output thread stopped before handling SetDevice");
+                        }
+                    }
+                    (Some(tx), None) => {
+                        let (discard_tx, _) = oneshot::channel();
+                        let _ = tx.send(OutputThreadCmd::SetDevice {
+                            device_id,
+                            reply: discard_tx,
+                        });
+                    }
+                    (None, Some(reply_tx)) => {
+                        let normalized = device_id.filter(|id| !id.is_empty());
+                        self.shared.lock_output_status().requested_device_id = normalized;
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    (None, None) => {
+                        let normalized = device_id.filter(|id| !id.is_empty());
+                        self.shared.lock_output_status().requested_device_id = normalized;
+                    }
+                }
+                return;
             }
             AudioCommand::Prefetch {
                 url,
@@ -696,22 +1411,36 @@ impl Coordinator {
                 transition_id,
             } => {
                 self.flush_playback_notifications();
+                self.cancel_prepared_watch();
                 self.prepared_load = None;
                 self.shared.lock_dsp().cancel_prepared();
                 if !url.is_empty() {
-                    self.start_prepared_decode(url, protocol, meta, transition_id);
+                    let load_gen = self.generation.load(Ordering::SeqCst);
+                    self.start_prepared_decode(url, protocol, meta, transition_id, load_gen);
                 }
             }
             AudioCommand::UpdateMetadata(_) => {
                 // Desktop OS media integration updates are handled by the shell layer.
             }
         }
+
+        if let Some(reply_tx) = reply {
+            let _ = reply_tx.send(Ok(()));
+        }
     }
 
-    fn start_primary_decode(&mut self, loaded: LoadedTrack, start_at_sec: f64, autoplay: bool) {
+    fn start_primary_decode(
+        &mut self,
+        loaded: LoadedTrack,
+        start_at_sec: f64,
+        autoplay: bool,
+        load_generation: u64,
+    ) {
         self.shared.playing.store(false, Ordering::Release);
+        self.shared.rendered_deck_id.store(0, Ordering::Release);
         let deck_id = self.next_deck_id.fetch_add(1, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel_signal, cancel_tx) = CancelSignal::new();
+        let deck_cancel = Arc::clone(&cancel_signal.flag);
         let deck_meta = DeckMeta {
             track_id: loaded.meta.id,
             duration_ms: loaded.meta.duration_ms,
@@ -725,21 +1454,38 @@ impl Coordinator {
             dsp.primary = Some(DeckBuffer::new(
                 deck_id,
                 deck_meta,
-                Arc::clone(&cancel),
+                deck_cancel,
                 start_at_sec,
                 rate,
             ));
         }
 
+        self.current_primary_deck_id = Some(deck_id);
+        self.primary_cancel = Some(cancel_tx);
+        self.playing_confirmed_deck_id = None;
+
         let _ = self.event_tx.send(AudioEvent::Loading);
         if autoplay {
             self.shared.playing.store(true, Ordering::Release);
-            let _ = self.event_tx.send(AudioEvent::Playing);
+            if self.shared.headless {
+                self.playing_confirmed_deck_id = Some(deck_id);
+                self.awaiting_playing_confirm = false;
+                let _ = self.event_tx.send(AudioEvent::Playing);
+            } else {
+                self.awaiting_playing_confirm = true;
+            }
         } else {
+            self.awaiting_playing_confirm = false;
             let _ = self.event_tx.send(AudioEvent::Paused);
         }
 
-        self.spawn_deck_decode(loaded, start_at_sec, deck_id, cancel);
+        self.spawn_deck_decode(
+            loaded,
+            start_at_sec,
+            deck_id,
+            load_generation,
+            cancel_signal,
+        );
     }
 
     fn start_prepared_decode(
@@ -748,6 +1494,7 @@ impl Coordinator {
         protocol: StreamProtocol,
         meta: Option<AudioTrackMeta>,
         transition_id: Option<u64>,
+        load_generation: u64,
     ) {
         let resolved_meta = meta.unwrap_or(AudioTrackMeta {
             id: 0,
@@ -762,7 +1509,8 @@ impl Coordinator {
             meta: resolved_meta.clone(),
         };
         let deck_id = self.next_deck_id.fetch_add(1, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel_signal, cancel_tx) = CancelSignal::new();
+        let deck_cancel = Arc::clone(&cancel_signal.flag);
         let deck_meta = DeckMeta {
             track_id: resolved_meta.id,
             duration_ms: resolved_meta.duration_ms,
@@ -772,20 +1520,15 @@ impl Coordinator {
         {
             let mut dsp = self.shared.lock_dsp();
             let rate = dsp.output_rate;
-            dsp.prepared = Some(DeckBuffer::new(
-                deck_id,
-                deck_meta,
-                Arc::clone(&cancel),
-                0.0,
-                rate,
-            ));
+            dsp.prepared = Some(DeckBuffer::new(deck_id, deck_meta, deck_cancel, 0.0, rate));
         }
 
+        self.prepared_cancel = Some(cancel_tx);
         self.prepared_load = Some(PreparedTrack {
             loaded: loaded.clone(),
             deck_id,
         });
-        self.spawn_deck_decode(loaded, 0.0, deck_id, cancel);
+        self.spawn_deck_decode(loaded, 0.0, deck_id, load_generation, cancel_signal);
     }
 
     fn spawn_deck_decode(
@@ -793,14 +1536,19 @@ impl Coordinator {
         loaded: LoadedTrack,
         start_at_sec: f64,
         deck_id: u64,
-        cancel: Arc<AtomicBool>,
+        load_generation: u64,
+        cancel: CancelSignal,
     ) {
         let http = self.http.clone();
         let target = DecodeTarget {
+            load_generation,
             deck_id,
             cancel,
             shared: Arc::clone(&self.shared),
             event_tx: self.event_tx.clone(),
+            decode_err_tx: self.decode_err_tx.clone(),
+            stream_semaphore: Arc::clone(&self.stream_semaphore),
+            allow_test_loopback: self.allow_test_loopback,
         };
 
         tokio::spawn(async move {
@@ -811,7 +1559,7 @@ impl Coordinator {
                 }
             };
 
-            if target.cancel.load(Ordering::Acquire) {
+            if target.cancel.is_cancelled() {
                 return;
             }
             match result {
@@ -824,22 +1572,31 @@ impl Coordinator {
                     }
                 }
                 Err((code, message)) => {
-                    let was_primary = {
+                    {
                         let mut dsp = target.shared.lock_dsp();
-                        let is_primary = dsp.is_primary(target.deck_id);
                         if let Some(deck) = dsp.find_deck_mut(target.deck_id) {
                             deck.decode_failed = true;
                             deck.decode_finished = true;
                         }
-                        is_primary
-                    };
-                    if was_primary {
-                        target.shared.playing.store(false, Ordering::Release);
-                        let _ = target.event_tx.send(AudioEvent::Error { code, message });
                     }
+                    let _ = target
+                        .decode_err_tx
+                        .send(DecodeErrorNotice {
+                            load_generation: target.load_generation,
+                            deck_id: target.deck_id,
+                            code,
+                            message,
+                        })
+                        .await;
                 }
             }
         });
+    }
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        self.shutdown_cleanup();
     }
 }
 
@@ -992,10 +1749,93 @@ fn validate_local_audio_path(raw_url: &str) -> Result<PathBuf, (ErrorCode, Strin
     validate_local_path_components(&path)
 }
 
-async fn read_bounded_bytes(
+#[cfg(not(test))]
+fn validate_stream_url(url: &str, _allow_test_loopback: bool) -> Result<Url, String> {
+    validate_remote_audio_url(url)
+}
+
+#[cfg(test)]
+fn validate_stream_url(url: &str, allow_test_loopback: bool) -> Result<Url, String> {
+    if allow_test_loopback {
+        if let Ok(parsed) = Url::parse(url) {
+            if parsed.scheme() == "http"
+                && matches!(parsed.host(), Some(Host::Ipv4(v4)) if v4.is_loopback())
+            {
+                return Ok(parsed);
+            }
+        }
+    }
+    validate_remote_audio_url(url)
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>, cancel: &CancelSignal) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn acquire_stream_permit<'a>(
+    semaphore: &'a Semaphore,
+    cancel: &CancelSignal,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut cancel_rx = cancel.subscribe();
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx, cancel) => None,
+        permit = semaphore.acquire() => permit.ok(),
+    }
+}
+
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort_now(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+
+    async fn finish(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let handle = self.handle.as_mut()?;
+        let res = handle.await;
+        self.handle = None;
+        Some(res)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
+async fn read_bounded_bytes_cancellable(
     mut res: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, (ErrorCode, String)> {
+    cancel: &CancelSignal,
+) -> Result<Option<Vec<u8>>, (ErrorCode, String)> {
+    if cancel.flag.load(Ordering::Relaxed) || cancel.is_cancelled() {
+        return Ok(None);
+    }
     if let Some(len) = res.content_length() {
         if len > max_bytes as u64 {
             return Err((
@@ -1011,11 +1851,25 @@ async fn read_bounded_bytes(
         .min(max_bytes)
         .min(1024 * 1024);
     let mut out = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = res
-        .chunk()
-        .await
-        .map_err(|err| (ErrorCode::Offline, format!("stream read failed: {err}")))?
-    {
+    let mut cancel_rx = cancel.subscribe();
+
+    loop {
+        if cancel.flag.load(Ordering::Relaxed) || cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let chunk_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx, cancel) => return Ok(None),
+            chunk = res.chunk() => chunk,
+        };
+        let Some(chunk) =
+            chunk_res.map_err(|err| (ErrorCode::Offline, format!("stream read failed: {err}")))?
+        else {
+            break;
+        };
+        if cancel.flag.load(Ordering::Relaxed) || cancel.is_cancelled() {
+            return Ok(None);
+        }
         let next_len = out.len().checked_add(chunk.len());
         match next_len {
             Some(total) if total <= max_bytes => out.extend_from_slice(&chunk),
@@ -1027,23 +1881,19 @@ async fn read_bounded_bytes(
             }
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 async fn fetch_and_parse_hls(
     http: &reqwest::Client,
     url: &str,
-) -> Result<HlsPlaylist, (ErrorCode, String)> {
-    let validated = validate_remote_audio_url(url)
+    target: &DecodeTarget,
+) -> Result<Option<HlsPlaylist>, (ErrorCode, String)> {
+    let Some(bytes) = fetch_bytes_cancellable(http, url, MAX_PLAYLIST_BYTES, target).await? else {
+        return Ok(None);
+    };
+    let validated = validate_stream_url(url, target.allow_test_loopback)
         .map_err(|msg| (ErrorCode::Unavailable, format!("blocked HLS URL: {msg}")))?;
-    let res = http
-        .get(validated.clone())
-        .send()
-        .await
-        .map_err(|err| (ErrorCode::Offline, format!("HLS fetch failed: {err}")))?
-        .error_for_status()
-        .map_err(|err| (ErrorCode::Unavailable, format!("HLS HTTP error: {err}")))?;
-    let bytes = read_bounded_bytes(res, MAX_PLAYLIST_BYTES).await?;
     let text = String::from_utf8(bytes).map_err(|err| {
         (
             ErrorCode::ApiChanged,
@@ -1055,24 +1905,37 @@ async fn fetch_and_parse_hls(
         .map_err(|err| (ErrorCode::ApiChanged, err.to_string()))?;
     validate_playlist_urls(&playlist)
         .map_err(|msg| (ErrorCode::Unavailable, format!("blocked HLS URI: {msg}")))?;
-    Ok(playlist)
+    Ok(Some(playlist))
 }
 
-async fn fetch_bytes(
+async fn fetch_bytes_cancellable(
     http: &reqwest::Client,
     url: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, (ErrorCode, String)> {
-    let validated = validate_remote_audio_url(url)
+    target: &DecodeTarget,
+) -> Result<Option<Vec<u8>>, (ErrorCode, String)> {
+    if target.cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let Some(_permit) = acquire_stream_permit(&target.stream_semaphore, &target.cancel).await
+    else {
+        return Ok(None);
+    };
+    let validated = validate_stream_url(url, target.allow_test_loopback)
         .map_err(|msg| (ErrorCode::Unavailable, format!("blocked stream URL: {msg}")))?;
-    let res = http
-        .get(validated)
-        .send()
-        .await
-        .map_err(|err| (ErrorCode::Offline, format!("stream fetch failed: {err}")))?
+
+    let mut cancel_rx = target.cancel.subscribe();
+    let res = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx, &target.cancel) => return Ok(None),
+        res = http.get(validated).send() => {
+            res.map_err(|err| (ErrorCode::Offline, format!("stream fetch failed: {err}")))?
+        }
+    };
+    let res = res
         .error_for_status()
         .map_err(|err| (ErrorCode::Unavailable, format!("stream HTTP error: {err}")))?;
-    read_bounded_bytes(res, max_bytes).await
+    read_bounded_bytes_cancellable(res, max_bytes, &target.cancel).await
 }
 
 async fn stream_hls(
@@ -1081,10 +1944,9 @@ async fn stream_hls(
     start_at_sec: f64,
     target: &DecodeTarget,
 ) -> Result<(), (ErrorCode, String)> {
-    let playlist = fetch_and_parse_hls(&http, &loaded.url).await?;
-    if target.cancel.load(Ordering::Acquire) {
+    let Some(playlist) = fetch_and_parse_hls(&http, &loaded.url, target).await? else {
         return Ok(());
-    }
+    };
 
     let media = match playlist {
         HlsPlaylist::Media(media) => media,
@@ -1095,18 +1957,19 @@ async fn stream_hls(
                     "HLS master playlist has no variants".into(),
                 )
             })?;
-            match fetch_and_parse_hls(&http, &best.uri).await? {
-                HlsPlaylist::Media(media) => media,
-                HlsPlaylist::Master(_) => {
+            match fetch_and_parse_hls(&http, &best.uri, target).await? {
+                Some(HlsPlaylist::Media(media)) => media,
+                Some(HlsPlaylist::Master(_)) => {
                     return Err((
                         ErrorCode::ApiChanged,
                         "nested HLS master playlist is not supported".into(),
                     ));
                 }
+                None => return Ok(()),
             }
         }
     };
-    if target.cancel.load(Ordering::Acquire) {
+    if target.cancel.is_cancelled() {
         return Ok(());
     }
 
@@ -1136,35 +1999,58 @@ async fn stream_hls(
     }
 
     let init_bytes = match &media.init_segment {
-        Some(init) => fetch_bytes(&http, &init.uri, MAX_SEGMENT_BYTES).await?,
+        Some(init) => {
+            match fetch_bytes_cancellable(&http, &init.uri, MAX_SEGMENT_BYTES, target).await? {
+                Some(bytes) => bytes,
+                None => return Ok(()),
+            }
+        }
         None => Vec::new(),
     };
-    if target.cancel.load(Ordering::Acquire) {
+    if target.cancel.is_cancelled() {
         return Ok(());
     }
 
+    type SegmentFetchOutcome = Result<Option<Vec<u8>>, (ErrorCode, String)>;
     let (start_index, segment_offset_sec) = find_start_segment(&media.segments, start_at_sec);
-    let mut prefetched_next: Option<Result<Vec<u8>, (ErrorCode, String)>> = None;
+    let mut prefetched_next: Option<SegmentFetchOutcome> = None;
 
     for idx in start_index..media.segments.len() {
-        if target.cancel.load(Ordering::Acquire) {
+        if target.cancel.is_cancelled() {
             return Ok(());
         }
 
         let segment_bytes = match prefetched_next.take() {
-            Some(result) => result?,
-            None => fetch_bytes(&http, &media.segments[idx].uri, MAX_SEGMENT_BYTES).await?,
+            Some(result) => match result? {
+                Some(bytes) => bytes,
+                None => return Ok(()),
+            },
+            None => {
+                match fetch_bytes_cancellable(
+                    &http,
+                    &media.segments[idx].uri,
+                    MAX_SEGMENT_BYTES,
+                    target,
+                )
+                .await?
+                {
+                    Some(bytes) => bytes,
+                    None => return Ok(()),
+                }
+            }
         };
-        if target.cancel.load(Ordering::Acquire) {
+        if target.cancel.is_cancelled() {
             return Ok(());
         }
 
-        let next_task = if idx + 1 < media.segments.len() {
+        let mut next_task = if idx + 1 < media.segments.len() {
             let next_http = http.clone();
             let next_uri = media.segments[idx + 1].uri.clone();
-            Some(tokio::spawn(async move {
-                fetch_bytes(&next_http, &next_uri, MAX_SEGMENT_BYTES).await
-            }))
+            let next_target = target.clone();
+            Some(AbortOnDrop::new(tokio::spawn(async move {
+                fetch_bytes_cancellable(&next_http, &next_uri, MAX_SEGMENT_BYTES, &next_target)
+                    .await
+            })))
         } else {
             None
         };
@@ -1200,15 +2086,19 @@ async fn stream_hls(
         .await
         .map_err(|err| (ErrorCode::Unknown, format!("decode task failed: {err}")))?;
 
-        decode_result?;
+        if let Err(err) = decode_result {
+            if let Some(task) = next_task.as_mut() {
+                task.abort_now();
+            }
+            return Err(err);
+        }
 
-        if let Some(handle) = next_task {
-            if !target.cancel.load(Ordering::Acquire) {
-                prefetched_next = handle.await.ok();
-            } else {
-                handle.abort();
+        if let Some(task) = next_task.as_mut() {
+            if target.cancel.flag.load(Ordering::Relaxed) || target.cancel.is_cancelled() {
+                task.abort_now();
                 return Ok(());
             }
+            prefetched_next = task.finish().await.and_then(|res| res.ok());
         }
     }
 
@@ -1245,12 +2135,17 @@ async fn stream_progressive(
         })?;
         Box::new(file)
     } else {
-        let bytes = fetch_bytes(&http, &loaded.url, MAX_PROGRESSIVE_BYTES).await?;
-        if target.cancel.load(Ordering::Acquire) {
+        let Some(bytes) =
+            fetch_bytes_cancellable(&http, &loaded.url, MAX_PROGRESSIVE_BYTES, target).await?
+        else {
             return Ok(());
-        }
+        };
         Box::new(Cursor::new(bytes))
     };
+
+    if target.cancel.is_cancelled() {
+        return Ok(());
+    }
 
     let decode_target = target.clone();
     tokio::task::spawn_blocking(move || {
@@ -1389,7 +2284,7 @@ fn decode_source(
     let mut resample_pos = 0.0_f64;
 
     loop {
-        if target.cancel.load(Ordering::Acquire) {
+        if target.cancel.is_cancelled() {
             return Ok(());
         }
 
@@ -1453,7 +2348,8 @@ fn decode_source(
         buf.copy_interleaved_ref(decoded);
 
         let src_rate = f64::from(spec.rate.max(8_000));
-        let dst_rate = target.shared.output_rate.load(Ordering::Relaxed).max(8_000) as f64;
+        let dst_rate_u32 = target.shared.output_rate.load(Ordering::Relaxed).max(8_000) as u32;
+        let dst_rate = f64::from(dst_rate_u32);
         let samples = buf.samples();
 
         let mut converted =
@@ -1473,7 +2369,7 @@ fn decode_source(
         resample_pos -= max_frame;
 
         // Apply backpressure when more than ~2 seconds of stereo audio is queued.
-        while !target.cancel.load(Ordering::Acquire) {
+        while !target.cancel.is_cancelled() {
             let ring_len = {
                 let mut dsp = target.shared.lock_dsp();
                 let Some(deck) = dsp.find_deck_mut(target.deck_id) else {
@@ -1486,16 +2382,21 @@ fn decode_source(
             }
             thread::sleep(Duration::from_millis(5));
         }
-        if target.cancel.load(Ordering::Acquire) {
+        if target.cancel.is_cancelled() {
             return Ok(());
         }
 
-        let pushed_frames = (converted.len() / 2) as u64;
         let mut dsp = target.shared.lock_dsp();
         let Some(deck) = dsp.find_deck_mut(target.deck_id) else {
             return Ok(());
         };
-        deck.ring.extend(converted);
+        let final_samples = if deck.output_rate != dst_rate_u32 {
+            resample_stereo_interleaved(&converted, dst_rate_u32, deck.output_rate)
+        } else {
+            converted
+        };
+        let pushed_frames = (final_samples.len() / 2) as u64;
+        deck.ring.extend(final_samples);
         deck.decoded_frames = deck.decoded_frames.saturating_add(pushed_frames);
     }
 
@@ -1513,88 +2414,399 @@ fn read_stereo_frame(samples: &[f32], frame_idx: usize, channels: usize) -> (f32
     (left, right)
 }
 
-fn run_output_thread(
-    shared: Arc<SharedAudioState>,
-    device_rx: std_mpsc::Receiver<OutputThreadCmd>,
-) {
-    let mut active_stream = match open_output_stream(Arc::clone(&shared), None) {
-        Ok(stream) => Some(stream),
-        Err(err) => {
-            tracing::warn!(%err, "failed to open default audio output device");
-            None
-        }
-    };
-
-    while let Ok(cmd) = device_rx.recv() {
-        match cmd {
-            OutputThreadCmd::SetDevice(device_id) => {
-                // Drop old stream before opening the new device to avoid exclusive-mode conflicts.
-                active_stream = None;
-                match open_output_stream(Arc::clone(&shared), device_id.as_deref()) {
-                    Ok(stream) => active_stream = Some(stream),
-                    Err(err) => {
-                        tracing::warn!(?device_id, %err, "failed to switch audio output device");
-                    }
-                }
-            }
-            OutputThreadCmd::Shutdown => break,
-        }
-    }
-
-    drop(active_stream);
+struct OutputThreadState {
+    active_stream: Option<OpenedOutputStream>,
+    active_stream_err: Arc<AtomicU8>,
+    requested_id: Option<String>,
+    active_id: Option<String>,
+    active_name: Option<String>,
 }
 
-fn select_output_device(device_id: Option<&str>) -> Result<Device, CoreError> {
-    let host = cpal::default_host();
-    if let Some(target_id) = device_id.filter(|id| !id.is_empty()) {
-        if let Ok(devices) = host.output_devices() {
-            for device in devices {
-                if device.name().ok().as_deref() == Some(target_id) {
-                    return Ok(device);
-                }
-            }
-        }
+impl OutputThreadState {
+    fn sync_telemetry(&self, shared: &SharedAudioState, output_error: Option<String>) {
+        shared
+            .available
+            .store(self.active_stream.is_some(), Ordering::Release);
+        let mut status = shared.lock_output_status();
+        status.requested_device_id = self.requested_id.clone();
+        status.active_device_id = self.active_id.clone();
+        status.active_device_name = self.active_name.clone();
+        status.output_error = output_error;
     }
-    host.default_output_device()
-        .ok_or_else(|| CoreError::Unavailable("no audio output device available".into()))
 }
 
-fn open_output_stream(
-    shared: Arc<SharedAudioState>,
+fn make_stream_error_callback(err_flag: &Arc<AtomicU8>) -> StreamErrorCallback {
+    let flag = Arc::clone(err_flag);
+    Box::new(move |err: cpal::StreamError| {
+        let code = match err {
+            cpal::StreamError::DeviceNotAvailable => STREAM_ERR_DEVICE_NOT_AVAILABLE,
+            cpal::StreamError::BackendSpecific { .. } => STREAM_ERR_BACKEND_SPECIFIC,
+        };
+        flag.store(code, Ordering::Release);
+    })
+}
+
+fn try_open_and_play(
+    host: &Arc<dyn OutputHost>,
     device_id: Option<&str>,
-) -> Result<Stream, CoreError> {
-    let device = select_output_device(device_id)?;
-    let supported = device
-        .default_output_config()
-        .map_err(|err| CoreError::Unavailable(format!("no default output config: {err}")))?;
-    let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
-    let sample_rate = config.sample_rate.0.max(8_000);
-    let channels = usize::from(config.channels.max(1));
+    shared: &Arc<SharedAudioState>,
+) -> Result<(OpenedOutputStream, Arc<AtomicU8>), CoreError> {
+    let err_flag = Arc::new(AtomicU8::new(STREAM_ERR_NONE));
+    let opened = host.open_stream(
+        device_id,
+        Arc::clone(shared),
+        make_stream_error_callback(&err_flag),
+    )?;
+    shared.set_output_rate(opened.sample_rate);
+    opened.stream.play()?;
+    Ok((opened, err_flag))
+}
 
-    shared
-        .output_rate
-        .store(u64::from(sample_rate), Ordering::Relaxed);
-    shared.lock_dsp().set_output_rate(sample_rate);
+fn handle_set_device(
+    host: &Arc<dyn OutputHost>,
+    shared: &Arc<SharedAudioState>,
+    event_tx: &broadcast::Sender<AudioEvent>,
+    state: &mut OutputThreadState,
+    requested_id: Option<String>,
+) -> Result<(), CoreError> {
+    let normalized = requested_id.filter(|id| !id.is_empty());
 
-    let err_fn = |err| tracing::warn!(%err, "cpal output stream error");
+    let target_matches_active = match (&normalized, &state.active_id) {
+        (Some(req), Some(act)) => req == act,
+        (None, Some(act)) => host.default_device_info().is_some_and(|def| def.id == *act),
+        _ => false,
+    };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, channels, shared, err_fn)?,
-        SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, channels, shared, err_fn)?,
-        SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, channels, shared, err_fn)?,
-        SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, channels, shared, err_fn)?,
-        other => {
-            return Err(CoreError::Unavailable(format!(
-                "unsupported output sample format: {other:?}"
-            )));
+    if state.active_stream.is_some()
+        && target_matches_active
+        && state.active_stream_err.load(Ordering::Acquire) == STREAM_ERR_NONE
+    {
+        state.requested_id = normalized;
+        state.sync_telemetry(shared, None);
+        let _ = event_tx.send(AudioEvent::OutputChanged {
+            requested_id: state.requested_id.clone(),
+            active_id: state.active_id.clone(),
+            active_name: state.active_name.clone(),
+            fallback_to_default: false,
+            reason: None,
+        });
+        return Ok(());
+    }
+
+    // Validate and build the new stream before closing the previous working stream.
+    let new_err_flag = Arc::new(AtomicU8::new(STREAM_ERR_NONE));
+    let opened = match host.open_stream(
+        normalized.as_deref(),
+        Arc::clone(shared),
+        make_stream_error_callback(&new_err_flag),
+    ) {
+        Ok(opened) => opened,
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(device_id = ?normalized, %msg, "failed to open requested audio output device");
+            state.sync_telemetry(shared, Some(msg.clone()));
+            let _ = event_tx.send(AudioEvent::OutputChanged {
+                requested_id: state.requested_id.clone(),
+                active_id: state.active_id.clone(),
+                active_name: state.active_name.clone(),
+                fallback_to_default: false,
+                reason: Some(format!("switch_failed: {msg}")),
+            });
+            let _ = event_tx.send(AudioEvent::Error {
+                code: ErrorCode::AudioDevice,
+                message: msg.clone(),
+            });
+            return Err(CoreError::AudioDevice(msg));
         }
     };
 
-    stream
-        .play()
-        .map_err(|err| CoreError::Unavailable(format!("failed to start audio stream: {err}")))?;
-    Ok(stream)
+    let prev_active_id = state.active_id.clone();
+    state.active_stream = None;
+    shared.set_output_rate(opened.sample_rate);
+
+    if let Err(play_err) = opened.stream.play() {
+        let msg = play_err.to_string();
+        tracing::warn!(device_id = ?normalized, %msg, "failed to start new audio output stream");
+        if let Some(prev_id) = prev_active_id.as_deref() {
+            if let Ok((restored, restored_err)) = try_open_and_play(host, Some(prev_id), shared) {
+                state.active_id = Some(restored.info.id.clone());
+                state.active_name = Some(restored.info.name.clone());
+                state.active_stream = Some(restored);
+                state.active_stream_err = restored_err;
+            } else {
+                state.active_id = None;
+                state.active_name = None;
+            }
+        } else {
+            state.active_id = None;
+            state.active_name = None;
+        }
+        state.sync_telemetry(shared, Some(msg.clone()));
+        let _ = event_tx.send(AudioEvent::OutputChanged {
+            requested_id: state.requested_id.clone(),
+            active_id: state.active_id.clone(),
+            active_name: state.active_name.clone(),
+            fallback_to_default: false,
+            reason: Some(format!("switch_failed: {msg}")),
+        });
+        let _ = event_tx.send(AudioEvent::Error {
+            code: ErrorCode::AudioDevice,
+            message: msg.clone(),
+        });
+        return Err(CoreError::AudioDevice(msg));
+    }
+
+    state.requested_id = normalized;
+    state.active_id = Some(opened.info.id.clone());
+    state.active_name = Some(opened.info.name.clone());
+    state.active_stream = Some(opened);
+    state.active_stream_err = new_err_flag;
+    state.sync_telemetry(shared, None);
+
+    let _ = event_tx.send(AudioEvent::OutputChanged {
+        requested_id: state.requested_id.clone(),
+        active_id: state.active_id.clone(),
+        active_name: state.active_name.clone(),
+        fallback_to_default: false,
+        reason: None,
+    });
+    Ok(())
+}
+
+/// Performs a single bounded recovery cycle outside the audio callback; returns `false` on shutdown.
+fn recover_output_stream(
+    host: &Arc<dyn OutputHost>,
+    shared: &Arc<SharedAudioState>,
+    event_tx: &broadcast::Sender<AudioEvent>,
+    device_rx: &std_mpsc::Receiver<OutputThreadCmd>,
+    config: &OutputThreadConfig,
+    state: &mut OutputThreadState,
+    err_code: u8,
+) -> bool {
+    let err_label = match err_code {
+        STREAM_ERR_DEVICE_NOT_AVAILABLE => "device not available",
+        _ => "audio stream error",
+    };
+    tracing::warn!(
+        reason = err_label,
+        requested_id = ?state.requested_id,
+        "output stream error signaled; starting bounded recovery"
+    );
+
+    // Drop the broken stream before attempting recovery.
+    state.active_stream = None;
+    let mut last_err: Option<CoreError> = None;
+
+    for delay in config.retry_delays {
+        match device_rx.recv_timeout(delay) {
+            Ok(OutputThreadCmd::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                return false;
+            }
+            Ok(OutputThreadCmd::SetDevice { device_id, reply }) => {
+                state
+                    .active_stream_err
+                    .store(STREAM_ERR_NONE, Ordering::Release);
+                let res = handle_set_device(host, shared, event_tx, state, device_id);
+                let _ = reply.send(res);
+                return true;
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        // Coalesce any duplicate errors signaled while tearing down.
+        state
+            .active_stream_err
+            .store(STREAM_ERR_NONE, Ordering::Release);
+
+        match try_open_and_play(host, state.requested_id.as_deref(), shared) {
+            Ok((opened, new_err_flag)) => {
+                state.active_id = Some(opened.info.id.clone());
+                state.active_name = Some(opened.info.name.clone());
+                state.active_stream = Some(opened);
+                state.active_stream_err = new_err_flag;
+                state.sync_telemetry(shared, None);
+                let _ = event_tx.send(AudioEvent::OutputChanged {
+                    requested_id: state.requested_id.clone(),
+                    active_id: state.active_id.clone(),
+                    active_name: state.active_name.clone(),
+                    fallback_to_default: false,
+                    reason: Some("stream_recovered".into()),
+                });
+                return true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| format!("audio output lost ({err_label})"));
+    let lost_id = state
+        .requested_id
+        .clone()
+        .or_else(|| state.active_id.clone());
+    let lost_name = state.active_name.clone();
+
+    state.active_stream = None;
+    state.active_id = None;
+    state.active_name = None;
+    state.sync_telemetry(shared, Some(msg.clone()));
+
+    // Never silently fall back to speakers when a fixed device is lost.
+    shared.playing.store(false, Ordering::Release);
+    shared.rendered_deck_id.store(0, Ordering::Release);
+    let _ = event_tx.send(AudioEvent::Paused);
+    let _ = event_tx.send(AudioEvent::DeviceLost {
+        device_id: lost_id,
+        device_name: lost_name,
+        message: msg.clone(),
+    });
+    let _ = event_tx.send(AudioEvent::Error {
+        code: ErrorCode::AudioDevice,
+        message: msg,
+    });
+    true
+}
+
+fn check_system_default_change(
+    host: &Arc<dyn OutputHost>,
+    shared: &Arc<SharedAudioState>,
+    event_tx: &broadcast::Sender<AudioEvent>,
+    state: &mut OutputThreadState,
+) {
+    if state.requested_id.is_some() {
+        return;
+    }
+
+    let current_default = host.default_device_info();
+    let changed = match (&state.active_stream, &state.active_id, &current_default) {
+        (Some(_), Some(active), Some(def)) => def.id != *active,
+        (None, _, Some(_)) => true,
+        _ => false,
+    };
+    if !changed {
+        return;
+    }
+
+    let new_err_flag = Arc::new(AtomicU8::new(STREAM_ERR_NONE));
+    let opened = match host.open_stream(
+        None,
+        Arc::clone(shared),
+        make_stream_error_callback(&new_err_flag),
+    ) {
+        Ok(opened) => opened,
+        Err(err) => {
+            tracing::warn!(%err, "failed to open updated system default audio device");
+            return;
+        }
+    };
+
+    let prev_active_id = state.active_id.clone();
+    state.active_stream = None;
+    shared.set_output_rate(opened.sample_rate);
+
+    if let Err(play_err) = opened.stream.play() {
+        let msg = play_err.to_string();
+        tracing::warn!(%msg, "failed to start updated system default audio stream");
+        if let Some(prev_id) = prev_active_id.as_deref() {
+            if let Ok((restored, restored_err)) = try_open_and_play(host, Some(prev_id), shared) {
+                state.active_id = Some(restored.info.id.clone());
+                state.active_name = Some(restored.info.name.clone());
+                state.active_stream = Some(restored);
+                state.active_stream_err = restored_err;
+                state.sync_telemetry(shared, None);
+                return;
+            }
+        }
+        state.active_id = None;
+        state.active_name = None;
+        state.sync_telemetry(shared, Some(msg));
+        return;
+    }
+
+    state.active_id = Some(opened.info.id.clone());
+    state.active_name = Some(opened.info.name.clone());
+    state.active_stream = Some(opened);
+    state.active_stream_err = new_err_flag;
+    state.sync_telemetry(shared, None);
+
+    let _ = event_tx.send(AudioEvent::OutputChanged {
+        requested_id: None,
+        active_id: state.active_id.clone(),
+        active_name: state.active_name.clone(),
+        fallback_to_default: false,
+        reason: Some("system_default_changed".into()),
+    });
+}
+
+fn run_output_thread(
+    host: Arc<dyn OutputHost>,
+    shared: Arc<SharedAudioState>,
+    event_tx: broadcast::Sender<AudioEvent>,
+    device_rx: std_mpsc::Receiver<OutputThreadCmd>,
+    config: OutputThreadConfig,
+) {
+    let mut state = OutputThreadState {
+        active_stream: None,
+        active_stream_err: Arc::new(AtomicU8::new(STREAM_ERR_NONE)),
+        requested_id: None,
+        active_id: None,
+        active_name: None,
+    };
+
+    match try_open_and_play(&host, None, &shared) {
+        Ok((opened, err_flag)) => {
+            state.active_id = Some(opened.info.id.clone());
+            state.active_name = Some(opened.info.name.clone());
+            state.active_stream = Some(opened);
+            state.active_stream_err = err_flag;
+            state.sync_telemetry(&shared, None);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(%msg, "failed to open default audio output device");
+            state.sync_telemetry(&shared, Some(msg));
+        }
+    }
+
+    let wait_step = Duration::from_millis(25).min(config.poll_interval);
+    let mut last_default_check = Instant::now();
+
+    loop {
+        match device_rx.recv_timeout(wait_step) {
+            Ok(OutputThreadCmd::SetDevice { device_id, reply }) => {
+                let res = handle_set_device(&host, &shared, &event_tx, &mut state, device_id);
+                let _ = reply.send(res);
+                last_default_check = Instant::now();
+                continue;
+            }
+            Ok(OutputThreadCmd::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let err_code = state
+            .active_stream_err
+            .swap(STREAM_ERR_NONE, Ordering::AcqRel);
+        if err_code != STREAM_ERR_NONE {
+            if !recover_output_stream(
+                &host, &shared, &event_tx, &device_rx, &config, &mut state, err_code,
+            ) {
+                break;
+            }
+            last_default_check = Instant::now();
+        }
+
+        if state.requested_id.is_none() && last_default_check.elapsed() >= config.poll_interval {
+            last_default_check = Instant::now();
+            check_system_default_change(&host, &shared, &event_tx, &mut state);
+        }
+    }
+
+    drop(state.active_stream);
 }
 
 fn build_typed_stream<T>(
@@ -1602,7 +2814,7 @@ fn build_typed_stream<T>(
     config: &StreamConfig,
     channels: usize,
     shared: Arc<SharedAudioState>,
-    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+    err_fn: StreamErrorCallback,
 ) -> Result<Stream, CoreError>
 where
     T: Sample + cpal::SizedSample + FromSample<f32>,
@@ -1614,7 +2826,7 @@ where
             err_fn,
             None,
         )
-        .map_err(|err| CoreError::Unavailable(format!("failed to build output stream: {err}")))
+        .map_err(|err| CoreError::AudioDevice(format!("failed to build output stream: {err}")))
 }
 
 fn promote_prepared_to_primary(dsp: &mut DspState, effective_fade_frames: u64) {
@@ -1730,6 +2942,10 @@ where
     let mut needs_notify = false;
     let output_rate = dsp.output_rate.max(8_000);
     let chan_count = channels.max(1);
+    let total_block_frames = data.len() / chan_count;
+    let mut rendered_count: u64 = 0;
+    let mut block_pre_peak: f32 = 0.0;
+    let mut block_post_peak: f32 = 0.0;
 
     for frame in data.chunks_mut(chan_count) {
         if !shared.playing.load(Ordering::Relaxed) {
@@ -1738,6 +2954,8 @@ where
             }
             continue;
         }
+
+        rendered_count = rendered_count.saturating_add(1);
 
         if dsp.outgoing.is_none()
             && !dsp.crossfade.is_fading()
@@ -1779,9 +2997,11 @@ where
         let mut norm_buf = [left, right];
         dsp.normalizer
             .process_interleaved_stereo(&mut norm_buf, output_rate);
+        block_pre_peak = block_pre_peak.max(norm_buf[0].abs()).max(norm_buf[1].abs());
         let master_gain = volume_gain(dsp.crossfade.volume(), dsp.crossfade.is_muted(), 1.0);
         left = (norm_buf[0] * master_gain).clamp(-1.0, 1.0);
         right = (norm_buf[1] * master_gain).clamp(-1.0, 1.0);
+        block_post_peak = block_post_peak.max(left.abs()).max(right.abs());
         dsp.fft.push_stereo(left, right);
 
         for (ch, slot) in frame.iter_mut().enumerate() {
@@ -1814,6 +3034,27 @@ where
         }
     }
 
+    if rendered_count > 0 {
+        shared
+            .frames_rendered_total
+            .fetch_add(rendered_count, Ordering::Relaxed);
+    }
+    shared.update_peaks(
+        block_pre_peak,
+        block_post_peak,
+        total_block_frames,
+        output_rate,
+    );
+
+    if let Some(primary) = dsp.primary.as_ref() {
+        if primary.rendered_frames > 0
+            && shared.rendered_deck_id.load(Ordering::Relaxed) != primary.id
+        {
+            shared.rendered_deck_id.store(primary.id, Ordering::Release);
+            needs_notify = true;
+        }
+    }
+
     needs_notify
 }
 
@@ -1821,10 +3062,16 @@ fn fill_output_buffer<T>(data: &mut [T], channels: usize, shared: &SharedAudioSt
 where
     T: Sample + FromSample<f32>,
 {
+    shared.callbacks_total.fetch_add(1, Ordering::Relaxed);
+    let chan_count = channels.max(1);
+    let block_frames = data.len() / chan_count;
+    let rate = shared.output_rate.load(Ordering::Relaxed).max(8_000) as u32;
+
     if !shared.playing.load(Ordering::Relaxed) {
         for sample in data.iter_mut() {
             *sample = T::from_sample(0.0);
         }
+        shared.decay_peaks_zero(block_frames, rate);
         return;
     }
 
@@ -1832,6 +3079,7 @@ where
         for sample in data.iter_mut() {
             *sample = T::from_sample(0.0);
         }
+        shared.decay_peaks_zero(block_frames, rate);
         return;
     };
 
@@ -2037,8 +3285,13 @@ mod tests {
         channels: usize,
         shared: &SharedAudioState,
     ) {
+        shared.callbacks_total.fetch_add(1, Ordering::Relaxed);
+        let chan_count = channels.max(1);
+        let block_frames = data.len() / chan_count;
+        let rate = shared.output_rate.load(Ordering::Relaxed).max(8_000) as u32;
         if !shared.playing.load(Ordering::Relaxed) {
             data.fill(0.0);
+            shared.decay_peaks_zero(block_frames, rate);
             return;
         }
         let mut dsp = shared.lock_dsp();
@@ -3134,5 +4387,1101 @@ mod tests {
         }
         let muted_out = render_exact_frames(&shared, &mut rx, &mut events, TEST_CHUNK_FRAMES).await;
         assert!(muted_out.iter().all(|&s| s == 0.0));
+    }
+
+    struct MockStreamEntry {
+        shared: Arc<SharedAudioState>,
+        channels: usize,
+        on_error: Option<StreamErrorCallback>,
+        played: bool,
+    }
+
+    struct MockHostState {
+        devices: Vec<(String, u32)>,
+        default_index: Option<usize>,
+        fail_names: std::collections::HashSet<String>,
+        fail_next_opens: usize,
+        open_attempts: usize,
+        next_stream_seq: u64,
+        streams: HashMap<u64, MockStreamEntry>,
+        current_playing_stream: Option<u64>,
+    }
+
+    struct MockOutputHost {
+        state: Arc<Mutex<MockHostState>>,
+    }
+
+    impl MockOutputHost {
+        fn new(devices: Vec<(&str, u32)>, default_index: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                state: Arc::new(Mutex::new(MockHostState {
+                    devices: devices
+                        .into_iter()
+                        .map(|(n, r)| (n.to_string(), r))
+                        .collect(),
+                    default_index,
+                    fail_names: std::collections::HashSet::new(),
+                    fail_next_opens: 0,
+                    open_attempts: 0,
+                    next_stream_seq: 1,
+                    streams: HashMap::new(),
+                    current_playing_stream: None,
+                })),
+            })
+        }
+
+        fn set_fail_name(&self, name: &str, fail: bool) {
+            let mut st = self.state.lock().unwrap();
+            if fail {
+                st.fail_names.insert(name.to_string());
+            } else {
+                st.fail_names.remove(name);
+            }
+        }
+
+        fn set_fail_next_opens(&self, count: usize) {
+            self.state.lock().unwrap().fail_next_opens = count;
+        }
+
+        fn remove_devices_named(&self, name: &str) {
+            let mut st = self.state.lock().unwrap();
+            let default_name = st
+                .default_index
+                .and_then(|idx| st.devices.get(idx).map(|(n, _)| n.clone()));
+            st.devices.retain(|(n, _)| n != name);
+            st.default_index =
+                default_name.and_then(|dn| st.devices.iter().position(|(n, _)| *n == dn));
+        }
+
+        fn set_default_index(&self, idx: Option<usize>) {
+            self.state.lock().unwrap().default_index = idx;
+        }
+
+        fn open_attempts(&self) -> usize {
+            self.state.lock().unwrap().open_attempts
+        }
+
+        fn pump_frames(&self, frames: usize) -> Vec<f32> {
+            let target = {
+                let st = self.state.lock().unwrap();
+                st.current_playing_stream
+                    .and_then(|seq| st.streams.get(&seq))
+                    .filter(|entry| entry.played)
+                    .map(|entry| (Arc::clone(&entry.shared), entry.channels))
+            };
+            let Some((shared, channels)) = target else {
+                return Vec::new();
+            };
+            let mut buf = vec![0.0_f32; frames * channels];
+            fill_output_buffer(&mut buf, channels, &shared);
+            buf
+        }
+
+        fn trigger_stream_error(&self, err: cpal::StreamError) {
+            let mut cb = {
+                let mut st = self.state.lock().unwrap();
+                st.current_playing_stream
+                    .and_then(|seq| st.streams.get_mut(&seq))
+                    .and_then(|entry| entry.on_error.take())
+            };
+            if let Some(ref mut f) = cb {
+                f(err);
+            }
+            let mut st = self.state.lock().unwrap();
+            if let Some(seq) = st.current_playing_stream {
+                if let Some(entry) = st.streams.get_mut(&seq) {
+                    entry.on_error = cb;
+                }
+            }
+        }
+    }
+
+    struct MockStreamHandle {
+        state: Arc<Mutex<MockHostState>>,
+        stream_seq: u64,
+    }
+
+    impl OutputStreamHandle for MockStreamHandle {
+        fn play(&self) -> Result<(), CoreError> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(entry) = st.streams.get_mut(&self.stream_seq) {
+                entry.played = true;
+                st.current_playing_stream = Some(self.stream_seq);
+                Ok(())
+            } else {
+                Err(CoreError::AudioDevice("mock stream missing".into()))
+            }
+        }
+    }
+
+    impl Drop for MockStreamHandle {
+        fn drop(&mut self) {
+            let mut st = self.state.lock().unwrap();
+            st.streams.remove(&self.stream_seq);
+            if st.current_playing_stream == Some(self.stream_seq) {
+                st.current_playing_stream = None;
+            }
+        }
+    }
+
+    impl OutputHost for MockOutputHost {
+        fn list_devices(&self) -> Result<Vec<AudioOutputDevice>, CoreError> {
+            let st = self.state.lock().unwrap();
+            let default_name = st
+                .default_index
+                .and_then(|idx| st.devices.get(idx).map(|(n, _)| n.clone()));
+            let raw: Vec<(u32, String)> = st
+                .devices
+                .iter()
+                .map(|(name, rate)| (*rate, name.clone()))
+                .collect();
+            Ok(disambiguate_output_devices(raw, default_name.as_deref())
+                .into_iter()
+                .map(|(_, info)| info)
+                .collect())
+        }
+
+        fn default_device_info(&self) -> Option<AudioOutputDevice> {
+            self.list_devices()
+                .ok()?
+                .into_iter()
+                .find(|info| info.is_default)
+        }
+
+        fn open_stream(
+            &self,
+            device_id: Option<&str>,
+            shared: Arc<SharedAudioState>,
+            on_error: StreamErrorCallback,
+        ) -> Result<OpenedOutputStream, CoreError> {
+            let mut st = self.state.lock().unwrap();
+            st.open_attempts += 1;
+            if st.fail_next_opens > 0 {
+                st.fail_next_opens -= 1;
+                return Err(CoreError::AudioDevice(
+                    "simulated transient open failure".into(),
+                ));
+            }
+            let default_name = st
+                .default_index
+                .and_then(|idx| st.devices.get(idx).map(|(n, _)| n.clone()));
+            let raw: Vec<(u32, String)> = st
+                .devices
+                .iter()
+                .map(|(name, rate)| (*rate, name.clone()))
+                .collect();
+            let enumerated = disambiguate_output_devices(raw, default_name.as_deref());
+
+            let (sample_rate, info) = match device_id.filter(|id| !id.is_empty()) {
+                Some(target_id) => enumerated
+                    .iter()
+                    .find(|(_, info)| info.id == target_id)
+                    .or_else(|| enumerated.iter().find(|(_, info)| info.name == target_id))
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::AudioDevice(format!(
+                            "audio output device not found: {target_id}"
+                        ))
+                    })?,
+                None => enumerated
+                    .into_iter()
+                    .find(|(_, info)| info.is_default)
+                    .ok_or_else(|| {
+                        CoreError::AudioDevice("no default audio output device available".into())
+                    })?,
+            };
+
+            if st.fail_names.contains(&info.name) || st.fail_names.contains(&info.id) {
+                return Err(CoreError::AudioDevice(format!(
+                    "failed to open mock device {}",
+                    info.name
+                )));
+            }
+
+            let seq = st.next_stream_seq;
+            st.next_stream_seq += 1;
+            st.streams.insert(
+                seq,
+                MockStreamEntry {
+                    shared,
+                    channels: 2,
+                    on_error: Some(on_error),
+                    played: false,
+                },
+            );
+
+            Ok(OpenedOutputStream {
+                info,
+                sample_rate,
+                stream: Box::new(MockStreamHandle {
+                    state: Arc::clone(&self.state),
+                    stream_seq: seq,
+                }),
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_gain_orders_sequences_ignores_stale_and_recovers_signal_from_mute() {
+        let dir = TestTempDir::new("gain_seq").unwrap();
+        let frames = 4 * TEST_RATE as usize;
+        let url = write_stereo_wav(
+            &dir.path().join("tone.wav"),
+            TEST_RATE,
+            frames,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        let (backend, shared) = DesktopAudioBackend::new_headless(TEST_RATE).unwrap();
+        let mut rx = backend.subscribe();
+        let mut events = Vec::new();
+
+        backend
+            .send(AudioCommand::SetGain {
+                volume: 0.65,
+                muted: true,
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::GainApplied {
+                        muted: true,
+                        seq: 1,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AudioEvent::GainApplied { volume, muted: true, seq: 1 } if (*volume - 0.65).abs() < 1e-6
+        )));
+
+        backend
+            .send(AudioCommand::Load {
+                url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 4_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_ready(&shared).await;
+
+        let muted_pcm = render_exact_frames(&shared, &mut rx, &mut events, TEST_CHUNK_FRAMES).await;
+        assert!(muted_pcm.iter().all(|&s| s == 0.0));
+
+        let diag_muted = backend.diagnostics().await;
+        assert!(diag_muted.muted);
+        assert!((diag_muted.volume - 0.65).abs() < 1e-6);
+        assert_eq!(diag_muted.gain_seq, 1);
+        assert!(diag_muted.pre_gain_peak > 0.1);
+        assert_eq!(diag_muted.post_gain_peak, 0.0);
+
+        backend
+            .send(AudioCommand::SetGain {
+                volume: 0.80,
+                muted: true,
+                seq: 5,
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            drain_events(&mut rx, &mut events);
+            if events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::GainApplied { seq: 5, .. }))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        // Stale out-of-order command (seq 3 < 5) must be ignored.
+        backend
+            .send(AudioCommand::SetGain {
+                volume: 0.10,
+                muted: false,
+                seq: 3,
+            })
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(15)).await;
+        drain_events(&mut rx, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::GainApplied { seq: 3, .. }))
+        );
+
+        let still_muted_pcm =
+            render_exact_frames(&shared, &mut rx, &mut events, TEST_CHUNK_FRAMES).await;
+        assert!(still_muted_pcm.iter().all(|&s| s == 0.0));
+        let diag_stale = backend.diagnostics().await;
+        assert_eq!(diag_stale.gain_seq, 5);
+        assert!(diag_stale.muted);
+        assert!((diag_stale.volume - 0.80).abs() < 1e-6);
+
+        // Unmuting at 65% with seq 6 immediately restores signal.
+        backend
+            .send(AudioCommand::SetGain {
+                volume: 0.65,
+                muted: false,
+                seq: 6,
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::GainApplied {
+                        muted: false,
+                        seq: 6,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        let unmuted_pcm =
+            render_exact_frames(&shared, &mut rx, &mut events, TEST_CHUNK_FRAMES).await;
+        let peak = unmuted_pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.1, "expected restored PCM after unmute, got {peak}");
+
+        let diag_unmuted = backend.diagnostics().await;
+        assert!(!diag_unmuted.muted);
+        assert_eq!(diag_unmuted.gain_seq, 6);
+        assert!(diag_unmuted.pre_gain_peak > 0.1);
+        assert!(diag_unmuted.post_gain_peak > 0.05);
+        assert!(diag_unmuted.callbacks_total >= 3);
+        assert!(diag_unmuted.frames_rendered >= (3 * TEST_CHUNK_FRAMES) as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn device_switch_failure_preserves_previous_output_and_fixed_device_loss_pauses_without_speaker_fallback()
+     {
+        let dir = TestTempDir::new("dev_switch").unwrap();
+        let url = write_stereo_wav(
+            &dir.path().join("tone.wav"),
+            TEST_RATE,
+            4 * TEST_RATE as usize,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        let mock = MockOutputHost::new(
+            vec![
+                ("Built-in Speakers", TEST_RATE),
+                ("USB Headphones", TEST_RATE),
+                ("USB Headphones", TEST_RATE),
+                ("Broken DAC", TEST_RATE),
+            ],
+            Some(0),
+        );
+        mock.set_fail_name("Broken DAC", true);
+
+        let config = OutputThreadConfig {
+            poll_interval: Duration::from_millis(20),
+            retry_delays: [
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            ],
+        };
+        let (backend, shared) = DesktopAudioBackend::new_with_output_host(
+            Arc::clone(&mock) as Arc<dyn OutputHost>,
+            config,
+        )
+        .unwrap();
+        let mut rx = backend.subscribe();
+        let mut events = Vec::new();
+
+        let devices = backend.list_output_devices().await.unwrap();
+        assert_eq!(devices.len(), 4);
+        assert!(devices.iter().any(|d| d.id == "USB Headphones #1"));
+        assert!(devices.iter().any(|d| d.id == "USB Headphones #2"));
+
+        backend
+            .send(AudioCommand::SetOutputDevice {
+                device_id: Some("USB Headphones #1".into()),
+            })
+            .await
+            .unwrap();
+
+        backend
+            .send(AudioCommand::Load {
+                url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 4_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_ready(&shared).await;
+
+        let pcm_before = mock.pump_frames(TEST_CHUNK_FRAMES);
+        assert!(pcm_before.iter().any(|&s| s.abs() > 0.1));
+        for _ in 0..100 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| matches!(ev, AudioEvent::Playing)) {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(events.iter().any(|ev| matches!(ev, AudioEvent::Playing)));
+
+        // Switching to a broken device must return Err and keep USB Headphones #1 alive.
+        let err = backend
+            .send(AudioCommand::SetOutputDevice {
+                device_id: Some("Broken DAC".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AudioDevice);
+
+        let diag_after_fail = backend.diagnostics().await;
+        assert_eq!(
+            diag_after_fail.active_device_id.as_deref(),
+            Some("USB Headphones #1")
+        );
+        assert!(diag_after_fail.output_error.is_some());
+        let pcm_still_working = mock.pump_frames(TEST_CHUNK_FRAMES);
+        assert!(pcm_still_working.iter().any(|&s| s.abs() > 0.1));
+
+        // Removing the fixed device while speakers still exist must pause and NOT fall back.
+        events.clear();
+        mock.remove_devices_named("USB Headphones");
+        mock.trigger_stream_error(cpal::StreamError::DeviceNotAvailable);
+
+        for _ in 0..200 {
+            drain_events(&mut rx, &mut events);
+            if events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::DeviceLost { .. }))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(!shared.playing.load(Ordering::Acquire));
+        assert!(events.iter().any(|ev| matches!(ev, AudioEvent::Paused)));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AudioEvent::DeviceLost {
+                device_id: Some(id),
+                ..
+            } if id == "USB Headphones #1"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AudioEvent::Error {
+                code: ErrorCode::AudioDevice,
+                ..
+            }
+        )));
+
+        let diag_lost = backend.diagnostics().await;
+        assert!(!diag_lost.available);
+        assert_eq!(diag_lost.active_device_id, None);
+        assert_eq!(
+            diag_lost.requested_device_id.as_deref(),
+            Some("USB Headphones #1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn system_default_switch_and_sample_rate_change_44100_to_48000_recover_without_restart() {
+        let dir = TestTempDir::new("default_rate").unwrap();
+        let rate_44 = 44_100_u32;
+        let url = write_stereo_wav(
+            &dir.path().join("song44.wav"),
+            rate_44,
+            3 * rate_44 as usize,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        let mock = MockOutputHost::new(
+            vec![("Device 44k", 44_100), ("Device 48k", 48_000)],
+            Some(0),
+        );
+        let config = OutputThreadConfig {
+            poll_interval: Duration::from_millis(20),
+            retry_delays: [
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            ],
+        };
+        let (backend, shared) = DesktopAudioBackend::new_with_output_host(
+            Arc::clone(&mock) as Arc<dyn OutputHost>,
+            config,
+        )
+        .unwrap();
+        let mut rx = backend.subscribe();
+        let mut events = Vec::new();
+
+        // Wait for initial 44.1 kHz default output stream to open.
+        for _ in 0..100 {
+            if backend.diagnostics().await.output_rate == 44_100 {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(backend.diagnostics().await.output_rate, 44_100);
+
+        backend
+            .send(AudioCommand::Load {
+                url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 3_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_ready(&shared).await;
+
+        for _ in 0..20 {
+            let pcm = mock.pump_frames(882);
+            assert!(pcm.iter().any(|&s| s.abs() > 0.05));
+        }
+        for _ in 0..100 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| matches!(ev, AudioEvent::Playing)) {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(events.iter().any(|ev| matches!(ev, AudioEvent::Playing)));
+
+        // Change OS default to 48 kHz while Device 44k is still connected.
+        mock.set_default_index(Some(1));
+        for _ in 0..200 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::OutputChanged {
+                        requested_id: None,
+                        active_id: Some(id),
+                        reason: Some(r),
+                        ..
+                    } if id == "Device 48k" && r == "system_default_changed"
+                )
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        let diag_switched = backend.diagnostics().await;
+        assert_eq!(diag_switched.output_rate, 48_000);
+        assert_eq!(
+            diag_switched.active_device_id.as_deref(),
+            Some("Device 48k")
+        );
+        assert!(shared.playing.load(Ordering::Acquire));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AudioEvent::OutputChanged {
+                requested_id: None,
+                active_id: Some(id),
+                fallback_to_default: false,
+                reason: Some(r),
+                ..
+            } if id == "Device 48k" && r == "system_default_changed"
+        )));
+
+        // Continue pumping at 48 kHz until Ended without restart.
+        let mut saw_pcm_48k = false;
+        for _ in 0..300 {
+            if !shared.playing.load(Ordering::Acquire) && shared.lock_dsp().primary.is_none() {
+                break;
+            }
+            wait_for_decoder_chunk(&shared, 960).await;
+            let pcm = mock.pump_frames(960);
+            if pcm.iter().any(|&s| s.abs() > 0.05) {
+                saw_pcm_48k = true;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(saw_pcm_48k);
+        wait_for_ended_event(&mut rx, &mut events).await;
+        assert!(events.iter().any(|ev| matches!(ev, AudioEvent::Ended)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_decoder_error_from_cancelled_load_never_stops_new_track() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+
+        let dir = TestTempDir::new("stale_err").unwrap();
+        let valid_url = write_stereo_wav(
+            &dir.path().join("valid.wav"),
+            TEST_RATE,
+            TEST_RATE as usize,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        let (backend, shared) = DesktopAudioBackend::new_headless_with_loopback(TEST_RATE).unwrap();
+        let mut rx = backend.subscribe();
+        let mut events = Vec::new();
+
+        backend
+            .send(AudioCommand::Load {
+                url: format!("http://{addr}/slow-404.wav"),
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 2_000),
+            })
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(15)).await;
+
+        backend
+            .send(AudioCommand::Load {
+                url: valid_url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(2, 1_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_track(&shared, 2).await;
+
+        // Wait past Track 1's delayed HTTP 404 failure.
+        sleep(Duration::from_millis(120)).await;
+        drain_events(&mut rx, &mut events);
+
+        assert!(shared.playing.load(Ordering::Acquire));
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::Error { .. }))
+        );
+
+        let rendered =
+            render_until_ended(&shared, &mut rx, &mut events, 2 * TEST_RATE as usize).await;
+        assert!(rendered.iter().any(|&s| s.abs() > 0.1));
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::Error { .. }))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| matches!(ev, AudioEvent::Ended))
+                .count(),
+            1
+        );
+
+        let _ = server.join();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeat_one_and_replay_after_ended_work_for_three_consecutive_repeats_at_0s_and_4s() {
+        let dir = TestTempDir::new("repeat_three").unwrap();
+        let frames = 2 * TEST_RATE as usize;
+        let url = write_stereo_wav(
+            &dir.path().join("rep.wav"),
+            TEST_RATE,
+            frames,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        for crossfade_sec in [0.0_f32, 4.0_f32] {
+            let (backend, shared) = DesktopAudioBackend::new_headless(TEST_RATE).unwrap();
+            let mut rx = backend.subscribe();
+            let mut events = Vec::new();
+
+            backend
+                .send(AudioCommand::SetCrossfade {
+                    seconds: crossfade_sec,
+                })
+                .await
+                .unwrap();
+
+            backend
+                .send(AudioCommand::Load {
+                    url: url.clone(),
+                    protocol: StreamProtocol::Progressive,
+                    start_at_sec: 0.0,
+                    autoplay: true,
+                    meta: test_meta(1, 2_000),
+                })
+                .await
+                .unwrap();
+            wait_for_primary_ready(&shared).await;
+            let first =
+                render_until_ended(&shared, &mut rx, &mut events, 3 * TEST_RATE as usize).await;
+            assert!(first.iter().any(|&s| s.abs() > 0.1));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|ev| matches!(ev, AudioEvent::Ended))
+                    .count(),
+                1
+            );
+
+            // Seek + Play after Ended without a new Load must be clean and not double-emit Ended.
+            backend
+                .send(AudioCommand::Seek { position_sec: 0.0 })
+                .await
+                .unwrap();
+            backend.send(AudioCommand::Play).await.unwrap();
+            sleep(Duration::from_millis(15)).await;
+            drain_events(&mut rx, &mut events);
+            assert!(!shared.playing.load(Ordering::Acquire));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|ev| matches!(ev, AudioEvent::Ended))
+                    .count(),
+                1
+            );
+
+            // Three consecutive Load replays after Ended.
+            for repeat in 1..=3 {
+                let prev_ended = events
+                    .iter()
+                    .filter(|ev| matches!(ev, AudioEvent::Ended))
+                    .count();
+                backend
+                    .send(AudioCommand::Load {
+                        url: url.clone(),
+                        protocol: StreamProtocol::Progressive,
+                        start_at_sec: 0.0,
+                        autoplay: true,
+                        meta: test_meta(1, 2_000),
+                    })
+                    .await
+                    .unwrap();
+                wait_for_primary_ready(&shared).await;
+                let mut replay_events = Vec::new();
+                let pcm = render_until_ended(
+                    &shared,
+                    &mut rx,
+                    &mut replay_events,
+                    3 * TEST_RATE as usize,
+                )
+                .await;
+                events.extend(replay_events);
+                assert!(
+                    pcm.iter().any(|&s| s.abs() > 0.1),
+                    "crossfade {crossfade_sec}s repeat {repeat} produced silence"
+                );
+                let now_ended = events
+                    .iter()
+                    .filter(|ev| matches!(ev, AudioEvent::Ended))
+                    .count();
+                assert_eq!(
+                    now_ended,
+                    prev_ended + 1,
+                    "crossfade {crossfade_sec}s repeat {repeat} must emit Ended"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progressive_stream_cancels_promptly_without_reading_entire_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let bytes_sent_srv = Arc::clone(&bytes_sent);
+        let disconnected_srv = Arc::clone(&disconnected);
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let header =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nContent-Type: audio/wav\r\n\r\n";
+                if std::io::Write::write_all(&mut stream, header).is_err() {
+                    disconnected_srv.store(true, Ordering::Release);
+                    return;
+                }
+                let chunk = [0_u8; 4096];
+                for _ in 0..2560 {
+                    if std::io::Write::write_all(&mut stream, &chunk).is_err() {
+                        disconnected_srv.store(true, Ordering::Release);
+                        return;
+                    }
+                    bytes_sent_srv.fetch_add(chunk.len(), Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        let (backend, _shared) =
+            DesktopAudioBackend::new_headless_with_loopback(TEST_RATE).unwrap();
+        backend
+            .send(AudioCommand::Load {
+                url: format!("http://{addr}/slow-10mb.wav"),
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 60_000),
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            if bytes_sent.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bytes_sent.load(Ordering::Acquire) > 0);
+
+        let t0 = Instant::now();
+        backend.send(AudioCommand::Stop).await.unwrap();
+
+        for _ in 0..200 {
+            if disconnected.load(Ordering::Acquire) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "server connection was not closed promptly on cancel"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancel took too long: {elapsed:?}"
+        );
+        assert!(
+            bytes_sent.load(Ordering::Acquire) < 512 * 1024,
+            "stream read too much data before cancelling: {} bytes",
+            bytes_sent.load(Ordering::Acquire)
+        );
+        let _ = server.join();
+
+        // Also verify that MAX_CONCURRENT_STREAMS bounds concurrent HTTP stream fetches.
+        let conc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let conc_addr = conc_listener.local_addr().unwrap();
+        let active_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_srv = Arc::clone(&active_reqs);
+        let max_srv = Arc::clone(&max_active_reqs);
+
+        let conc_server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..5 {
+                if let Ok((mut stream, _)) = conc_listener.accept() {
+                    let act = Arc::clone(&active_srv);
+                    let max = Arc::clone(&max_srv);
+                    workers.push(std::thread::spawn(move || {
+                        let cur = act.fetch_add(1, Ordering::AcqRel) + 1;
+                        max.fetch_max(cur, Ordering::AcqRel);
+                        let mut req_buf = [0_u8; 256];
+                        let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF",
+                        );
+                        act.fetch_sub(1, Ordering::AcqRel);
+                    }));
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
+        let client = reqwest::Client::new();
+        let (decode_err_tx, _decode_err_rx) = mpsc::channel(8);
+        let (ev_tx, _) = broadcast::channel(8);
+        let shared_dummy = Arc::new(SharedAudioState::new(TEST_RATE, true));
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let (cancel, _tx) = CancelSignal::new();
+            let target = DecodeTarget {
+                load_generation: 1,
+                deck_id: i + 1,
+                cancel,
+                shared: Arc::clone(&shared_dummy),
+                event_tx: ev_tx.clone(),
+                decode_err_tx: decode_err_tx.clone(),
+                stream_semaphore: Arc::clone(&sem),
+                allow_test_loopback: true,
+            };
+            let http = client.clone();
+            let url = format!("http://{conc_addr}/item-{i}.wav");
+            handles.push(tokio::spawn(async move {
+                fetch_bytes_cancellable(&http, &url, 1024, &target).await
+            }));
+        }
+        for h in handles {
+            let res = h.await.unwrap().unwrap().unwrap();
+            assert_eq!(res, b"RIFF");
+        }
+        let _ = conc_server.join();
+        assert!(
+            max_active_reqs.load(Ordering::Acquire) <= MAX_CONCURRENT_STREAMS,
+            "exceeded MAX_CONCURRENT_STREAMS: {}",
+            max_active_reqs.load(Ordering::Acquire)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_stream_recovery_retries_bounded_and_one_attempt_at_a_time() {
+        let dir = TestTempDir::new("stream_recover").unwrap();
+        let url = write_stereo_wav(
+            &dir.path().join("rec.wav"),
+            TEST_RATE,
+            4 * TEST_RATE as usize,
+            0.5,
+            0.5,
+            1000.0,
+        );
+
+        let mock = MockOutputHost::new(vec![("Speakers", TEST_RATE)], Some(0));
+        let config = OutputThreadConfig {
+            poll_interval: Duration::from_secs(5),
+            retry_delays: [
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(20),
+            ],
+        };
+        let (backend, shared) = DesktopAudioBackend::new_with_output_host(
+            Arc::clone(&mock) as Arc<dyn OutputHost>,
+            config,
+        )
+        .unwrap();
+        let mut rx = backend.subscribe();
+        let mut events = Vec::new();
+
+        for _ in 0..100 {
+            if backend.diagnostics().await.available {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(mock.open_attempts(), 1);
+
+        backend
+            .send(AudioCommand::Load {
+                url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 4_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_ready(&shared).await;
+        let _ = mock.pump_frames(TEST_CHUNK_FRAMES);
+
+        // Fail first 2 recovery opens; 3rd succeeds. Two rapid errors coalesce into one attempt cycle.
+        mock.set_fail_next_opens(2);
+        mock.trigger_stream_error(cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "glitch 1".into(),
+            },
+        });
+        mock.trigger_stream_error(cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "glitch 2".into(),
+            },
+        });
+
+        for _ in 0..200 {
+            drain_events(&mut rx, &mut events);
+            if events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::OutputChanged {
+                        reason: Some(r),
+                        ..
+                    } if r == "stream_recovered"
+                )
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(mock.open_attempts(), 4);
+        assert!(shared.playing.load(Ordering::Acquire));
+        let diag_ok = backend.diagnostics().await;
+        assert!(diag_ok.available);
+        assert!(diag_ok.output_error.is_none());
+        let resumed_pcm = mock.pump_frames(TEST_CHUNK_FRAMES);
+        assert!(resumed_pcm.iter().any(|&s| s.abs() > 0.1));
+
+        // Exhausting all 3 bounded attempts stops cleanly and emits DeviceLost.
+        events.clear();
+        mock.set_fail_next_opens(10);
+        mock.trigger_stream_error(cpal::StreamError::DeviceNotAvailable);
+        for _ in 0..200 {
+            drain_events(&mut rx, &mut events);
+            if events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::DeviceLost { .. }))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mock.open_attempts(), 4 + MAX_RECOVERY_ATTEMPTS);
+        assert!(!shared.playing.load(Ordering::Acquire));
+        assert!(events.iter().any(|ev| matches!(ev, AudioEvent::Paused)));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AudioEvent::DeviceLost { .. }))
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AudioEvent::Error {
+                code: ErrorCode::AudioDevice,
+                ..
+            }
+        )));
     }
 }

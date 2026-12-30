@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { PREFS_DEFAULTS, type AppInfo, type HotkeyAction, type NetCheck } from "@shared/ipc";
-import { isAndroid } from "@shared/platform";
-import type { AutopilotMode, NormalizeLevel } from "@shared/types";
+import { isAndroid, isTauri } from "@shared/platform";
+import type { AudioOutputDevice, AutopilotMode, NormalizeLevel } from "@shared/types";
+import * as engine from "@/audio/engine";
 import Appearance from "@/components/settings/Appearance";
 import Equalizer from "@/components/settings/Equalizer";
 import HotkeyRecorder from "@/components/settings/HotkeyRecorder";
@@ -33,27 +34,118 @@ function OutputDevice() {
   const t = useT();
   const value = useSettings((s) => s.prefs.outputDevice);
   const setPref = useSettings((s) => s.setPref);
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  // the list is read when the pointer or focus reaches the field (or at once when a device is already chosen, to show
-  // its name): reading it starts Chromium's media device service (~60 MB) and it stays for the rest of the session
-  const [wanted, setWanted] = useState(value !== "");
+  const toast = useUi((s) => s.showToast);
+  const [devices, setDevices] = useState<AudioOutputDevice[]>([]);
+  const [confirmed, setConfirmed] = useState<engine.ConfirmedOutput>(() => engine.getConfirmedOutput());
+  const [switching, setSwitching] = useState(false);
+  const [audioUnavailable, setAudioUnavailable] = useState(false);
+  // On web, enumerateDevices starts Chromium's media device service (~60 MB), so wait until the user interacts
+  // or already chose a device. On Tauri desktop, native audio:devices has no Chromium overhead.
+  const [wanted, setWanted] = useState(value !== "" || isTauri());
+
+  useEffect(() => engine.subscribeOutput(setConfirmed), []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    void engine.getAudioDiagnostics().then((diag) => {
+      if (alive && diag) setAudioUnavailable(!diag.available);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [confirmed]);
+
   useEffect(() => {
     if (!wanted) return;
-    const load = () => void navigator.mediaDevices.enumerateDevices().then((all) => setDevices(all.filter((d) => d.kind === "audiooutput" && d.deviceId !== "default" && d.deviceId !== "communications")));
+    let alive = true;
+    const load = () => {
+      void engine.listOutputDevices().then((list) => {
+        if (alive) setDevices(list);
+      }, () => undefined);
+    };
     load();
-    navigator.mediaDevices.addEventListener("devicechange", load);
-    return () => navigator.mediaDevices.removeEventListener("devicechange", load);
-  }, [wanted]);
+    if (!isTauri() && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", load);
+      return () => {
+        alive = false;
+        navigator.mediaDevices.removeEventListener("devicechange", load);
+      };
+    }
+    return () => {
+      alive = false;
+    };
+  }, [wanted, confirmed]);
+
   const want = () => setWanted(true);
+
+  const select = async (nextId: string) => {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      await engine.setOutput(nextId);
+      setPref("outputDevice", nextId);
+      const diag = await engine.getAudioDiagnostics();
+      if (diag) setAudioUnavailable(!diag.available);
+    } catch {
+      toast(t.audioOutputSwitchFailed);
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const retryAudio = async () => {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      await engine.setOutput("", { force: true });
+      setPref("outputDevice", "");
+      const [diag, list] = await Promise.all([engine.getAudioDiagnostics(), engine.listOutputDevices().catch(() => devices)]);
+      setDevices(list);
+      if (diag) setAudioUnavailable(!diag.available);
+    } catch {
+      toast(t.audioOutputSwitchFailed);
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const hasSavedOption = value === "" || devices.some((d) => d.id === value);
+  const activeHint = audioUnavailable
+    ? t.audioEngineUnavailable
+    : confirmed.activeName
+      ? confirmed.id === "" && value !== ""
+        ? `${t.systemDefault} · ${confirmed.activeName}`
+        : confirmed.activeName
+      : undefined;
+
   return (
-    <Row label={t.outputDevice} htmlFor="output-device">
-      <select id="output-device" value={value} onChange={(e) => setPref("outputDevice", e.target.value)} onPointerEnter={want} onFocus={want} className="paper-fill sketch-select max-w-72 truncate rounded-md px-3 py-1.5 text-sm text-text">
+    <Row label={t.outputDevice} htmlFor="output-device" hint={activeHint}>
+      {audioUnavailable && (
+        <PaperButton disabled={switching} onClick={() => void retryAudio()}>
+          {t.audioOutputRetry}
+        </PaperButton>
+      )}
+      <select
+        id="output-device"
+        value={value}
+        disabled={switching}
+        onChange={(e) => void select(e.target.value)}
+        onPointerEnter={want}
+        onFocus={want}
+        className="paper-fill sketch-select max-w-72 truncate rounded-md px-3 py-1.5 text-sm text-text"
+      >
         <option value="">{t.systemDefault}</option>
         {devices.map((d, i) => (
-          <option key={d.deviceId} value={d.deviceId}>
-            {d.label || `${t.outputDevice} ${i + 1}`}
+          <option key={d.id} value={d.id}>
+            {d.name || `${t.outputDevice} ${i + 1}`}
           </option>
         ))}
+        {!hasSavedOption && (
+          <option key={value} value={value}>
+            {confirmed.id === value && confirmed.activeName ? confirmed.activeName : value}
+          </option>
+        )}
       </select>
     </Row>
   );

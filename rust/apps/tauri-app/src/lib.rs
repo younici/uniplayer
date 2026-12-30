@@ -1,6 +1,7 @@
 //! Thin Tauri v2 desktop and Android shell over `uniplayer-core` and `uniplayer-runtime`.
 
 mod android_bridge;
+mod diagnostics;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod keyring_cipher;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -50,6 +51,7 @@ use crate::updater::TauriUpdaterHost;
 /// Shared shell state managed by Tauri for IPC command dispatch and mobile audio callbacks.
 struct AppState {
     runtime: Arc<UniPlayerRuntime>,
+    diagnostics: Arc<diagnostics::SessionLogger>,
     /// Tracks whether the main window is currently visible for background sync throttling.
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     window_visible: Arc<AtomicBool>,
@@ -194,15 +196,27 @@ async fn sky_invoke(
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 if state.runtime.settings.get().prefs.close_to_tray {
+                    state.diagnostics.log_session(
+                        "window_close_requested",
+                        &format!("label={} action=hide_to_tray source=ipc", window.label()),
+                    );
                     state.window_visible.store(false, Ordering::Relaxed);
                     let _ = window.hide();
                 } else {
+                    state.diagnostics.log_session(
+                        "window_close_requested",
+                        &format!("label={} action=exit source=ipc", window.label()),
+                    );
                     state.runtime.flush_all();
                     let _ = window.close();
                 }
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
+                state.diagnostics.log_session(
+                    "window_close_requested",
+                    &format!("label={} action=exit source=ipc", window.label()),
+                );
                 let _ = &window;
                 state.runtime.flush_all();
             }
@@ -211,6 +225,9 @@ async fn sky_invoke(
         "app:relaunch" => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
+                state
+                    .diagnostics
+                    .log_session("app_relaunch", "flushing state and restarting app");
                 state.runtime.flush_all();
                 app.restart();
             }
@@ -616,23 +633,11 @@ fn spawn_updater_forwarder<R: Runtime + 'static>(
     });
 }
 
-/// Appends a fatal startup or panic diagnostic line to `<logs_dir>/crash.log` when possible.
-fn append_crash_log(logs_dir: &std::path::Path, message: &str) {
-    let _ = std::fs::create_dir_all(logs_dir);
-    let path = logs_dir.join("crash.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write as _;
-        let _ = writeln!(file, "{message}");
-    }
-}
-
 /// Starts the Tauri v2 desktop or mobile application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let session_logger = Arc::new(diagnostics::SessionLogger::new());
+
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -651,10 +656,23 @@ pub fn run() {
             ));
     }
 
-    let startup_logs_dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
-    let startup_logs_dir_setup = Arc::clone(&startup_logs_dir);
+    let setup_logger = Arc::clone(&session_logger);
+    let page_logger = Arc::clone(&session_logger);
+    let window_logger = Arc::clone(&session_logger);
+    let run_logger = Arc::clone(&session_logger);
 
     builder = builder
+        .on_page_load(move |webview, payload| {
+            let state = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "started",
+                tauri::webview::PageLoadEvent::Finished => "finished",
+            };
+            let origin = diagnostics::sanitize_page_load_url(payload.url());
+            page_logger.log_session(
+                "webview_page_load",
+                &format!("label={} state={} origin={}", webview.label(), state, origin),
+            );
+        })
         .invoke_handler(tauri::generate_handler![sky_invoke, android_audio_event])
         .setup(move |app| {
             // Enter Tauri's Tokio runtime so synchronous setup calls (such as DesktopAudioBackend
@@ -678,12 +696,13 @@ pub fn run() {
             )?);
 
             let crash_logs_dir = platform_host.paths().logs_dir.clone();
-            if let Ok(mut guard) = startup_logs_dir_setup.lock() {
-                *guard = Some(crash_logs_dir.clone());
-            }
+            setup_logger.set_logs_dir(crash_logs_dir);
+            setup_logger.log_session("startup", "initializing Tauri shell");
+
+            let panic_logger = Arc::clone(&setup_logger);
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                append_crash_log(&crash_logs_dir, &format!("PANIC: {info}"));
+                panic_logger.log_panic(info);
                 prev_hook(info);
             }));
 
@@ -694,22 +713,31 @@ pub fn run() {
             ));
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let audio_backend: Arc<dyn AudioBackend> = match DesktopAudioBackend::new() {
-                Ok(backend) => Arc::new(backend),
-                Err(err) => {
-                    append_crash_log(
-                        &platform_host.paths().logs_dir,
-                        &format!("AUDIO INIT FALLBACK: {err}"),
-                    );
-                    tracing::error!(error = %err, "desktop audio init failed; falling back to noop backend");
-                    Arc::new(uniplayer_core::NoopAudioBackend::new())
-                }
-            };
+            let (audio_backend, audio_init_error): (Arc<dyn AudioBackend>, Option<String>) =
+                match DesktopAudioBackend::new() {
+                    Ok(backend) => (Arc::new(backend), None),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        setup_logger.log_crash_and_session(
+                            "audio_init_failed",
+                            &format!("desktop audio init failed: {msg}"),
+                        );
+                        tracing::error!(
+                            error = %msg,
+                            "desktop audio init failed; falling back to unavailable noop backend"
+                        );
+                        (
+                            Arc::new(uniplayer_core::NoopAudioBackend::unavailable(msg.clone())),
+                            Some(msg),
+                        )
+                    }
+                };
 
             #[cfg(target_os = "android")]
-            let (audio_backend, android_audio_handle): (
+            let (audio_backend, android_audio_handle, audio_init_error): (
                 Arc<dyn AudioBackend>,
                 Option<Arc<ExternalAudioHandle>>,
+                Option<String>,
             ) = {
                 let (backend, handle) = ExternalAudioBackend::new("android-media3");
                 let handle = Arc::new(handle);
@@ -719,12 +747,12 @@ pub fn run() {
                     }
                     Arc::clone(bridge).spawn_command_pump(Arc::clone(&handle));
                 }
-                (Arc::new(backend), Some(handle))
+                (Arc::new(backend), Some(handle), None)
             };
 
             #[cfg(target_os = "ios")]
-            let audio_backend: Arc<dyn AudioBackend> =
-                Arc::new(uniplayer_core::NoopAudioBackend::new());
+            let (audio_backend, audio_init_error): (Arc<dyn AudioBackend>, Option<String>) =
+                (Arc::new(uniplayer_core::NoopAudioBackend::new()), None);
 
             let data_dir = platform_host.paths().data_dir.clone();
 
@@ -799,7 +827,9 @@ pub fn run() {
             });
 
             let rt_weak = Arc::downgrade(&runtime);
+            let restart_logger = Arc::clone(&setup_logger);
             updater_host.set_before_restart(Arc::new(move || {
+                restart_logger.log_session("updater_restart", "flushing state before restart");
                 if let Some(rt) = rt_weak.upgrade() {
                     rt.flush_all();
                 }
@@ -818,6 +848,15 @@ pub fn run() {
             let migration_data_dir = data_dir.clone();
             tauri::async_runtime::spawn(async move {
                 rt_startup.start_event_bridges().await;
+                if let Some(err_msg) = audio_init_error {
+                    rt_startup.emit_typed(
+                        channels::AUDIO_EVENT,
+                        &AudioEvent::Error {
+                            code: ErrorCode::AudioDevice,
+                            message: format!("audio engine unavailable: {err_msg}"),
+                        },
+                    );
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if let Some(ref legacy_dir) = legacy_v3_dir {
                     migration::migrate_v3_secrets(
@@ -875,6 +914,7 @@ pub fn run() {
 
             app.manage(AppState {
                 runtime,
+                diagnostics: Arc::clone(&setup_logger),
                 window_visible,
                 active_oauth_nonce,
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -887,15 +927,23 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(move |window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 // Closing the sign-in window must destroy it so its waiting command can finish.
                 if window.label() != "main" {
+                    window_logger.log_session(
+                        "window_close_requested",
+                        &format!("label={} action=close_auxiliary", window.label()),
+                    );
                     return;
                 }
                 if let Some(state) = window.try_state::<AppState>() {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if state.runtime.settings.get().prefs.close_to_tray {
+                        window_logger.log_session(
+                            "window_close_requested",
+                            &format!("label={} action=hide_to_tray", window.label()),
+                        );
                         api.prevent_close();
                         state.window_visible.store(false, Ordering::Relaxed);
                         let _ = window.hide();
@@ -903,33 +951,49 @@ pub fn run() {
                     }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     let _ = api;
+                    window_logger.log_session(
+                        "window_close_requested",
+                        &format!("label={} action=exit", window.label()),
+                    );
                     state.runtime.flush_all();
                 }
             }
+            tauri::WindowEvent::Destroyed => {
+                window_logger.log_session("window_destroyed", &format!("label={}", window.label()));
+            }
+            _ => {}
         });
 
     match builder.build(tauri::generate_context!()) {
         Ok(app) => {
-            app.run(|app_handle, event| {
-                #[cfg(target_os = "macos")]
-                if let tauri::RunEvent::Reopen {
-                    has_visible_windows: false,
-                    ..
-                } = event
-                {
-                    show_main_window(app_handle);
+            app.run(move |app_handle, event| {
+                match &event {
+                    tauri::RunEvent::Ready => {
+                        run_logger.log_session("run_event_ready", "event loop ready");
+                    }
+                    tauri::RunEvent::ExitRequested { code, .. } => {
+                        run_logger
+                            .log_session("run_event_exit_requested", &format!("code={code:?}"));
+                    }
+                    tauri::RunEvent::Exit => {
+                        run_logger.log_session("run_event_exit", "event loop exiting");
+                    }
+                    #[cfg(target_os = "macos")]
+                    tauri::RunEvent::Reopen {
+                        has_visible_windows: false,
+                        ..
+                    } => {
+                        show_main_window(app_handle);
+                    }
+                    _ => {}
                 }
                 #[cfg(not(target_os = "macos"))]
-                let _ = (app_handle, event);
+                let _ = app_handle;
             });
         }
         Err(err) => {
             tracing::error!(error = %err, "Tauri application exited with an error");
-            if let Ok(guard) = startup_logs_dir.lock() {
-                if let Some(dir) = guard.as_ref() {
-                    append_crash_log(dir, &format!("TAURI STARTUP ERROR: {err}"));
-                }
-            }
+            session_logger.log_crash_and_session("tauri_startup_error", &format!("{err}"));
         }
     }
 }

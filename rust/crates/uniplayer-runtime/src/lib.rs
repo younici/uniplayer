@@ -42,6 +42,7 @@ mod tests {
         webview: WebViewEngine,
         paths: PlatformPaths,
         clipboard: Mutex<String>,
+        opened_paths: Mutex<Vec<std::path::PathBuf>>,
     }
 
     impl TestHost {
@@ -55,6 +56,7 @@ mod tests {
                     logs_dir: root.join("logs"),
                 },
                 clipboard: Mutex::new(String::new()),
+                opened_paths: Mutex::new(Vec::new()),
             }
         }
     }
@@ -87,6 +89,11 @@ mod tests {
 
         async fn clipboard_write(&self, text: &str) -> Result<(), CoreError> {
             *self.clipboard.lock().unwrap() = text.to_string();
+            Ok(())
+        }
+
+        async fn open_path(&self, path: &std::path::Path) -> Result<(), CoreError> {
+            self.opened_paths.lock().unwrap().push(path.to_path_buf());
             Ok(())
         }
     }
@@ -1292,6 +1299,236 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(before_after_cancel, LyricsSyncBefore::Miss);
+
+        rt.shutdown().await;
+    }
+
+    #[test]
+    fn sanitize_diagnostic_text_redacts_secrets_urls_and_home_paths() {
+        use crate::dispatch::sanitize_diagnostic_text;
+
+        let raw = concat!(
+            "oauth_token=2-291234-secret-tok&client_id=cid_999 ",
+            "Authorization: Bearer eyJsecret.jwt.token\n",
+            "OAuth 2-291234-oauth-tok ",
+            "Cookie: sid=super_secret_cookie; pref=1\n",
+            "Set-Cookie: session=abc_xyz; HttpOnly\n",
+            "X-Session: sess_secret_42\n",
+            "token=tok_inline_123 password=my_pass_99 secret=shhh ",
+            "{\"password\": \"json_pw\", \"client_id\": \"json_cid\"} ",
+            "GET https://api.soundcloud.com/me?oauth_token=url_secret&client_id=url_cid ",
+            "path1=/Users/alice/Music/track.mp3 ",
+            "path2=C:\\Users\\Bob\\AppData\\Local\\UniPlayer ",
+            "path3=/home/charlie/.local/share ",
+            "rejected OAuth deep link error on Speakers (Realtek) rate=48000"
+        );
+        let sanitized = sanitize_diagnostic_text(raw);
+
+        for leaked in [
+            "2-291234-secret-tok",
+            "cid_999",
+            "eyJsecret.jwt.token",
+            "2-291234-oauth-tok",
+            "super_secret_cookie",
+            "abc_xyz",
+            "sess_secret_42",
+            "tok_inline_123",
+            "my_pass_99",
+            "shhh",
+            "json_pw",
+            "json_cid",
+            "https://api.soundcloud.com",
+            "url_secret",
+            "url_cid",
+            "/Users/alice",
+            "C:\\Users\\Bob",
+            "/home/charlie",
+        ] {
+            assert!(
+                !sanitized.contains(leaked),
+                "sanitized output leaked {leaked:?}: {sanitized}"
+            );
+        }
+
+        assert!(sanitized.contains("<REDACTED>"));
+        assert!(sanitized.contains("<REDACTED_URL>"));
+        assert!(sanitized.contains("<HOME>/Music/track.mp3"));
+        assert!(sanitized.contains("<HOME>\\AppData\\Local\\UniPlayer"));
+        assert!(sanitized.contains("<HOME>/.local/share"));
+        assert!(
+            sanitized.contains("rejected OAuth deep link error on Speakers (Realtek) rate=48000")
+        );
+
+        // Sanitization must be idempotent.
+        assert_eq!(sanitize_diagnostic_text(&sanitized), sanitized);
+    }
+
+    #[tokio::test]
+    async fn diag_report_open_logs_clear_cache_and_audio_ipc_channels_work() {
+        use uniplayer_core::{AudioDiagnostics, AudioOutputDevice};
+
+        let dir = tempdir().unwrap();
+        let host = Arc::new(TestHost::new(
+            dir.path(),
+            PlatformKind::Windows,
+            WebViewEngine::WebView2,
+        ));
+        let audio = Arc::new(NoopAudioBackend::unavailable(
+            "failed to open WASAPI for /Users/alice with token=secret_audio_tok",
+        ));
+        let vault = Arc::new(MemoryVault::new());
+        let updater = Arc::new(NoopUpdaterHost::new());
+        let http = Arc::new(HttpClientFactory::new(None));
+        let auth = Arc::new(AuthManager::new(vault.clone()));
+
+        let rt = UniPlayerRuntime::new(RuntimeDeps {
+            host: host.clone(),
+            audio,
+            vault,
+            updater,
+            http,
+            auth,
+            base_provider: Arc::new(DemoProvider::new()),
+            web_provider: None,
+            alternatives: None,
+            config: RuntimeConfig {
+                app_version: "4.3.10-test".to_string(),
+                server_base: None,
+                device_name: "WinBox".to_string(),
+                portable: false,
+                packaged: true,
+                memory_saver: false,
+            },
+        });
+
+        // audio:devices and audio:diagnostics dispatch cleanly.
+        let devices: Vec<AudioOutputDevice> =
+            serde_json::from_value(unwrap_ipc(rt.invoke("audio:devices", vec![]).await)).unwrap();
+        assert!(devices.is_empty());
+
+        let diag: AudioDiagnostics =
+            serde_json::from_value(unwrap_ipc(rt.invoke("audio:diagnostics", vec![]).await))
+                .unwrap();
+        assert_eq!(diag.backend, "noop");
+        assert!(!diag.available);
+        assert!(
+            diag.output_error
+                .as_deref()
+                .is_some_and(|e| e.contains("WASAPI"))
+        );
+
+        // Configure proxy settings with sensitive fields; report must only emit proxy mode.
+        let _ = unwrap_ipc(
+            rt.invoke(
+                "store:set",
+                vec![json!({
+                    "prefs": {
+                        "proxy": {
+                            "mode": "custom",
+                            "url": "http://secretuser:secretpass@10.20.30.40:8080",
+                            "username": "secretuser"
+                        },
+                        "crossfade": 4.0
+                    }
+                })],
+            )
+            .await,
+        );
+
+        // Write huge session.log and crash.log (> 256 KiB combined) with secrets to verify tail + cap + sanitization.
+        std::fs::create_dir_all(&host.paths.logs_dir).unwrap();
+        let noisy_line =
+            "line payload oauth_token=leak_me https://example.com/private?a=1 /Users/alice/foo\n";
+        let big_session = noisy_line.repeat(4_000);
+        std::fs::write(host.paths.logs_dir.join("session.log"), &big_session).unwrap();
+        std::fs::write(
+            host.paths.logs_dir.join("crash.log"),
+            "PANIC at /home/bob/src/main.rs: Bearer secret_bearer_99\n",
+        )
+        .unwrap();
+
+        // log:write appends a sanitized line to session.log.
+        let log_res = unwrap_ipc(
+            rt.invoke(
+                "log:write",
+                vec![json!(
+                    "renderer error token=renderer_secret https://evil.test/x"
+                )],
+            )
+            .await,
+        );
+        assert!(log_res.is_null());
+        let session_after_log =
+            std::fs::read_to_string(host.paths.logs_dir.join("session.log")).unwrap();
+        assert!(!session_after_log.contains("renderer_secret"));
+        assert!(!session_after_log.contains("https://evil.test"));
+        assert!(session_after_log.contains("renderer error token=<REDACTED> <REDACTED_URL>"));
+
+        // diag:openLogs calls PlatformHost::open_path with logs_dir.
+        let open_res = unwrap_ipc(rt.invoke("diag:openLogs", vec![]).await);
+        assert!(open_res.is_null());
+        assert_eq!(
+            host.opened_paths.lock().unwrap().as_slice(),
+            std::slice::from_ref(&host.paths.logs_dir)
+        );
+
+        // diag:report writes bounded sanitized report <= 256 KiB and opens logs_dir.
+        let report_res = unwrap_ipc(rt.invoke("diag:report", vec![]).await);
+        assert_eq!(report_res, json!(true));
+        assert_eq!(host.opened_paths.lock().unwrap().len(), 2);
+
+        let report_files: Vec<_> = std::fs::read_dir(&host.paths.logs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("uniplayer-report-") && n.ends_with(".txt"))
+            })
+            .collect();
+        assert_eq!(report_files.len(), 1);
+        let report_bytes = std::fs::read(&report_files[0]).unwrap();
+        assert!(
+            report_bytes.len() <= 256 * 1024,
+            "report exceeded 256 KiB: {} bytes",
+            report_bytes.len()
+        );
+        let report_text = String::from_utf8(report_bytes).unwrap();
+        assert!(report_text.contains("App Version: 4.3.10-test"));
+        assert!(report_text.contains("Proxy Mode: Custom"));
+        assert!(report_text.contains("Crossfade Sec: 4.00"));
+        assert!(report_text.contains("Available: false"));
+        for secret in [
+            "secret_audio_tok",
+            "secretuser",
+            "secretpass",
+            "10.20.30.40",
+            "leak_me",
+            "https://example.com",
+            "/Users/alice",
+            "/home/bob",
+            "secret_bearer_99",
+            "renderer_secret",
+        ] {
+            assert!(
+                !report_text.contains(secret),
+                "diagnostic report leaked {secret:?}"
+            );
+        }
+
+        // diag:clearCache removes cache files while keeping data_dir and offline intact.
+        let nested_cache = host.paths.cache_dir.join("artwork");
+        std::fs::create_dir_all(&nested_cache).unwrap();
+        std::fs::write(nested_cache.join("img.jpg"), b"cached").unwrap();
+        std::fs::create_dir_all(host.paths.data_dir.join("offline")).unwrap();
+        let offline_marker = host.paths.data_dir.join("offline").join("keep.txt");
+        std::fs::write(&offline_marker, b"keep").unwrap();
+
+        let clear_res = unwrap_ipc(rt.invoke("diag:clearCache", vec![]).await);
+        assert!(clear_res.is_null());
+        assert!(!nested_cache.join("img.jpg").exists());
+        assert!(offline_marker.exists());
 
         rt.shutdown().await;
     }

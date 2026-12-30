@@ -43,6 +43,7 @@ fn error_codes_match_exact_snake_case() {
         (ErrorCode::Verify, "verify"),
         (ErrorCode::Subscription, "subscription"),
         (ErrorCode::DeviceLimitReached, "device_limit_reached"),
+        (ErrorCode::AudioDevice, "audio_device"),
         (ErrorCode::Unknown, "unknown"),
     ];
     for (code, wire) in cases {
