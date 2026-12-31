@@ -1925,11 +1925,28 @@ async fn fetch_bytes_cancellable(
         .map_err(|msg| (ErrorCode::Unavailable, format!("blocked stream URL: {msg}")))?;
 
     let mut cancel_rx = target.cancel.subscribe();
-    let res = tokio::select! {
-        biased;
-        _ = wait_cancelled(&mut cancel_rx, &target.cancel) => return Ok(None),
-        res = http.get(validated).send() => {
-            res.map_err(|err| (ErrorCode::Offline, format!("stream fetch failed: {err}")))?
+    let res = {
+        let first_attempt = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx, &target.cancel) => return Ok(None),
+            res = http.get(validated.clone()).send() => res,
+        };
+        match first_attempt {
+            Ok(resp) => resp,
+            // Idle HTTP/1.1 pooled connections can close server-side right as a stream request
+            // reuses them (notably on Windows); retry once before surfacing Offline.
+            Err(err) if err.is_request() && !err.is_connect() && !target.cancel.is_cancelled() => {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx, &target.cancel) => return Ok(None),
+                    retry = http.get(validated).send() => {
+                        retry.map_err(|e| (ErrorCode::Offline, format!("stream fetch failed: {e}")))?
+                    }
+                }
+            }
+            Err(err) => {
+                return Err((ErrorCode::Offline, format!("stream fetch failed: {err}")));
+            }
         }
     };
     let res = res
@@ -3203,17 +3220,34 @@ mod tests {
         }
     }
 
+    fn read_http_request_head(stream: &mut std::net::TcpStream) {
+        let mut req_buf = Vec::with_capacity(1024);
+        let mut chunk = [0_u8; 256];
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 8192 {
+            match std::io::Read::read(stream, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
     async fn wait_for_primary_track(shared: &SharedAudioState, track_id: u64) {
         let mut ready = false;
         for _ in 0..5000 {
-            ready = {
+            let (is_ready, failed) = {
                 let dsp = shared.lock_dsp();
-                dsp.primary.as_ref().is_some_and(|d| {
-                    d.meta.track_id == track_id
-                        && (d.decode_finished || d.decode_failed || d.ring.len() >= 96_000)
-                })
+                match dsp.primary.as_ref().filter(|d| d.meta.track_id == track_id) {
+                    Some(d) => (d.decode_finished || d.ring.len() >= 96_000, d.decode_failed),
+                    None => (false, false),
+                }
             };
-            if ready {
+            assert!(
+                !failed,
+                "primary deck track {track_id} decode failed while waiting"
+            );
+            if is_ready {
+                ready = true;
                 break;
             }
             sleep(Duration::from_millis(1)).await;
@@ -3224,13 +3258,16 @@ mod tests {
     async fn wait_for_primary_ready(shared: &SharedAudioState) {
         let mut ready = false;
         for _ in 0..5000 {
-            ready = {
+            let (is_ready, failed) = {
                 let dsp = shared.lock_dsp();
-                dsp.primary
-                    .as_ref()
-                    .is_some_and(|d| d.decode_finished || d.decode_failed || d.ring.len() >= 96_000)
+                match dsp.primary.as_ref() {
+                    Some(d) => (d.decode_finished || d.ring.len() >= 96_000, d.decode_failed),
+                    None => (false, false),
+                }
             };
-            if ready {
+            assert!(!failed, "primary deck decode failed while waiting");
+            if is_ready {
+                ready = true;
                 break;
             }
             sleep(Duration::from_millis(1)).await;
@@ -4473,7 +4510,9 @@ mod tests {
                 return Vec::new();
             };
             let mut buf = vec![0.0_f32; frames * channels];
-            fill_output_buffer(&mut buf, channels, &shared);
+            // Wait deterministically for dsp lock in tests so concurrent decoder pushes never
+            // turn a healthy stream into a spurious silent frame.
+            fill_output_buffer_deterministic(&mut buf, channels, &shared);
             buf
         }
 
@@ -4940,14 +4979,17 @@ mod tests {
         let mut rx = backend.subscribe();
         let mut events = Vec::new();
 
-        // Wait for initial 44.1 kHz default output stream to open.
-        for _ in 0..100 {
-            if backend.diagnostics().await.output_rate == 44_100 {
+        // Wait for initial 44.1 kHz default output stream to finish opening and start playing.
+        for _ in 0..500 {
+            let diag = backend.diagnostics().await;
+            if diag.available && diag.output_rate == 44_100 {
                 break;
             }
             sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(backend.diagnostics().await.output_rate, 44_100);
+        let diag_init = backend.diagnostics().await;
+        assert!(diag_init.available);
+        assert_eq!(diag_init.output_rate, 44_100);
 
         backend
             .send(AudioCommand::Load {
@@ -5036,13 +5078,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0_u8; 512];
-                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                read_http_request_head(&mut stream);
                 std::thread::sleep(Duration::from_millis(80));
                 let _ = std::io::Write::write_all(
                     &mut stream,
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 );
+                let _ = std::io::Write::flush(&mut stream);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 
@@ -5232,10 +5275,9 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0_u8; 512];
-                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                read_http_request_head(&mut stream);
                 let header =
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nContent-Type: audio/wav\r\n\r\n";
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10485760\r\nContent-Type: audio/wav\r\n\r\n";
                 if std::io::Write::write_all(&mut stream, header).is_err() {
                     disconnected_srv.store(true, Ordering::Release);
                     return;
@@ -5315,13 +5357,14 @@ mod tests {
                     workers.push(std::thread::spawn(move || {
                         let cur = act.fetch_add(1, Ordering::AcqRel) + 1;
                         max.fetch_max(cur, Ordering::AcqRel);
-                        let mut req_buf = [0_u8; 256];
-                        let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                        read_http_request_head(&mut stream);
                         std::thread::sleep(Duration::from_millis(50));
                         let _ = std::io::Write::write_all(
                             &mut stream,
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF",
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nRIFF",
                         );
+                        let _ = std::io::Write::flush(&mut stream);
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                         act.fetch_sub(1, Ordering::AcqRel);
                     }));
                 }
@@ -5483,5 +5526,128 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_bytes_cancellable_retries_stale_pooled_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream1, _)) = listener.accept() {
+                read_http_request_head(&mut stream1);
+                // Omit Connection: close so reqwest caches this socket in the keep-alive pool,
+                // then close immediately to trigger a stale-pool race on sequential requests.
+                let _ = std::io::Write::write_all(
+                    &mut stream1,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF",
+                );
+                let _ = std::io::Write::flush(&mut stream1);
+                drop(stream1);
+            }
+            if let Ok((mut stream2, _)) = listener.accept() {
+                read_http_request_head(&mut stream2);
+                let _ = std::io::Write::write_all(
+                    &mut stream2,
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nWAVE",
+                );
+                let _ = std::io::Write::flush(&mut stream2);
+                let _ = stream2.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
+        let client = reqwest::Client::new();
+        let (decode_err_tx, _decode_err_rx) = mpsc::channel(8);
+        let (ev_tx, _) = broadcast::channel(8);
+        let shared_dummy = Arc::new(SharedAudioState::new(TEST_RATE, true));
+
+        let (cancel1, _tx1) = CancelSignal::new();
+        let target1 = DecodeTarget {
+            load_generation: 1,
+            deck_id: 1,
+            cancel: cancel1,
+            shared: Arc::clone(&shared_dummy),
+            event_tx: ev_tx.clone(),
+            decode_err_tx: decode_err_tx.clone(),
+            stream_semaphore: Arc::clone(&sem),
+            allow_test_loopback: true,
+        };
+        let first =
+            fetch_bytes_cancellable(&client, &format!("http://{addr}/one.wav"), 1024, &target1)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(first, b"RIFF");
+
+        // Give the server worker a brief moment to drop stream1 while idle in the client pool.
+        sleep(Duration::from_millis(20)).await;
+
+        let (cancel2, _tx2) = CancelSignal::new();
+        let target2 = DecodeTarget {
+            load_generation: 1,
+            deck_id: 2,
+            cancel: cancel2,
+            shared: Arc::clone(&shared_dummy),
+            event_tx: ev_tx,
+            decode_err_tx,
+            stream_semaphore: sem,
+            allow_test_loopback: true,
+        };
+        let second =
+            fetch_bytes_cancellable(&client, &format!("http://{addr}/two.wav"), 1024, &target2)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(second, b"WAVE");
+        let _ = server.join();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mock_pump_frames_does_not_drop_audio_under_decoder_ring_contention() {
+        let dir = TestTempDir::new("pump_contention").unwrap();
+        let rate_44 = 44_100_u32;
+        let url = write_stereo_wav(
+            &dir.path().join("long44.wav"),
+            rate_44,
+            4 * rate_44 as usize,
+            0.5,
+            0.5,
+            1000.0,
+        );
+        let mock = MockOutputHost::new(vec![("Device 44k", 44_100)], Some(0));
+        let (backend, shared) = DesktopAudioBackend::new_with_output_host(
+            Arc::clone(&mock) as Arc<dyn OutputHost>,
+            OutputThreadConfig::default(),
+        )
+        .unwrap();
+
+        for _ in 0..500 {
+            let diag = backend.diagnostics().await;
+            if diag.available && diag.output_rate == 44_100 {
+                break;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(backend.diagnostics().await.available);
+
+        backend
+            .send(AudioCommand::Load {
+                url,
+                protocol: StreamProtocol::Progressive,
+                start_at_sec: 0.0,
+                autoplay: true,
+                meta: test_meta(1, 4_000),
+            })
+            .await
+            .unwrap();
+        wait_for_primary_ready(&shared).await;
+
+        for idx in 0..40 {
+            let pcm = mock.pump_frames(882);
+            assert!(
+                pcm.iter().any(|&s| s.abs() > 0.05),
+                "pump chunk {idx} unexpectedly silent under decoder ring contention"
+            );
+        }
     }
 }
