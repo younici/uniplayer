@@ -8,8 +8,8 @@
 import { argon2Sync } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { argon2id } from "hash-wasm";
-import { cleanCode, codeKeys, docId, formatCode, KDF_V1, loginProblem, normalizeLogin, openDoc, passwordBytes, passwordKeys, sealDoc, unwrapDek, wrapDek, type Argon2 } from "../src/main/sync/crypto.ts";
-import { between, capFor, mergeDocs, spread, type Doc } from "../src/main/sync/merge.ts";
+import { cleanCode, codeKeys, docId, formatCode, KDF_V1, loginProblem, normalizeLogin, openDoc, passwordBytes, passwordKeys, sealDoc, unwrapDek, wrapDek, type Argon2 } from "../old/src/main/sync/crypto.ts";
+import { between, capFor, mergeDocs, spread, type Doc } from "../old/src/main/sync/merge.ts";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 const nodeArgon: Argon2 = async (pw, salt, k) => argon2Sync("argon2id", { message: pw, nonce: salt, parallelism: k.p, tagLength: k.len, memory: k.m, passes: k.t });

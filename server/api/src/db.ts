@@ -1,12 +1,26 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const DATA = process.env.DATA_DIR ?? "./data";
-mkdirSync(join(DATA, "themes"), { recursive: true });
+function tryChmod(path: string, mode: number) {
+  try {
+    chmodSync(path, mode);
+  } catch {
+    /* ignore on filesystems or platforms without POSIX permission bits */
+  }
+}
 
-export const db = new DatabaseSync(join(DATA, "sc-player.db"));
+export const DATA = process.env.DATA_DIR ?? "./data";
+mkdirSync(DATA, { recursive: true, mode: 0o700 });
+mkdirSync(join(DATA, "themes"), { recursive: true, mode: 0o700 });
+// Enforce owner-only directory permissions regardless of process umask.
+tryChmod(DATA, 0o700);
+tryChmod(join(DATA, "themes"), 0o700);
+
+const DB_PATH = join(DATA, "sc-player.db");
+export const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;");
+for (const suffix of ["", "-wal", "-shm"]) tryChmod(DB_PATH + suffix, 0o600);
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS devices (
@@ -99,6 +113,11 @@ CREATE TABLE IF NOT EXISTS theme_votes (
   created INTEGER NOT NULL,
   PRIMARY KEY (theme, device, kind)
 );
+CREATE TABLE IF NOT EXISTS theme_report_ips (
+  theme TEXT NOT NULL REFERENCES themes(id) ON DELETE CASCADE,
+  ip TEXT NOT NULL,
+  PRIMARY KEY (theme, ip)
+);
 -- timed lyrics people made for a SoundCloud track, sent for the moderator; approved ones are shown in every app
 CREATE TABLE IF NOT EXISTS lyrics (
   id INTEGER PRIMARY KEY,
@@ -126,6 +145,7 @@ if (!columns("messages").includes("playlist")) db.exec("ALTER TABLE messages ADD
 // who decided on sent lyrics: the moderator's messenger device (when their app sent it) and which kind of key
 if (!columns("lyrics").includes("decided_by")) db.exec("ALTER TABLE lyrics ADD COLUMN decided_by INTEGER");
 if (!columns("lyrics").includes("decided_key")) db.exec("ALTER TABLE lyrics ADD COLUMN decided_key TEXT NOT NULL DEFAULT ''");
+for (const suffix of ["", "-wal", "-shm"]) tryChmod(DB_PATH + suffix, 0o600);
 
 export type Row = Record<string, string | number | null>;
 

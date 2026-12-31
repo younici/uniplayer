@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 
 const BASE = process.argv[2] ?? "http://127.0.0.1:8080";
 
-async function api(method: string, path: string, opts: { secret?: string; admin?: string; body?: unknown; raw?: Buffer } = {}) {
-  const headers: Record<string, string> = {};
+async function api(method: string, path: string, opts: { secret?: string; admin?: string; body?: unknown; raw?: Buffer; headers?: Record<string, string> } = {}) {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (opts.secret) headers.authorization = `Bearer ${opts.secret}`;
   if (opts.admin) headers.authorization = `Admin ${opts.admin}`;
   if (opts.body !== undefined) headers["content-type"] = "application/json";
@@ -156,12 +156,27 @@ assert.equal((await api("POST", `/v1/themes/${th.id}/like`, { secret: b.secret }
 await api("POST", `/v1/themes/${th.id}/install`, { secret: b.secret });
 assert.equal((await api("POST", `/v1/themes/${th.id}/install`, { secret: b.secret })).body.installs, 1);
 
-// three reports hide it
+// three reports from distinct IPs hide it; single-IP Sybil reports must not auto-hide
 const c = (await api("POST", "/v1/register", { body: {} })).body;
 const d = (await api("POST", "/v1/register", { body: {} })).body;
-for (const s of [b, c, d]) await api("POST", `/v1/themes/${th.id}/report`, { secret: s.secret, body: { reason: "test" } });
-assert.equal((await api("GET", "/v1/themes")).body.themes.length, 0);
+if (process.env.TRUST_PROXY === "1") {
+  const reportIps = ["198.51.100.1", "198.51.100.2", "198.51.100.3"];
+  const reporters = [b, c, d];
+  for (let i = 0; i < reporters.length; i++) {
+    await api("POST", `/v1/themes/${th.id}/report`, {
+      secret: reporters[i]!.secret,
+      body: { reason: "test" },
+      headers: { "x-forwarded-for": reportIps[i]! },
+    });
+  }
+  assert.equal((await api("GET", "/v1/themes")).body.themes.length, 0);
+} else {
+  for (const s of [b, c, d]) await api("POST", `/v1/themes/${th.id}/report`, { secret: s.secret, body: { reason: "test" } });
+  assert.equal((await api("GET", "/v1/themes")).body.themes.length, 1, "same-IP reports must not auto-hide");
+}
 if (process.env.ADMIN_TOKEN) {
+  // moderators can inspect a theme directly with Authorization: Admin
+  assert.equal((await api("GET", `/v1/themes/${th.id}`, { admin: process.env.ADMIN_TOKEN })).status, 200);
   const reported = (await api("GET", "/v1/admin/themes", { admin: process.env.ADMIN_TOKEN })).body.themes[0];
   assert.equal(reported.reports, 3);
   // who reported it, with their code
@@ -256,8 +271,8 @@ assert.equal((await api("GET", "/v1/me", { secret: a.secret })).status, 401);
 // ---- sync and accounts: the app's own crypto against the server -----------------------------------------------------
 {
   const { argon2Sync } = await import("node:crypto");
-  const k = await import("../../../src/main/sync/crypto.ts");
-  const argon2: import("../../../src/main/sync/crypto.ts").Argon2 = async (pw, salt, kdf) => argon2Sync("argon2id", { message: pw, nonce: salt, parallelism: 1, tagLength: 32, memory: kdf.m, passes: kdf.t });
+  const k = await import("../../../old/src/main/sync/crypto.ts");
+  const argon2: import("../../../old/src/main/sync/crypto.ts").Argon2 = async (pw, salt, kdf) => argon2Sync("argon2id", { message: pw, nonce: salt, parallelism: 1, tagLength: 32, memory: kdf.m, passes: kdf.t });
   const req = async (method: string, path: string, o: { write?: string; session?: string; body?: unknown; raw?: Buffer; headers?: Record<string, string> } = {}) => {
     const headers: Record<string, string> = { ...o.headers };
     if (o.write) headers["x-vault-write"] = o.write;

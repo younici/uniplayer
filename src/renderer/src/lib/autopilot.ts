@@ -6,6 +6,12 @@ export type { AutopilotScoreBreakdown, AutopilotScoringVersion };
 /** How long explicitly rejected/dismissed autopilot tracks stay suppressed (14 days). */
 export const AUTOPILOT_REJECTED_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
+/** Default number of new recommendations over which a "Less like this" soft artist penalty decays. */
+export const SOFT_ARTIST_PENALTY_DURATION = 5;
+
+/** Maximum score penalty applied to a soft-penalized artist at full remaining duration (`5/5`). */
+export const SOFT_ARTIST_PENALTY_WEIGHT = 2.5;
+
 /** Canonical high-level genre families mapped from SoundCloud's free-text genre strings. */
 export type GenreFamily =
   | "hiphop"
@@ -31,6 +37,7 @@ export interface RankedAutopilotCandidate {
   seedIds: number[];
   genreFamily: GenreFamily | null;
   breakdown: AutopilotScoreBreakdown;
+  stationDeviationReason?: string | null;
 }
 
 const ALTERED_RE =
@@ -330,6 +337,139 @@ export function primaryArtistKey(track: { artist: string; user?: { id: number };
 
   if (normalized) return normalized;
   return raw || `u:${track.user?.id ?? track.userId ?? 0}`;
+}
+
+const ARTIST_COLLAB_SPLIT_RE =
+  /(?:\s*[,;/+]\s*|\s+(?:x|&|vs\.?|with|(?:feat|ft|featuring|prod(?:\.\s*by|\s+by)?)\b\.?)\s*|\s*[[({]\s*(?:feat|ft|featuring|prod(?:\.\s*by|\s+by)?)\b\.?\s*)/i;
+
+const TITLE_FEAT_SEGMENT_RE = /(?:^|[\s[({])(?:feat|ft|featuring)\b\.?\s+([^()[\]{}]+)/gi;
+
+const normalizeSingleArtistToken = (token: string): string => {
+  const cleaned = token
+    .replace(/[\])}]+\s*$/g, "")
+    .replace(/\s*[-–—]\s*topic\s*$/i, "")
+    .trim();
+  if (!cleaned) return "";
+  return primaryArtistKey({ artist: cleaned });
+};
+
+/**
+ * Returns `seed.user.id` ONLY when the uploader's username matches `stationArtistKey` (confirming
+ * the account belongs to the artist rather than a label, distributor, or repost channel).
+ */
+export function resolveStationUserId(seed: Track, stationArtistKey?: string | null): number | null {
+  if (!seed.user || !Number.isFinite(seed.user.id) || seed.user.id <= 0) return null;
+  const target = stationArtistKey ? normalizeSingleArtistToken(stationArtistKey) : primaryArtistKey(seed);
+  if (!target) return null;
+  const uploaderKey = normalizeSingleArtistToken(seed.user.username);
+  return uploaderKey && uploaderKey === target ? seed.user.id : null;
+}
+
+/**
+ * Returns `true` when `track` belongs to `stationArtistKey` via primary artist, credited
+ * collaborations in `artist` or `feat.`/`ft.` credits in `title`, or a confirmed artist
+ * `user.id` whose uploader name agrees with `track.artist` (never matching label uploads to
+ * unrelated credited artists).
+ */
+export function isArtistMatch(
+  track: Track,
+  stationArtistKey: string | null | undefined,
+  confirmedUserId?: number | null,
+): boolean {
+  if (!stationArtistKey) return false;
+  const targetKey = normalizeSingleArtistToken(stationArtistKey);
+  if (!targetKey) return false;
+
+  if (primaryArtistKey(track) === targetKey) return true;
+
+  if (track.artist) {
+    const parts = track.artist.split(ARTIST_COLLAB_SPLIT_RE);
+    for (const part of parts) {
+      if (normalizeSingleArtistToken(part) === targetKey) return true;
+    }
+  }
+
+  if (track.title) {
+    TITLE_FEAT_SEGMENT_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TITLE_FEAT_SEGMENT_RE.exec(track.title)) !== null) {
+      const segment = (match[1] ?? "").replace(TRAILING_NOISE_RE, " ").trim();
+      if (!segment) continue;
+      const parts = segment.split(ARTIST_COLLAB_SPLIT_RE);
+      for (const part of parts) {
+        if (normalizeSingleArtistToken(part) === targetKey) return true;
+      }
+    }
+  }
+
+  if (
+    typeof confirmedUserId === "number" &&
+    Number.isFinite(confirmedUserId) &&
+    confirmedUserId > 0 &&
+    track.user?.id === confirmedUserId
+  ) {
+    const uploaderKey = normalizeSingleArtistToken(track.user.username);
+    const trackArtistNorm = track.artist.trim() ? primaryArtistKey(track) : uploaderKey;
+    if (uploaderKey && trackArtistNorm === uploaderKey) return true;
+  }
+
+  return false;
+}
+
+const normalizePenaltyArtistKey = (artistKey: string): string => artistKey.trim().toLowerCase();
+
+/**
+ * Sets or refreshes a soft decaying session penalty for `artistKey` (default 5 new recommendations).
+ * Repeating on the same artist refreshes up to `duration` without stacking unboundedly.
+ */
+export function applySoftArtistPenalty(
+  map: Map<string, number>,
+  artistKey: string,
+  duration = SOFT_ARTIST_PENALTY_DURATION,
+): Map<string, number> {
+  const key = normalizePenaltyArtistKey(artistKey);
+  if (!key || !Number.isFinite(duration) || duration <= 0) return map;
+  const count = Math.min(SOFT_ARTIST_PENALTY_DURATION, Math.max(1, Math.floor(duration)));
+  const prev = map.get(key) ?? 0;
+  map.set(key, Math.max(prev, count));
+  return map;
+}
+
+/**
+ * Restores an artist's soft penalty count to `previousRemaining` (or deletes it when `<= 0`)
+ * when undoing a "Less like this" action.
+ */
+export function revertSoftArtistPenalty(
+  map: Map<string, number>,
+  artistKey: string,
+  previousRemaining = 0,
+): Map<string, number> {
+  const key = normalizePenaltyArtistKey(artistKey);
+  if (!key) return map;
+  if (!Number.isFinite(previousRemaining) || previousRemaining <= 0) {
+    map.delete(key);
+  } else {
+    map.set(key, Math.min(SOFT_ARTIST_PENALTY_DURATION, Math.floor(previousRemaining)));
+  }
+  return map;
+}
+
+/**
+ * Decrements every active soft artist penalty by `pickedCount` (default 1) after new
+ * recommendations are emitted, deleting entries that reach 0 so the artist becomes available again.
+ */
+export function decaySoftArtistPenalties(map: Map<string, number>, pickedCount = 1): Map<string, number> {
+  if (!Number.isFinite(pickedCount) || pickedCount <= 0 || map.size === 0) return map;
+  const step = Math.floor(pickedCount);
+  if (step <= 0) return map;
+  for (const [key, remaining] of [...map.entries()]) {
+    if (!Number.isFinite(remaining) || remaining <= step) {
+      map.delete(key);
+    } else {
+      map.set(key, remaining - step);
+    }
+  }
+  return map;
 }
 
 /**
@@ -632,6 +772,7 @@ export interface RankAutopilotOptions {
   recentTitleKeys: Set<string>;
   tailArtists: string[];
   skippedArtists: Map<string, number>;
+  softPenalizedArtists?: Map<string, number>;
   penalizedGenreFamilies?: Map<string, number>;
   penalizedTags?: Map<string, number>;
   keyOf?: (track: Track) => string;
@@ -653,6 +794,12 @@ export interface RankAutopilotOptions {
   preferFullPlayable?: boolean;
   maxPerArtist?: number;
   cooldownWindow?: number;
+  stationArtistKey?: string | null;
+  stationUserId?: number | null;
+  stationAutoCount?: number;
+  stationPrimaryCount?: number;
+  lastPickedWasGuest?: boolean;
+  lastGuestGlobalSlot?: number | null;
 }
 
 export interface OrderBatchOptions {
@@ -927,18 +1074,53 @@ export function rankAutopilotCandidatesDetailed(
     }
   }
 
+  const stationKey = opts.stationArtistKey ? normalizeSingleArtistToken(opts.stationArtistKey) : "";
+  const isStationMode = stationKey.length > 0;
+
   let candidateEntries = entries;
   if (mode === "discovery" && opts.likedIds && opts.likedIds.size > 0) {
-    const nonLiked = entries.filter((entry) => !entry.isLiked);
-    if (nonLiked.length >= limit) {
-      candidateEntries = nonLiked;
+    if (isStationMode) {
+      const primaryEntries = entries.filter((entry) =>
+        isArtistMatch(entry.track, stationKey, opts.stationUserId),
+      );
+      const guestEntries = entries.filter(
+        (entry) => !isArtistMatch(entry.track, stationKey, opts.stationUserId),
+      );
+      const unlikedPrimary = primaryEntries.filter((entry) => !entry.isLiked);
+      const unlikedGuests = guestEntries.filter((entry) => !entry.isLiked);
+      const keepPrimary =
+        unlikedPrimary.length >= Math.ceil(limit * 0.9) ? unlikedPrimary : primaryEntries;
+      const keepGuests =
+        unlikedGuests.length >= Math.max(1, Math.ceil(limit * 0.1)) ? unlikedGuests : guestEntries;
+      candidateEntries = [...keepPrimary, ...keepGuests];
+    } else {
+      const nonLiked = entries.filter((entry) => !entry.isLiked);
+      if (nonLiked.length >= limit) {
+        candidateEntries = nonLiked;
+      }
     }
   }
 
   if (isV3 && preferFullPlayable) {
-    const okOnly = candidateEntries.filter((entry) => entry.track.playability === "ok");
-    if (okOnly.length >= limit) {
-      candidateEntries = okOnly;
+    if (isStationMode) {
+      const primaryEntries = candidateEntries.filter((entry) =>
+        isArtistMatch(entry.track, stationKey, opts.stationUserId),
+      );
+      const guestEntries = candidateEntries.filter(
+        (entry) => !isArtistMatch(entry.track, stationKey, opts.stationUserId),
+      );
+      const primaryOk = primaryEntries.filter((entry) => entry.track.playability === "ok");
+      const guestOk = guestEntries.filter((entry) => entry.track.playability === "ok");
+      const keepPrimary =
+        primaryOk.length >= Math.max(1, Math.ceil(limit * 0.9)) ? primaryOk : primaryEntries;
+      const keepGuests =
+        guestOk.length >= Math.max(1, Math.ceil(limit * 0.1)) ? guestOk : guestEntries;
+      candidateEntries = [...keepPrimary, ...keepGuests];
+    } else {
+      const okOnly = candidateEntries.filter((entry) => entry.track.playability === "ok");
+      if (okOnly.length >= limit) {
+        candidateEntries = okOnly;
+      }
     }
   }
 
@@ -950,6 +1132,16 @@ export function rankAutopilotCandidatesDetailed(
       if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) continue;
       const norm = collapseWords(stripDiacritics(rawTag));
       if (norm) penalizedTags.set(norm, (penalizedTags.get(norm) ?? 0) + w);
+    }
+  }
+  const localSoftPenalties = new Map<string, number>();
+  if (opts.softPenalizedArtists) {
+    for (const [rawKey, rawRemaining] of opts.softPenalizedArtists) {
+      if (typeof rawRemaining !== "number" || !Number.isFinite(rawRemaining) || rawRemaining <= 0) continue;
+      const norm = normalizePenaltyArtistKey(rawKey);
+      if (!norm) continue;
+      const clamped = Math.min(SOFT_ARTIST_PENALTY_DURATION, rawRemaining);
+      localSoftPenalties.set(norm, Math.max(localSoftPenalties.get(norm) ?? 0, clamped));
     }
   }
 
@@ -1031,8 +1223,11 @@ export function rankAutopilotCandidatesDetailed(
       }
     }
 
+    const isStationPrimary = isStationMode && isArtistMatch(entry.track, stationKey, opts.stationUserId);
+
     const isOutlier =
       isV3 &&
+      !isStationPrimary &&
       singleUniqueSeedLowRank &&
       !hasFamilyMatch &&
       tagMatches === 0 &&
@@ -1047,6 +1242,7 @@ export function rankAutopilotCandidatesDetailed(
       seedGroups,
       tagMatches,
       scriptMismatch,
+      isStationPrimary,
       isOutlier,
     };
   });
@@ -1068,6 +1264,7 @@ export function rankAutopilotCandidatesDetailed(
       seedGroups,
       tagMatches,
       scriptMismatch,
+      isStationPrimary,
     }) => {
       const { track } = entry;
       const candGenre = track.genre ? collapseWords(stripDiacritics(track.genre)) : "";
@@ -1207,10 +1404,20 @@ export function rankAutopilotCandidatesDetailed(
       if (isValidTrackId(id) && !seedIds.includes(id)) seedIds.push(id);
     }
 
+    const isWorthyGuest =
+      !isStationPrimary &&
+      skipPenalty >= 0 &&
+      scriptPenalty >= 0 &&
+      !hardGenreMismatch &&
+      playabilityBonus >= 0 &&
+      score > 0;
+
     return {
       ...entry,
       seedIds,
       genreFamily: candFamily,
+      isStationPrimary,
+      isWorthyGuest,
       breakdown: {
         rrf,
         coOccurrence,
@@ -1222,6 +1429,7 @@ export function rankAutopilotCandidatesDetailed(
         scriptPenalty,
         popularityPenalty,
         skipPenalty,
+        softArtistPenalty: 0,
         artistBoost,
         total: score,
       },
@@ -1236,50 +1444,163 @@ export function rankAutopilotCandidatesDetailed(
   const artistCounts = new Map<string, number>();
   const pool = [...scored];
 
+  let stationAutoCount = Math.max(0, Math.floor(opts.stationAutoCount ?? 0));
+  let stationPrimaryCount = Math.min(
+    stationAutoCount,
+    Math.max(0, Math.floor(opts.stationPrimaryCount ?? stationAutoCount)),
+  );
+  let prevWasGuest = Boolean(opts.lastPickedWasGuest);
+  const rawLastGuestSlot = opts.lastGuestGlobalSlot;
+  let lastGuestGlobalSlot: number | null =
+    typeof rawLastGuestSlot === "number" &&
+    Number.isFinite(rawLastGuestSlot) &&
+    rawLastGuestSlot >= 0 &&
+    Math.floor(rawLastGuestSlot) < stationAutoCount
+      ? Math.floor(rawLastGuestSlot)
+      : prevWasGuest && stationAutoCount > 0
+        ? stationAutoCount - 1
+        : null;
+  const guestsInBlock = new Map<number, number>();
+  if (lastGuestGlobalSlot !== null) {
+    guestsInBlock.set(Math.floor(lastGuestGlobalSlot / 10), 1);
+  }
+
   while (selected.length < limit && pool.length > 0) {
     const cooldownWindow = cooldownSize > 0 ? recentArtists.slice(-cooldownSize) : [];
-    const collectEligible = (predicate: (candidate: (typeof pool)[number]) => boolean) => {
+    const softPenaltiesByPoolIdx =
+      localSoftPenalties.size > 0
+        ? pool.map((candidate) => {
+            const rem = lookupArtistMap(localSoftPenalties, candidate.artist, candidate.rawArtist);
+            if (rem <= 0) return 0;
+            return (
+              -SOFT_ARTIST_PENALTY_WEIGHT *
+              (Math.min(SOFT_ARTIST_PENALTY_DURATION, rem) / SOFT_ARTIST_PENALTY_DURATION)
+            );
+          })
+        : null;
+
+    const collectEligible = (predicate: (candidate: (typeof pool)[number], index: number) => boolean) => {
       const indices: number[] = [];
       for (let i = 0; i < pool.length; i++) {
-        if (predicate(pool[i]!)) indices.push(i);
+        if (predicate(pool[i]!, i)) indices.push(i);
       }
       return indices;
     };
 
-    let eligible = collectEligible((candidate) => {
+    const guestFitsCapAndCooldown = (candidate: (typeof pool)[number]): boolean => {
       if (!candidate.artist) return true;
       const inCooldown = cooldownWindow.includes(candidate.artist);
       const atCap = (artistCounts.get(candidate.artist) ?? 0) >= maxPerArtist;
       return !inCooldown && !atCap;
-    });
-    // Relax maxPerArtist first while keeping the cooldown window intact.
-    if (eligible.length === 0) {
-      eligible = collectEligible((candidate) => !candidate.artist || !cooldownWindow.includes(candidate.artist));
+    };
+
+    let eligible: number[];
+    let deviationReason: string | null = null;
+
+    if (isStationMode) {
+      const globalSlot = stationAutoCount;
+      const currentBlock = Math.floor(globalSlot / 10);
+      const guestsSoFar = stationAutoCount - stationPrimaryCount;
+      const maxGuestsSoFar = currentBlock + 1;
+      const primaryIndices = collectEligible((candidate) => candidate.isStationPrimary);
+
+      if (primaryIndices.length > 0) {
+        const guestAllowedNow =
+          globalSlot >= 3 &&
+          !prevWasGuest &&
+          guestsSoFar < maxGuestsSoFar &&
+          (guestsInBlock.get(currentBlock) ?? 0) === 0 &&
+          (lastGuestGlobalSlot === null || globalSlot - lastGuestGlobalSlot >= 6);
+
+        if (guestAllowedNow) {
+          eligible = collectEligible((candidate, i) => {
+            if (candidate.isStationPrimary) return true;
+            const soft = softPenaltiesByPoolIdx ? softPenaltiesByPoolIdx[i]! : 0;
+            return candidate.isWorthyGuest && soft === 0 && guestFitsCapAndCooldown(candidate);
+          });
+        } else {
+          eligible = primaryIndices;
+        }
+      } else {
+        deviationReason = "primary_catalog_exhausted";
+        eligible = collectEligible((candidate, i) => {
+          const soft = softPenaltiesByPoolIdx ? softPenaltiesByPoolIdx[i]! : 0;
+          return candidate.isWorthyGuest && soft === 0 && guestFitsCapAndCooldown(candidate);
+        });
+        if (eligible.length === 0) {
+          eligible = collectEligible((candidate) => guestFitsCapAndCooldown(candidate));
+        }
+        if (eligible.length === 0) {
+          eligible = collectEligible((candidate) => !candidate.artist || !cooldownWindow.includes(candidate.artist));
+        }
+        if (eligible.length === 0) {
+          eligible = pool.map((_, i) => i);
+        }
+      }
+    } else {
+      eligible = collectEligible((candidate) => guestFitsCapAndCooldown(candidate));
+      // Relax maxPerArtist first while keeping the cooldown window intact.
+      if (eligible.length === 0) {
+        eligible = collectEligible((candidate) => !candidate.artist || !cooldownWindow.includes(candidate.artist));
+      }
+      // Relax the artist cooldown only when every remaining candidate is inside the cooldown window.
+      if (eligible.length === 0) {
+        eligible = pool.map((_, i) => i);
+      }
     }
-    // Relax the artist cooldown only when every remaining candidate is inside the cooldown window.
-    if (eligible.length === 0) {
-      eligible = pool.map((_, i) => i);
+
+    if (softPenaltiesByPoolIdx) {
+      eligible.sort((a, b) => {
+        const diff = pool[b]!.score + softPenaltiesByPoolIdx[b]! - (pool[a]!.score + softPenaltiesByPoolIdx[a]!);
+        return diff !== 0 ? diff : a - b;
+      });
     }
+
+    const effectiveScore = (poolIndex: number): number =>
+      pool[poolIndex]!.score + (softPenaltiesByPoolIdx ? softPenaltiesByPoolIdx[poolIndex]! : 0);
 
     const idx =
       scoringVersion === "v3"
-        ? sampleSoftmaxIndex(eligible, (poolIndex) => pool[poolIndex]!.score, temperature, softmaxTopK(mode), rng)
+        ? sampleSoftmaxIndex(eligible, effectiveScore, temperature, softmaxTopK(mode), rng)
         : eligible[0]!;
 
+    const pickedSoftPenalty = softPenaltiesByPoolIdx ? softPenaltiesByPoolIdx[idx]! : 0;
     const [picked] = pool.splice(idx, 1);
+    const pickedTotal = picked!.score + pickedSoftPenalty;
     selected.push({
       track: picked!.track,
       seedIds: picked!.seedIds,
       genreFamily: picked!.genreFamily,
-      breakdown: picked!.breakdown,
+      breakdown: {
+        ...picked!.breakdown,
+        softArtistPenalty: pickedSoftPenalty,
+        total: pickedTotal,
+      },
+      ...(deviationReason !== null ? { stationDeviationReason: deviationReason } : {}),
     });
     recentArtists.push(picked!.artist);
-    if (picked!.artist) {
+    if (picked!.artist && (!isStationMode || !picked!.isStationPrimary)) {
       artistCounts.set(picked!.artist, (artistCounts.get(picked!.artist) ?? 0) + 1);
+    }
+    if (isStationMode) {
+      const pickedIsPrimary = picked!.isStationPrimary;
+      const pickedSlot = stationAutoCount;
+      stationAutoCount++;
+      if (pickedIsPrimary) {
+        stationPrimaryCount++;
+      } else {
+        lastGuestGlobalSlot = pickedSlot;
+        const pickedBlock = Math.floor(pickedSlot / 10);
+        guestsInBlock.set(pickedBlock, (guestsInBlock.get(pickedBlock) ?? 0) + 1);
+      }
+      prevWasGuest = !pickedIsPrimary;
+    }
+    if (localSoftPenalties.size > 0) {
+      decaySoftArtistPenalties(localSoftPenalties, 1);
     }
   }
 
-  if (isV3 && selected.length > 2) {
+  if (isV3 && !isStationMode && selected.length > 2) {
     const order = orderCoherentIndices(
       selected.map((item) => item.track),
       { tailArtists: opts.tailArtists, cooldownWindow: cooldownSize, keyOf },
@@ -1296,4 +1617,28 @@ export function rankAutopilotCandidatesDetailed(
  */
 export function rankAutopilotCandidates(seedLists: Track[][], opts: RankAutopilotOptions): Track[] {
   return rankAutopilotCandidatesDetailed(seedLists, opts).map((item) => item.track);
+}
+
+/**
+ * Ranks a single fallback candidate pool (such as shuffled user likes or downloaded offline tracks)
+ * using zero RRF weight so arbitrary storage/page order does not override playability, genre vibe,
+ * `rejectedIds`, `softPenalizedArtists`, or station pacing rules.
+ */
+export function rankFallbackCandidatesDetailed(
+  tracks: Track[],
+  opts: RankAutopilotOptions,
+): RankedAutopilotCandidate[] {
+  if (tracks.length === 0) return [];
+  return rankAutopilotCandidatesDetailed([tracks], {
+    ...opts,
+    seedWeights: opts.seedWeights ?? [0],
+  });
+}
+
+/**
+ * Ranks a single fallback candidate pool (`likes`, `offline`, etc.) while enforcing `rejectedIds`,
+ * `softPenalizedArtists`, and station pacing rules.
+ */
+export function rankFallbackCandidates(tracks: Track[], opts: RankAutopilotOptions): Track[] {
+  return rankFallbackCandidatesDetailed(tracks, opts).map((item) => item.track);
 }

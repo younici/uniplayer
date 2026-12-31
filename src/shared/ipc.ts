@@ -460,7 +460,7 @@ export interface InvokeMap {
   "clipboard:write": (text: string) => void;
   "clipboard:read": () => string;
 
-  "player:state": (info: PlayerInfo) => void;
+  "player:state": (info: PlayerInfo, labels?: { appName: string; openOnSoundCloud: string }) => void;
   "hotkeys:suspend": (suspended: boolean) => void;
   "app:info": () => AppInfo;
   /** quit and start again (a setting that only takes effect at start) */

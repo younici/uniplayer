@@ -97,6 +97,7 @@ async function withScenario(scenarioName, createPage, fn) {
 }
 
 async function createMobilePage(browser, {
+  mobile = true,
   width = 393,
   height = 851,
   language = "uk",
@@ -107,8 +108,8 @@ async function createMobilePage(browser, {
   initialFail = null,
 } = {}) {
   const page = await browser.newPage({
-    viewport: { width, height }, hasTouch: true, isMobile: true, deviceScaleFactor: 1,
-    userAgent: USER_AGENT,
+    viewport: { width, height }, hasTouch: mobile, isMobile: mobile, deviceScaleFactor: 1,
+    userAgent: mobile ? USER_AGENT : undefined,
     reducedMotion, locale: language, serviceWorkers: "block",
   });
   page.setDefaultTimeout(5500);
@@ -1159,8 +1160,56 @@ async function androidRegressions(browser) {
   );
 }
 
+/** Check filtered queue actions through the real player store in both shells. */
+async function filteredQueue(browser, mobile) {
+  const label = mobile ? "touch" : "desktop";
+  await withScenario("filtered queue " + label, () => createMobilePage(browser, {
+    width: mobile ? 393 : 1440, height: mobile ? 851 : 960, language: "en", mobile,
+  }), async (page, errors) => {
+    await page.goto(origin + "/?sc-debug");
+    await page.locator(mobile ? ".m-tabs" : ".s-shell").waitFor();
+    const initial = await page.evaluate(() => {
+      const queue = Array.from({ length: 9 }, (_, i) => ({
+        id: 200 + i, title: "Song " + i, artist: "Artist " + i, user: { id: i + 1, username: "Artist " + i },
+        durationMs: 181000, artworkUrl: null, waveformUrl: null, permalinkUrl: "", playability: "ok",
+      }));
+      window.__sc.useUi.setState({ sideQueue: true });
+      window.__sc.usePlayer.setState({
+        status: "paused", queue, original: queue, pending: [], duration: 181, index: 0, autoFrom: 2,
+        source: { kind: "static" },
+      });
+      return queue.map((t) => t.id);
+    });
+    if (mobile) {
+      await page.locator(".m-mini-main").tap();
+      await page.locator(".m-np-body .s-pp").waitFor();
+      await page.locator(".m-np-tab").nth(2).tap();
+    }
+    const panel = page.locator(mobile ? ".m-queue" : ".s-queue");
+    const act = (button) => mobile ? button.tap() : button.click();
+    const ids = () => page.evaluate(() => window.__sc.usePlayer.getState().queue.map((t) => t.id));
+    await act(panel.locator(".queue-filter"));
+    const input = panel.locator("input[type=search]");
+    await input.fill("Song 1");
+    await panel.locator(".s-qi").first().waitFor();
+    assert.equal(await panel.locator('[data-queue-action="dislike"]').count(), 0, "manual item");
+    await input.fill("Song 6");
+    const row = panel.locator(".s-qi").filter({ hasText: "Song 6" });
+    if (!mobile) await row.hover();
+    await act(row.locator('[data-queue-action="dislike"]'));
+    assert.deepEqual(await ids(), initial.filter((id) => id !== 206));
+    await act(page.locator(".toast-host button").filter({ hasText: "Undo" }));
+    assert.deepEqual(await ids(), initial);
+    assert.equal(await page.evaluate(() => window.__sc.usePlayer.getState().index), 0);
+    assert.deepEqual(errors, []);
+    console.log("OK filtered queue, 6/6 neighbors and Undo", label);
+  });
+}
+
 const browser = await chromium.launch();
 try {
+  await filteredQueue(browser, false);
+  await filteredQueue(browser, true);
   await androidRegressions(browser);
   await connectEmptyLocalQueue(browser);
   await offlineColdStart(browser);

@@ -9,7 +9,7 @@ import { useT, dateLocale } from "@/i18n";
 import { getAutopilotTrackDebugSummary } from "@/lib/autopilot-telemetry";
 import { duration } from "@/lib/format";
 import { connectActions, useConnect } from "@/state/connect";
-import { player, usePlayer } from "@/state/player";
+import { isManualQueueTrack, player, usePlayer } from "@/state/player";
 import { useRoom } from "@/state/room";
 import { useSettings } from "@/state/settings";
 import { useUi } from "@/state/ui";
@@ -208,6 +208,7 @@ function MoveHandle({ track, index, open, mark, onTouchDrag }: {
 
 function Item({ track, index, alt, isAuto, dragging, over, drag, touch, openMove, mark, onTouchDrag }: { touch: boolean; openMove(): void; mark(target: number | null): void; onTouchDrag(active: boolean): void; track: Track; index: number; alt: boolean; isAuto: boolean; dragging: boolean; over: boolean; drag: { start: () => void; over: () => void; drop: () => void; end: () => void } }) {
   const t = useT();
+  const toast = useUi((s) => s.showToast);
   const onKey = (e: KeyboardEvent) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter") player.jumpTo(index);
@@ -256,11 +257,15 @@ function Item({ track, index, alt, isAuto, dragging, over, drag, touch, openMove
         {isAuto && (
           <button
             type="button"
+            data-queue-action="dislike"
             aria-label={`${t.autopilotDislike}: ${track.title}`}
             title={t.autopilotDislike}
             onClick={(e) => {
               e.stopPropagation();
-              player.dislikeAutopilotTrack(index);
+              const undo: (() => void) | null | void = player.dislikeAutopilotTrack(index);
+              if (typeof undo === "function") {
+                toast(t.autopilotDislikedToast, { label: t.undo, onClick: undo });
+              }
             }}
             className="grid h-6 w-6 place-items-center rounded-md text-[var(--s-dim)] hover:text-text max-md:h-8 max-md:w-8"
           >
@@ -269,6 +274,7 @@ function Item({ track, index, alt, isAuto, dragging, over, drag, touch, openMove
         )}
         <button
           type="button"
+          data-queue-action="remove"
           aria-label={`${t.remove}: ${track.title}`}
           title={t.remove}
           onClick={(e) => {
@@ -519,7 +525,7 @@ export function QueueList({ showActions = false }: { showActions?: boolean }) {
   const current = queue[index];
 
   const more = queue.length - (index + 1) + pending;
-  const autoHeaderAt = autoFrom >= 0 ? upcoming.find((i) => i >= autoFrom) : -1;
+  const autoHeaderAt = autoFrom >= 0 ? upcoming.find((i) => i >= autoFrom && !isManualQueueTrack(queue[i]!)) : -1;
   const moveTo = (to: number) => {
     if (move && queue[move.index] === move.track) player.move(move.index, to);
     setMove(null);
@@ -588,7 +594,7 @@ export function QueueList({ showActions = false }: { showActions?: boolean }) {
                   track={track}
                   index={qi}
                   alt={substitute && track.playability !== "ok"}
-                  isAuto={autoFrom >= 0 && qi >= autoFrom}
+                  isAuto={autoFrom >= 0 && qi >= autoFrom && !isManualQueueTrack(track)}
                   dragging={drag === qi || activeTouchDrag === qi}
                   touch={touch}
                   openMove={() => setMove({ track, index: qi })}

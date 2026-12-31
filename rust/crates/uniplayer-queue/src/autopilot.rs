@@ -14,6 +14,12 @@ use uniplayer_types::{AutopilotMode, AutopilotRejected, Playability, Track};
 /// How long explicitly rejected or dismissed autopilot tracks stay suppressed (14 days).
 pub const AUTOPILOT_REJECTED_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
+/// Default number of new recommendations over which a "Less like this" soft artist penalty decays.
+pub const SOFT_ARTIST_PENALTY_DURATION: u32 = 5;
+
+/// Maximum score penalty applied to a soft-penalized artist at full remaining duration (`5/5`).
+pub const SOFT_ARTIST_PENALTY_WEIGHT: f64 = 2.5;
+
 /// Scoring algorithm version used by Autopilot ranking (`V2` legacy baseline vs `V3` rebalanced).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AutopilotScoringVersion {
@@ -124,6 +130,8 @@ pub struct AutopilotScoreBreakdown {
     pub popularity_penalty: f64,
     /// Early-skip penalty for the artist.
     pub skip_penalty: f64,
+    /// Soft decaying "Less like this" session penalty for the artist.
+    pub soft_artist_penalty: f64,
     /// In-session artist like boost.
     pub artist_boost: f64,
     /// Total candidate score (including v2 jitter when scoring in v2 mode).
@@ -141,6 +149,8 @@ pub struct RankedAutopilotCandidate {
     pub genre_family: Option<GenreFamily>,
     /// Component-level score breakdown.
     pub breakdown: AutopilotScoreBreakdown,
+    /// Optional reason when station pacing deviated from the primary artist (e.g. `"primary_catalog_exhausted"`).
+    pub station_deviation_reason: Option<String>,
 }
 
 const ALTERED_PATTERN: &str = r"(?i)\b(?:slowed|slowedreverb|sped\s*up|speed\s*up|spedup|nightcore|daycore|8d|reverb|bass\s*boost(?:ed)?|tik\s*tok\s+version|pitched|chopped\s*(?:&|and|n)\s*screwed|karaoke|instrumental|a\s*capp?ella|acapella|cover|live\s+(?:at|version))\b|(?:замедлен|ускорен|реверб|бас{1,2}\s*буст|караоке|минус|акапел+а)";
@@ -227,6 +237,11 @@ const ARTIST_SEP_TAIL_PATTERN: &str = r"(?:\s*[,;]\s*|\s+/\s+).*$";
 
 const ARTIST_TOPIC_TAIL_PATTERN: &str = r"(?i)\s*[-–—]\s*topic\s*$";
 
+const ARTIST_COLLAB_SPLIT_PATTERN: &str = r"(?i)(?:\s*[,;/+]\s*|\s+(?:x|&|vs\.?|with|(?:feat|ft|featuring|prod(?:\.\s*by|\s+by)?)\b\.?)\s*|\s*[\[\({]\s*(?:feat|ft|featuring|prod(?:\.\s*by|\s+by)?)\b\.?\s*)";
+
+const TITLE_FEAT_SEGMENT_PATTERN: &str =
+    r"(?i)(?:^|[\s\[\({])(?:feat|ft|featuring)\b\.?\s+([^()\[\]{}]+)";
+
 fn altered_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(ALTERED_PATTERN).ok()).as_ref()
@@ -311,6 +326,18 @@ fn artist_sep_tail_re() -> Option<&'static Regex> {
 fn artist_topic_tail_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(ARTIST_TOPIC_TAIL_PATTERN).ok())
+        .as_ref()
+}
+
+fn artist_collab_split_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(ARTIST_COLLAB_SPLIT_PATTERN).ok())
+        .as_ref()
+}
+
+fn title_feat_segment_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(TITLE_FEAT_SEGMENT_PATTERN).ok())
         .as_ref()
 }
 
@@ -634,6 +661,156 @@ pub fn primary_artist_key_parts(artist: &str, user_id: u64) -> String {
 /// Extracts the primary artist key for a [`Track`].
 pub fn primary_artist_key(track: &Track) -> String {
     primary_artist_key_parts(&track.artist, track.user.id)
+}
+
+fn normalize_single_artist_token(token: &str) -> String {
+    let cleaned = token.trim().trim_end_matches([']', ')', '}']).trim();
+    let cleaned = replace_if_some(cleaned.to_string(), artist_topic_tail_re(), "");
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    primary_artist_key_parts(cleaned, 0)
+}
+
+/// Returns `Some(seed.user.id)` ONLY when the uploader's username matches `station_artist_key`
+/// (confirming the account belongs to the artist rather than a label, distributor, or repost channel).
+pub fn resolve_station_user_id(seed: &Track, station_artist_key: Option<&str>) -> Option<u64> {
+    if seed.user.id == 0 {
+        return None;
+    }
+    let target = match station_artist_key {
+        Some(key) => normalize_single_artist_token(key),
+        None => primary_artist_key(seed),
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let uploader_key = normalize_single_artist_token(&seed.user.username);
+    if !uploader_key.is_empty() && uploader_key == target {
+        Some(seed.user.id)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `track` belongs to `station_artist_key` via primary artist, credited
+/// collaborations in `artist` or `feat.`/`ft.` credits in `title`, or a confirmed artist
+/// `user.id` whose uploader name agrees with `track.artist` (never matching label uploads to
+/// unrelated credited artists).
+pub fn is_artist_match(
+    track: &Track,
+    station_artist_key: Option<&str>,
+    confirmed_user_id: Option<u64>,
+) -> bool {
+    let Some(raw_key) = station_artist_key else {
+        return false;
+    };
+    let target_key = normalize_single_artist_token(raw_key);
+    if target_key.is_empty() {
+        return false;
+    }
+
+    if primary_artist_key(track) == target_key {
+        return true;
+    }
+
+    if !track.artist.is_empty() {
+        if let Some(split_re) = artist_collab_split_re() {
+            for part in split_re.split(&track.artist) {
+                if normalize_single_artist_token(part) == target_key {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if !track.title.is_empty() {
+        if let Some(feat_re) = title_feat_segment_re() {
+            for caps in feat_re.captures_iter(&track.title) {
+                let raw_seg = caps.get(1).map_or("", |m| m.as_str());
+                let seg = replace_if_some(raw_seg.to_string(), trailing_noise_re(), " ");
+                let seg = seg.trim();
+                if seg.is_empty() {
+                    continue;
+                }
+                if let Some(split_re) = artist_collab_split_re() {
+                    for part in split_re.split(seg) {
+                        if normalize_single_artist_token(part) == target_key {
+                            return true;
+                        }
+                    }
+                } else if normalize_single_artist_token(seg) == target_key {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(uid) = confirmed_user_id {
+        if uid > 0 && track.user.id == uid {
+            let uploader_key = normalize_single_artist_token(&track.user.username);
+            let track_artist_norm = if track.artist.trim().is_empty() {
+                uploader_key.clone()
+            } else {
+                primary_artist_key(track)
+            };
+            if !uploader_key.is_empty() && track_artist_norm == uploader_key {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn normalize_penalty_artist_key(artist_key: &str) -> String {
+    artist_key.trim().to_lowercase()
+}
+
+/// Sets or refreshes a soft decaying session penalty for `artist_key` (default 5 new recommendations).
+pub fn apply_soft_artist_penalty(map: &mut HashMap<String, u32>, artist_key: &str, duration: u32) {
+    let key = normalize_penalty_artist_key(artist_key);
+    if key.is_empty() || duration == 0 {
+        return;
+    }
+    let count = duration.clamp(1, SOFT_ARTIST_PENALTY_DURATION);
+    map.entry(key)
+        .and_modify(|prev| *prev = (*prev).max(count))
+        .or_insert(count);
+}
+
+/// Restores an artist's soft penalty count to `previous_remaining` (or removes it when `0`).
+pub fn revert_soft_artist_penalty(
+    map: &mut HashMap<String, u32>,
+    artist_key: &str,
+    previous_remaining: u32,
+) {
+    let key = normalize_penalty_artist_key(artist_key);
+    if key.is_empty() {
+        return;
+    }
+    if previous_remaining == 0 {
+        map.remove(&key);
+    } else {
+        map.insert(key, previous_remaining.min(SOFT_ARTIST_PENALTY_DURATION));
+    }
+}
+
+/// Decrements every active soft artist penalty by `picked_count` after new recommendations are
+/// emitted, removing entries that reach 0 so the artist becomes fully available again.
+pub fn decay_soft_artist_penalties(map: &mut HashMap<String, u32>, picked_count: u32) {
+    if picked_count == 0 || map.is_empty() {
+        return;
+    }
+    map.retain(|_, remaining| {
+        if *remaining <= picked_count {
+            false
+        } else {
+            *remaining -= picked_count;
+            true
+        }
+    });
 }
 
 /// Returns `true` when a title indicates an altered-speed, spatial, or derivative edit (slowed,
@@ -1071,6 +1248,8 @@ pub struct RankAutopilotOptions {
     pub tail_artists: Vec<String>,
     /// Artist keys penalized for early skips in this session.
     pub skipped_artists: HashMap<String, f64>,
+    /// Soft decaying "Less like this" per-artist remaining recommendation counts (`0..=5`).
+    pub soft_penalized_artists: HashMap<String, u32>,
     /// Genre families gently penalized after fast skips or dislikes in the current session.
     pub penalized_genre_families: HashMap<String, f64>,
     /// Tags gently penalized after fast skips or dislikes in the current session.
@@ -1116,6 +1295,18 @@ pub struct RankAutopilotOptions {
     pub max_per_artist: usize,
     /// Number of preceding artists checked for cooldown spacing.
     pub cooldown_window: usize,
+    /// Normalized primary artist key locking an artist-centered station (`None` for normal autopilot).
+    pub station_artist_key: Option<String>,
+    /// Uploader user ID only when confirmed to belong to the station artist (never a label).
+    pub station_user_id: Option<u64>,
+    /// Total automatic station recommendations already emitted before this batch.
+    pub station_auto_count: usize,
+    /// Total primary-artist automatic recommendations already emitted before this batch.
+    pub station_primary_count: usize,
+    /// Whether the immediately preceding automatic station recommendation was a guest artist.
+    pub last_picked_was_guest: bool,
+    /// Global zero-based slot index of the most recent automatic guest track (`None` when none or unknown).
+    pub station_last_guest_slot: Option<usize>,
 }
 
 impl Default for RankAutopilotOptions {
@@ -1125,6 +1316,7 @@ impl Default for RankAutopilotOptions {
             recent_title_keys: HashSet::new(),
             tail_artists: Vec::new(),
             skipped_artists: HashMap::new(),
+            soft_penalized_artists: HashMap::new(),
             penalized_genre_families: HashMap::new(),
             penalized_tags: HashMap::new(),
             anchor_duration_ms: None,
@@ -1147,6 +1339,12 @@ impl Default for RankAutopilotOptions {
             prefer_full_playable: true,
             max_per_artist: 1,
             cooldown_window: 4,
+            station_artist_key: None,
+            station_user_id: None,
+            station_auto_count: 0,
+            station_primary_count: 0,
+            last_picked_was_guest: false,
+            station_last_guest_slot: None,
         }
     }
 }
@@ -1343,6 +1541,16 @@ fn lookup_artist_map(map: &HashMap<String, f64>, artist: &str, raw_artist: &str)
         return map.get(raw_artist).copied().unwrap_or(0.0);
     }
     0.0
+}
+
+fn lookup_artist_u32_map(map: &HashMap<String, u32>, artist: &str, raw_artist: &str) -> u32 {
+    if let Some(&v) = map.get(artist) {
+        return v;
+    }
+    if raw_artist != artist {
+        return map.get(raw_artist).copied().unwrap_or(0);
+    }
+    0
 }
 
 fn has_artist(set: Option<&HashSet<String>>, artist: &str, raw_artist: &str) -> bool {
@@ -1601,28 +1809,108 @@ where
         }
     }
 
+    let station_key = opts
+        .station_artist_key
+        .as_deref()
+        .map(normalize_single_artist_token)
+        .unwrap_or_default();
+    let is_station_mode = !station_key.is_empty();
+
     let mut candidate_entries: Vec<Entry> =
         if opts.mode == AutopilotMode::Discovery && !opts.liked_ids.is_empty() {
-            let non_liked_count = entries.iter().filter(|entry| !entry.is_liked).count();
-            if non_liked_count >= opts.limit {
-                entries
-                    .into_iter()
-                    .filter(|entry| !entry.is_liked)
-                    .collect()
+            if is_station_mode {
+                let mut primary_entries = Vec::new();
+                let mut guest_entries = Vec::new();
+                for entry in entries {
+                    if is_artist_match(&entry.track, Some(&station_key), opts.station_user_id) {
+                        primary_entries.push(entry);
+                    } else {
+                        guest_entries.push(entry);
+                    }
+                }
+                let primary_threshold = (opts.limit * 9).div_ceil(10);
+                let unliked_primary_count = primary_entries.iter().filter(|e| !e.is_liked).count();
+                let keep_primary: Vec<Entry> = if unliked_primary_count >= primary_threshold {
+                    primary_entries
+                        .into_iter()
+                        .filter(|e| !e.is_liked)
+                        .collect()
+                } else {
+                    primary_entries
+                };
+                let guest_threshold = opts.limit.div_ceil(10).max(1);
+                let unliked_guest_count = guest_entries.iter().filter(|e| !e.is_liked).count();
+                let keep_guests: Vec<Entry> = if unliked_guest_count >= guest_threshold {
+                    guest_entries.into_iter().filter(|e| !e.is_liked).collect()
+                } else {
+                    guest_entries
+                };
+                let mut combined = keep_primary;
+                combined.extend(keep_guests);
+                combined
             } else {
-                entries
+                let non_liked_count = entries.iter().filter(|entry| !entry.is_liked).count();
+                if non_liked_count >= opts.limit {
+                    entries
+                        .into_iter()
+                        .filter(|entry| !entry.is_liked)
+                        .collect()
+                } else {
+                    entries
+                }
             }
         } else {
             entries
         };
 
     if is_v3 && opts.prefer_full_playable {
-        let ok_count = candidate_entries
-            .iter()
-            .filter(|entry| entry.track.playability == Playability::Ok)
-            .count();
-        if ok_count >= opts.limit {
-            candidate_entries.retain(|entry| entry.track.playability == Playability::Ok);
+        if is_station_mode {
+            let mut primary_entries = Vec::new();
+            let mut guest_entries = Vec::new();
+            for entry in candidate_entries {
+                if is_artist_match(&entry.track, Some(&station_key), opts.station_user_id) {
+                    primary_entries.push(entry);
+                } else {
+                    guest_entries.push(entry);
+                }
+            }
+            let primary_threshold = (opts.limit * 9).div_ceil(10).max(1);
+            let primary_ok_count = primary_entries
+                .iter()
+                .filter(|entry| entry.track.playability == Playability::Ok)
+                .count();
+            let keep_primary: Vec<Entry> = if primary_ok_count >= primary_threshold {
+                primary_entries
+                    .into_iter()
+                    .filter(|entry| entry.track.playability == Playability::Ok)
+                    .collect()
+            } else {
+                primary_entries
+            };
+            let guest_threshold = opts.limit.div_ceil(10).max(1);
+            let guest_ok_count = guest_entries
+                .iter()
+                .filter(|entry| entry.track.playability == Playability::Ok)
+                .count();
+            let keep_guests: Vec<Entry> = if guest_ok_count >= guest_threshold {
+                guest_entries
+                    .into_iter()
+                    .filter(|entry| entry.track.playability == Playability::Ok)
+                    .collect()
+            } else {
+                guest_entries
+            };
+            let mut combined = keep_primary;
+            combined.extend(keep_guests);
+            candidate_entries = combined;
+        } else {
+            let ok_count = candidate_entries
+                .iter()
+                .filter(|entry| entry.track.playability == Playability::Ok)
+                .count();
+            if ok_count >= opts.limit {
+                candidate_entries.retain(|entry| entry.track.playability == Playability::Ok);
+            }
         }
     }
 
@@ -1647,6 +1935,21 @@ where
                 *penalized_tags.entry(norm).or_insert(0.0) += w;
             }
         }
+    }
+    let mut local_soft_penalties: HashMap<String, u32> = HashMap::new();
+    for (raw_key, &raw_remaining) in &opts.soft_penalized_artists {
+        if raw_remaining == 0 {
+            continue;
+        }
+        let norm = normalize_penalty_artist_key(raw_key);
+        if norm.is_empty() {
+            continue;
+        }
+        let clamped = raw_remaining.min(SOFT_ARTIST_PENALTY_DURATION);
+        local_soft_penalties
+            .entry(norm)
+            .and_modify(|prev| *prev = (*prev).max(clamped))
+            .or_insert(clamped);
     }
 
     let count_tag_matches = |track: &Track| -> usize {
@@ -1700,6 +2003,7 @@ where
         seed_groups: HashMap<SeedKey, SeedGroupStats>,
         tag_matches: usize,
         script_mismatch: bool,
+        is_station_primary: bool,
         is_outlier: bool,
     }
 
@@ -1758,10 +2062,14 @@ where
                 }
             }
 
+            let is_station_primary = is_station_mode
+                && is_artist_match(&entry.track, Some(&station_key), opts.station_user_id);
+
             let single_unique_seed_low_rank = is_v3
                 && seed_groups.len() == 1
                 && seed_groups.values().any(|group| group.best_rank >= 18);
             let is_outlier = is_v3
+                && !is_station_primary
                 && single_unique_seed_low_rank
                 && !has_family_match
                 && tag_matches == 0
@@ -1775,6 +2083,7 @@ where
                 seed_groups,
                 tag_matches,
                 script_mismatch,
+                is_station_primary,
                 is_outlier,
             }
         })
@@ -1788,6 +2097,8 @@ where
         entry: Entry,
         seed_ids: Vec<u64>,
         genre_family: Option<GenreFamily>,
+        is_station_primary: bool,
+        is_worthy_guest: bool,
         breakdown: AutopilotScoreBreakdown,
         score: f64,
     }
@@ -1804,6 +2115,7 @@ where
                 seed_groups,
                 tag_matches,
                 script_mismatch,
+                is_station_primary,
                 ..
             } = item;
             let track = &entry.track;
@@ -2032,14 +2344,24 @@ where
                 script_penalty,
                 popularity_penalty,
                 skip_penalty,
+                soft_artist_penalty: 0.0,
                 artist_boost,
                 total: score,
             };
+
+            let is_worthy_guest = !is_station_primary
+                && skip_penalty >= 0.0
+                && script_penalty >= 0.0
+                && !hard_genre_mismatch
+                && playability_bonus >= 0.0
+                && score > 0.0;
 
             ScoredEntry {
                 entry,
                 seed_ids,
                 genre_family: cand_family,
+                is_station_primary,
+                is_worthy_guest,
                 breakdown,
                 score,
             }
@@ -2054,6 +2376,19 @@ where
     let mut artist_counts: HashMap<String, usize> = HashMap::new();
     let mut pool = scored;
 
+    let mut station_auto_count = opts.station_auto_count;
+    let mut station_primary_count = opts.station_primary_count.min(station_auto_count);
+    let mut prev_was_guest = opts.last_picked_was_guest;
+    let mut last_guest_global_slot: Option<usize> = match opts.station_last_guest_slot {
+        Some(slot) if slot < station_auto_count => Some(slot),
+        _ if prev_was_guest && station_auto_count > 0 => Some(station_auto_count - 1),
+        _ => None,
+    };
+    let mut guests_in_block: HashMap<usize, usize> = HashMap::new();
+    if let Some(guest_slot) = last_guest_global_slot {
+        guests_in_block.insert(guest_slot / 10, 1);
+    }
+
     while selected.len() < opts.limit && !pool.is_empty() {
         let cooldown_start = recent_artists.len().saturating_sub(opts.cooldown_window);
         let cooldown_window = if opts.cooldown_window > 0 {
@@ -2062,43 +2397,165 @@ where
             &[]
         };
 
-        let mut eligible: Vec<usize> = pool
-            .iter()
-            .enumerate()
-            .filter_map(|(i, candidate)| {
-                if candidate.entry.artist.is_empty() {
-                    return Some(i);
-                }
-                let in_cooldown = cooldown_window.iter().any(|a| a == &candidate.entry.artist);
-                let at_cap = artist_counts
-                    .get(&candidate.entry.artist)
-                    .copied()
-                    .unwrap_or(0)
-                    >= max_per_artist;
-                (!in_cooldown && !at_cap).then_some(i)
-            })
-            .collect();
+        let soft_penalties: Option<Vec<f64>> = if local_soft_penalties.is_empty() {
+            None
+        } else {
+            Some(
+                pool.iter()
+                    .map(|c| {
+                        let rem = lookup_artist_u32_map(
+                            &local_soft_penalties,
+                            &c.entry.artist,
+                            &c.entry.raw_artist,
+                        );
+                        if rem == 0 {
+                            0.0
+                        } else {
+                            -SOFT_ARTIST_PENALTY_WEIGHT
+                                * (f64::from(rem.min(SOFT_ARTIST_PENALTY_DURATION))
+                                    / f64::from(SOFT_ARTIST_PENALTY_DURATION))
+                        }
+                    })
+                    .collect(),
+            )
+        };
 
-        // Relax max_per_artist first while keeping the cooldown window intact.
-        if eligible.is_empty() {
+        let guest_fits_cap_and_cooldown = |candidate: &ScoredEntry| -> bool {
+            if candidate.entry.artist.is_empty() {
+                return true;
+            }
+            let in_cooldown = cooldown_window.iter().any(|a| a == &candidate.entry.artist);
+            let at_cap = artist_counts
+                .get(&candidate.entry.artist)
+                .copied()
+                .unwrap_or(0)
+                >= max_per_artist;
+            !in_cooldown && !at_cap
+        };
+
+        let mut deviation_reason: Option<String> = None;
+        let mut eligible: Vec<usize>;
+
+        if is_station_mode {
+            let global_slot = station_auto_count;
+            let current_block = global_slot / 10;
+            let guests_so_far = station_auto_count.saturating_sub(station_primary_count);
+            let max_guests_so_far = current_block + 1;
+            let primary_indices: Vec<usize> = pool
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.is_station_primary.then_some(i))
+                .collect();
+
+            if !primary_indices.is_empty() {
+                let guest_allowed_now = global_slot >= 3
+                    && !prev_was_guest
+                    && guests_so_far < max_guests_so_far
+                    && guests_in_block.get(&current_block).copied().unwrap_or(0) == 0
+                    && last_guest_global_slot
+                        .is_none_or(|prev_slot| global_slot.saturating_sub(prev_slot) >= 6);
+
+                if guest_allowed_now {
+                    eligible = pool
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| {
+                            if c.is_station_primary {
+                                return Some(i);
+                            }
+                            let soft = soft_penalties
+                                .as_ref()
+                                .and_then(|v| v.get(i).copied())
+                                .unwrap_or(0.0);
+                            (c.is_worthy_guest && soft == 0.0 && guest_fits_cap_and_cooldown(c))
+                                .then_some(i)
+                        })
+                        .collect();
+                } else {
+                    eligible = primary_indices;
+                }
+            } else {
+                deviation_reason = Some("primary_catalog_exhausted".to_string());
+                eligible = pool
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let soft = soft_penalties
+                            .as_ref()
+                            .and_then(|v| v.get(i).copied())
+                            .unwrap_or(0.0);
+                        (c.is_worthy_guest && soft == 0.0 && guest_fits_cap_and_cooldown(c))
+                            .then_some(i)
+                    })
+                    .collect();
+                if eligible.is_empty() {
+                    eligible = pool
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| guest_fits_cap_and_cooldown(c).then_some(i))
+                        .collect();
+                }
+                if eligible.is_empty() {
+                    eligible = pool
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| {
+                            (c.entry.artist.is_empty()
+                                || !cooldown_window.iter().any(|a| a == &c.entry.artist))
+                            .then_some(i)
+                        })
+                        .collect();
+                }
+                if eligible.is_empty() {
+                    eligible = (0..pool.len()).collect();
+                }
+            }
+        } else {
             eligible = pool
                 .iter()
                 .enumerate()
-                .filter_map(|(i, candidate)| {
-                    (candidate.entry.artist.is_empty()
-                        || !cooldown_window.iter().any(|a| a == &candidate.entry.artist))
-                    .then_some(i)
-                })
+                .filter_map(|(i, c)| guest_fits_cap_and_cooldown(c).then_some(i))
                 .collect();
+
+            // Relax max_per_artist first while keeping the cooldown window intact.
+            if eligible.is_empty() {
+                eligible = pool
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, candidate)| {
+                        (candidate.entry.artist.is_empty()
+                            || !cooldown_window.iter().any(|a| a == &candidate.entry.artist))
+                        .then_some(i)
+                    })
+                    .collect();
+            }
+
+            // Relax the artist cooldown only when every remaining candidate is inside the window.
+            if eligible.is_empty() {
+                eligible = (0..pool.len()).collect();
+            }
         }
 
-        // Relax the artist cooldown only when every remaining candidate is inside the window.
-        if eligible.is_empty() {
-            eligible = (0..pool.len()).collect();
+        let effective_scores: Option<Vec<f64>> = soft_penalties.as_ref().map(|penalties| {
+            pool.iter()
+                .zip(penalties.iter())
+                .map(|(c, &p)| c.score + p)
+                .collect()
+        });
+
+        if let Some(ref eff) = effective_scores {
+            eligible.sort_by(|&a, &b| {
+                let sa = eff.get(a).copied().unwrap_or(f64::NEG_INFINITY);
+                let sb = eff.get(b).copied().unwrap_or(f64::NEG_INFINITY);
+                sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+            });
         }
 
         let idx = if is_v3 {
-            let scores: Vec<f64> = pool.iter().map(|c| c.score).collect();
+            let scores: Vec<f64> = match effective_scores {
+                Some(eff) => eff,
+                None => pool.iter().map(|c| c.score).collect(),
+            };
             sample_softmax_index(
                 &eligible,
                 &scores,
@@ -2110,22 +2567,46 @@ where
             eligible.first().copied().unwrap_or(0)
         };
 
-        let picked = pool.remove(idx);
-        if !picked.entry.artist.is_empty() {
+        let picked_soft_penalty = soft_penalties
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(0.0);
+        let mut picked = pool.remove(idx);
+        picked.breakdown.soft_artist_penalty = picked_soft_penalty;
+        picked.breakdown.total = picked.score + picked_soft_penalty;
+
+        if !picked.entry.artist.is_empty() && (!is_station_mode || !picked.is_station_primary) {
             *artist_counts
                 .entry(picked.entry.artist.clone())
                 .or_insert(0) += 1;
         }
         recent_artists.push(picked.entry.artist);
+        if is_station_mode {
+            let picked_is_primary = picked.is_station_primary;
+            let picked_slot = station_auto_count;
+            station_auto_count += 1;
+            if picked_is_primary {
+                station_primary_count += 1;
+            } else {
+                last_guest_global_slot = Some(picked_slot);
+                let picked_block = picked_slot / 10;
+                *guests_in_block.entry(picked_block).or_insert(0) += 1;
+            }
+            prev_was_guest = !picked_is_primary;
+        }
+        if !local_soft_penalties.is_empty() {
+            decay_soft_artist_penalties(&mut local_soft_penalties, 1);
+        }
         selected.push(RankedAutopilotCandidate {
             track: picked.entry.track,
             seed_ids: picked.seed_ids,
             genre_family: picked.genre_family,
             breakdown: picked.breakdown,
+            station_deviation_reason: deviation_reason,
         });
     }
 
-    if is_v3 && selected.len() > 2 {
+    if is_v3 && !is_station_mode && selected.len() > 2 {
         let batch_tracks: Vec<Track> = selected.iter().map(|s| s.track.clone()).collect();
         let batch_opts = OrderBatchOptions {
             tail_artists: opts.tail_artists.clone(),
@@ -2142,6 +2623,72 @@ where
     }
 
     selected
+}
+
+/// Ranks a single fallback candidate pool (such as shuffled user likes or downloaded offline tracks)
+/// using zero RRF weight so arbitrary storage/page order does not override playability, genre vibe,
+/// `rejected_ids`, `soft_penalized_artists`, or station pacing rules.
+pub fn rank_fallback_candidates_detailed(
+    tracks: &[Track],
+    opts: &RankAutopilotOptions,
+) -> Vec<RankedAutopilotCandidate> {
+    let mut rng = match opts.seed {
+        Some(seed) => StdRng::seed_from_u64(seed),
+        None => StdRng::from_rng(&mut rand::rng()),
+    };
+    rank_fallback_candidates_detailed_with(tracks, opts, primary_artist_key, || rng.random::<f64>())
+}
+
+/// Same as [`rank_fallback_candidates_detailed`] with injected artist-key and RNG functions.
+pub fn rank_fallback_candidates_detailed_with<K, R>(
+    tracks: &[Track],
+    opts: &RankAutopilotOptions,
+    key_of: K,
+    rng: R,
+) -> Vec<RankedAutopilotCandidate>
+where
+    K: Fn(&Track) -> String,
+    R: FnMut() -> f64,
+{
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    let mut fallback_opts = opts.clone();
+    if fallback_opts.seed_weights.is_empty() {
+        fallback_opts.seed_weights = vec![0.0];
+    }
+    rank_autopilot_candidates_detailed_with(
+        std::slice::from_ref(&tracks.to_vec()),
+        &fallback_opts,
+        key_of,
+        rng,
+    )
+}
+
+/// Ranks a single fallback candidate pool (`likes`, `offline`, etc.) while enforcing
+/// `rejected_ids`, `soft_penalized_artists`, and station pacing rules.
+pub fn rank_fallback_candidates(tracks: &[Track], opts: &RankAutopilotOptions) -> Vec<Track> {
+    rank_fallback_candidates_detailed(tracks, opts)
+        .into_iter()
+        .map(|item| item.track)
+        .collect()
+}
+
+/// Same as [`rank_fallback_candidates`] with injected artist-key and RNG functions.
+pub fn rank_fallback_candidates_with<K, R>(
+    tracks: &[Track],
+    opts: &RankAutopilotOptions,
+    key_of: K,
+    rng: R,
+) -> Vec<Track>
+where
+    K: Fn(&Track) -> String,
+    R: FnMut() -> f64,
+{
+    rank_fallback_candidates_detailed_with(tracks, opts, key_of, rng)
+        .into_iter()
+        .map(|item| item.track)
+        .collect()
 }
 
 #[cfg(test)]
@@ -2186,6 +2733,8 @@ mod tests {
         assert!(artist_collab_tail_re().is_some());
         assert!(artist_sep_tail_re().is_some());
         assert!(artist_topic_tail_re().is_some());
+        assert!(artist_collab_split_re().is_some());
+        assert!(title_feat_segment_re().is_some());
     }
 
     #[test]
@@ -3565,5 +4114,442 @@ mod tests {
         );
         assert!(similar_picks[0].id <= 4006);
         assert!(discovery_picks[0].id > 4006);
+    }
+
+    #[test]
+    fn soft_penalized_artists_helpers_and_100_paired_runs_match_ts_parity() {
+        let mut map = HashMap::new();
+        apply_soft_artist_penalty(&mut map, "madk1d", SOFT_ARTIST_PENALTY_DURATION);
+        assert_eq!(map.get("madk1d"), Some(&5));
+        apply_soft_artist_penalty(&mut map, "madk1d", SOFT_ARTIST_PENALTY_DURATION);
+        assert_eq!(map.get("madk1d"), Some(&5));
+
+        decay_soft_artist_penalties(&mut map, 1);
+        assert_eq!(map.get("madk1d"), Some(&4));
+        decay_soft_artist_penalties(&mut map, 3);
+        assert_eq!(map.get("madk1d"), Some(&1));
+
+        let prev = map.get("madk1d").copied().unwrap_or(0);
+        apply_soft_artist_penalty(&mut map, "madk1d", SOFT_ARTIST_PENALTY_DURATION);
+        assert_eq!(map.get("madk1d"), Some(&5));
+        revert_soft_artist_penalty(&mut map, "madk1d", prev);
+        assert_eq!(map.get("madk1d"), Some(&1));
+        decay_soft_artist_penalties(&mut map, 1);
+        assert!(!map.contains_key("madk1d"));
+
+        let with_meta =
+            |id: u64, artist: &str, title: &str, tags: &[&str], plays: u64, likes: u64| {
+                let mut t = make_track(id, artist, title);
+                t.genre = Some("Pop".to_string());
+                t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+                t.plays = Some(plays);
+                t.likes = Some(likes);
+                t
+            };
+
+        let seed = with_meta(
+            1001,
+            "Fortuna812",
+            "glitter glitch",
+            &["hyperpop", "digicore"],
+            25_000,
+            2_000,
+        );
+        let candidates = vec![
+            with_meta(2001, "madk1d", "трек один", &["hyperpop"], 28_000, 2_100),
+            with_meta(2002, "nyx812", "pixel dust", &["hyperpop"], 24_000, 1_900),
+            with_meta(
+                2003,
+                "yuki812",
+                "chrome heart",
+                &["digicore"],
+                22_000,
+                1_800,
+            ),
+            with_meta(2004, "madk1d", "трек два", &["digicore"], 27_000, 2_000),
+            with_meta(2005, "kiri", "neon glass", &["hyperpop"], 21_000, 1_700),
+            with_meta(2006, "velo", "starlight", &["hyperpop"], 20_000, 1_600),
+            with_meta(2007, "sova", "ice echo", &["digicore"], 19_000, 1_500),
+            with_meta(2008, "lumi", "soft static", &["hyperpop"], 18_000, 1_400),
+        ];
+
+        let mut baseline_mad = 0usize;
+        let mut penalized_mad = 0usize;
+        let mut recovered_mad = 0usize;
+
+        for run in 0..100u32 {
+            let lcg_seed = 10_000u32.wrapping_add(run.wrapping_mul(7919));
+            let base = rank_autopilot_candidates_with(
+                std::slice::from_ref(&candidates),
+                &RankAutopilotOptions {
+                    seed_tracks: vec![seed.clone()],
+                    limit: 5,
+                    ..Default::default()
+                },
+                primary_artist_key,
+                make_lcg(lcg_seed),
+            );
+            baseline_mad += base
+                .iter()
+                .filter(|t| primary_artist_key(t) == "madk1d")
+                .count();
+
+            let mut soft_map = HashMap::new();
+            apply_soft_artist_penalty(&mut soft_map, "madk1d", 5);
+            let pen = rank_autopilot_candidates_with(
+                std::slice::from_ref(&candidates),
+                &RankAutopilotOptions {
+                    soft_penalized_artists: soft_map.clone(),
+                    seed_tracks: vec![seed.clone()],
+                    limit: 5,
+                    ..Default::default()
+                },
+                primary_artist_key,
+                make_lcg(lcg_seed),
+            );
+            penalized_mad += pen
+                .iter()
+                .filter(|t| primary_artist_key(t) == "madk1d")
+                .count();
+
+            decay_soft_artist_penalties(&mut soft_map, 5);
+            assert!(soft_map.is_empty());
+            let rec = rank_autopilot_candidates_with(
+                std::slice::from_ref(&candidates),
+                &RankAutopilotOptions {
+                    soft_penalized_artists: soft_map,
+                    seed_tracks: vec![seed.clone()],
+                    limit: 5,
+                    ..Default::default()
+                },
+                primary_artist_key,
+                make_lcg(lcg_seed),
+            );
+            recovered_mad += rec
+                .iter()
+                .filter(|t| primary_artist_key(t) == "madk1d")
+                .count();
+        }
+
+        assert!(penalized_mad < baseline_mad);
+        assert!(penalized_mad <= baseline_mad / 2);
+        assert_eq!(recovered_mad, baseline_mad);
+
+        // Fallback helper respects rejected_ids and soft_penalized_artists.
+        let mut rejected_ids = HashSet::new();
+        rejected_ids.insert(2002);
+        let mut soft_map = HashMap::new();
+        apply_soft_artist_penalty(&mut soft_map, "madk1d", 5);
+        let fb = rank_fallback_candidates(
+            &candidates[..4],
+            &RankAutopilotOptions {
+                rejected_ids,
+                soft_penalized_artists: soft_map,
+                seed_tracks: vec![seed],
+                temperature: Some(0.0),
+                limit: 3,
+                ..Default::default()
+            },
+        );
+        assert!(!fb.iter().any(|t| t.id == 2002));
+        assert_eq!(fb[0].id, 2003);
+    }
+
+    #[test]
+    fn artist_match_label_guard_and_station_30_track_golden_parity() {
+        let self_seed = make_track(1, "Fortuna812", "glitter");
+        let mut label_seed = make_track(2, "Fortuna812", "glitter");
+        label_seed.user = UserRef {
+            id: 999,
+            username: "Vortex Records".to_string(),
+            permalink_url: "https://soundcloud.com/vortex-records".to_string(),
+        };
+
+        assert_eq!(
+            resolve_station_user_id(&self_seed, Some("fortuna812")),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_station_user_id(&label_seed, Some("fortuna812")),
+            None
+        );
+
+        let mut label_other = label_seed.clone();
+        label_other.id = 3;
+        label_other.artist = "OtherRapper".to_string();
+        assert!(!is_artist_match(&label_other, Some("fortuna812"), None));
+        assert!(!is_artist_match(
+            &label_other,
+            Some("fortuna812"),
+            Some(999)
+        ));
+
+        let mut collab = label_other.clone();
+        collab.artist = "OtherRapper x Fortuna812".to_string();
+        assert!(is_artist_match(&collab, Some("fortuna812"), None));
+
+        let mut feat_title = label_other;
+        feat_title.title = "Night (feat. Fortuna812)".to_string();
+        assert!(is_artist_match(&feat_title, Some("fortuna812"), None));
+
+        let with_meta = |id: u64,
+                         artist: &str,
+                         title: &str,
+                         genre: &str,
+                         tags: &[&str],
+                         plays: u64,
+                         likes: u64| {
+            let mut t = make_track(id, artist, title);
+            t.genre = Some(genre.to_string());
+            t.tags = Some(tags.iter().map(|s| (*s).to_string()).collect());
+            t.plays = Some(plays);
+            t.likes = Some(likes);
+            t
+        };
+
+        let seed = with_meta(
+            9000,
+            "Fortuna812",
+            "anchor track",
+            "Pop",
+            &["hyperpop", "digicore"],
+            30_000,
+            2_500,
+        );
+        let mut fortuna_catalog: Vec<Track> = (0..32)
+            .map(|i| {
+                with_meta(
+                    100 + i,
+                    "Fortuna812",
+                    &format!("Fortuna Song {i}"),
+                    "Pop",
+                    &["hyperpop", "digicore"],
+                    25_000,
+                    2_000,
+                )
+            })
+            .collect();
+        fortuna_catalog[0].user = UserRef {
+            id: 999,
+            username: "Vortex Label".to_string(),
+            permalink_url: "https://soundcloud.com/vortex".to_string(),
+        };
+        let worthy_guests: Vec<Track> = (0..10)
+            .map(|i| {
+                with_meta(
+                    500 + i,
+                    &format!("GuestArtist {i}"),
+                    &format!("Guest Song {i}"),
+                    "Pop",
+                    &["hyperpop", "digicore"],
+                    26_000,
+                    2_100,
+                )
+            })
+            .collect();
+        let hard_mismatch = with_meta(
+            701,
+            "madk1d",
+            "Hard Rap",
+            "Hip-Hop & Rap",
+            &["trap"],
+            20_000_000,
+            300_000,
+        );
+        let mut label_unrelated = with_meta(
+            702,
+            "Label Stranger",
+            "Label Track",
+            "Pop",
+            &["hyperpop"],
+            25_000,
+            500,
+        );
+        label_unrelated.user = UserRef {
+            id: 999,
+            username: "Vortex Label".to_string(),
+            permalink_url: "https://soundcloud.com/vortex".to_string(),
+        };
+
+        let mut guest_list = vec![hard_mismatch, label_unrelated];
+        guest_list.extend(worthy_guests.clone());
+
+        let mut recent_ids = HashSet::new();
+        recent_ids.insert(seed.id);
+        let mut recent_title_keys = HashSet::new();
+        recent_title_keys.insert(normalize_track_key(&seed.artist, &seed.title));
+        let mut tail_artists = vec!["fortuna812".to_string()];
+        let mut all_picks = Vec::new();
+        let mut auto_count = 0usize;
+        let mut primary_count = 0usize;
+        let mut last_picked_was_guest = false;
+        let mut rng = make_lcg(424242);
+
+        for batch_limit in [12usize, 4, 4, 4, 4, 2] {
+            let picks = rank_autopilot_candidates_with(
+                &[fortuna_catalog.clone(), guest_list.clone()],
+                &RankAutopilotOptions {
+                    recent_ids: recent_ids.clone(),
+                    recent_title_keys: recent_title_keys.clone(),
+                    tail_artists: tail_artists.clone(),
+                    seed_ids: vec![seed.id, seed.id],
+                    seed_weights: vec![1.1, 1.05],
+                    seed_tracks: vec![seed.clone(), seed.clone()],
+                    station_artist_key: Some("fortuna812".to_string()),
+                    station_auto_count: auto_count,
+                    station_primary_count: primary_count,
+                    last_picked_was_guest,
+                    limit: batch_limit,
+                    ..Default::default()
+                },
+                primary_artist_key,
+                &mut rng,
+            );
+            assert_eq!(picks.len(), batch_limit);
+            for t in picks {
+                recent_ids.insert(t.id);
+                recent_title_keys.insert(normalize_track_key(&t.artist, &t.title));
+                tail_artists.push(primary_artist_key(&t));
+                let is_primary = is_artist_match(&t, Some("fortuna812"), None);
+                auto_count += 1;
+                if is_primary {
+                    primary_count += 1;
+                }
+                last_picked_was_guest = !is_primary;
+                all_picks.push(t);
+            }
+        }
+
+        let ids: Vec<u64> = all_picks.iter().map(|t| t.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                101, 100, 105, 103, 500, 109, 102, 104, 110, 108, 501, 112, 106, 115, 113, 111,
+                107, 120, 116, 114, 503, 117, 119, 121, 118, 122, 126, 123, 124, 131
+            ]
+        );
+        assert!(primary_count >= 27);
+
+        let exhausted = rank_autopilot_candidates_detailed(
+            &[fortuna_catalog[..2].to_vec(), worthy_guests[..4].to_vec()],
+            &RankAutopilotOptions {
+                tail_artists: vec!["fortuna812".to_string()],
+                seed_tracks: vec![seed.clone(), seed.clone()],
+                station_artist_key: Some("fortuna812".to_string()),
+                temperature: Some(0.0),
+                limit: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(exhausted.len(), 5);
+        assert_eq!(exhausted[0].station_deviation_reason, None);
+        assert_eq!(exhausted[1].station_deviation_reason, None);
+        assert_eq!(
+            exhausted[2].station_deviation_reason.as_deref(),
+            Some("primary_catalog_exhausted")
+        );
+
+        // Trailing whitespace after a closing bracket must normalize identically to TS.
+        assert_eq!(normalize_single_artist_token("Fortuna812) "), "fortuna812");
+        let mut trailing_space_feat = make_track(777, "Other", "Song (feat. Fortuna812) ) ");
+        trailing_space_feat.user = UserRef {
+            id: 777,
+            username: "Other".to_string(),
+            permalink_url: "https://soundcloud.com/other".to_string(),
+        };
+        assert!(is_artist_match(
+            &trailing_space_feat,
+            Some("fortuna812"),
+            None
+        ));
+
+        // Cross-batch station_last_guest_slot prevents a 2nd guest in the same 10-track block
+        // even when the previous batch ended on a primary track.
+        let same_block_picks = rank_autopilot_candidates_with(
+            &[fortuna_catalog[..10].to_vec(), worthy_guests[..4].to_vec()],
+            &RankAutopilotOptions {
+                recent_ids: [seed.id].into_iter().collect(),
+                tail_artists: vec!["fortuna812".to_string()],
+                seed_tracks: vec![seed.clone()],
+                station_artist_key: Some("fortuna812".to_string()),
+                station_auto_count: 14,
+                station_primary_count: 13,
+                last_picked_was_guest: false,
+                station_last_guest_slot: Some(11),
+                temperature: Some(0.0),
+                limit: 4,
+                ..Default::default()
+            },
+            primary_artist_key,
+            make_lcg(123),
+        );
+        assert_eq!(same_block_picks.len(), 4);
+        assert!(
+            same_block_picks
+                .iter()
+                .all(|t| is_artist_match(t, Some("fortuna812"), None))
+        );
+
+        let next_block_picks = rank_autopilot_candidates_with(
+            &[fortuna_catalog[..10].to_vec(), worthy_guests[..4].to_vec()],
+            &RankAutopilotOptions {
+                recent_ids: [seed.id].into_iter().collect(),
+                tail_artists: vec!["fortuna812".to_string()],
+                seed_tracks: vec![seed.clone()],
+                station_artist_key: Some("fortuna812".to_string()),
+                station_auto_count: 20,
+                station_primary_count: 19,
+                last_picked_was_guest: false,
+                station_last_guest_slot: Some(11),
+                temperature: Some(0.0),
+                limit: 4,
+                ..Default::default()
+            },
+            primary_artist_key,
+            make_lcg(123),
+        );
+        assert_eq!(next_block_picks.len(), 4);
+        assert!(
+            next_block_picks
+                .iter()
+                .any(|t| !is_artist_match(t, Some("fortuna812"), None))
+        );
+
+        // Station prefer_full_playable keeps primary preview tracks when guests have ok tracks.
+        let primary_previews: Vec<Track> = (0..4)
+            .map(|i| {
+                let mut t = with_meta(
+                    800 + i,
+                    "Fortuna812",
+                    &format!("Preview {i}"),
+                    "Pop",
+                    &["hyperpop"],
+                    25_000,
+                    2_000,
+                );
+                t.playability = Playability::Preview;
+                t
+            })
+            .collect();
+        let preview_picks = rank_autopilot_candidates_with(
+            &[primary_previews, worthy_guests[..10].to_vec()],
+            &RankAutopilotOptions {
+                recent_ids: [seed.id].into_iter().collect(),
+                tail_artists: vec!["fortuna812".to_string()],
+                seed_tracks: vec![seed],
+                station_artist_key: Some("fortuna812".to_string()),
+                prefer_full_playable: true,
+                temperature: Some(0.0),
+                limit: 6,
+                ..Default::default()
+            },
+            primary_artist_key,
+            make_lcg(123),
+        );
+        let primary_preview_count = preview_picks
+            .iter()
+            .filter(|t| is_artist_match(t, Some("fortuna812"), None))
+            .count();
+        assert_eq!(primary_preview_count, 4);
     }
 }

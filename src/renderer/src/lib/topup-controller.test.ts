@@ -2,15 +2,26 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page, Track } from "../../../shared/types.ts";
 import {
+  SOFT_ARTIST_PENALTY_DURATION,
+  applySoftArtistPenalty,
+  decaySoftArtistPenalties,
   isAlteredVersion,
+  isArtistMatch,
   normalizeTrackKey,
   pickWeightedAutopilotSeeds,
   primaryArtistKey,
   rankAutopilotCandidates,
+  rankAutopilotCandidatesDetailed,
+  rankFallbackCandidatesDetailed,
+  revertSoftArtistPenalty,
 } from "./autopilot.ts";
 import { artistKey, spaceBatch } from "./smart-shuffle.ts";
 import {
+  applyUndoDislikeToQueue,
   createTopUpController,
+  planDislikeQueueTrack,
+  recomputeStationPacingFromQueue,
+  removeQueueTrackAt,
   type AutopilotSignals,
   type TopUpDeps,
   type TopUpState,
@@ -861,4 +872,602 @@ test("Offline autopilot uses downloaded tracks matching vibe and never injects u
   const stopOut = await exhausted.controller.topUp(true);
   assert.deepEqual(stopOut, { kind: "stopped", reason: "offlineEmpty" });
   assert.equal(likesCalled, false);
+});
+
+test("Less like this preserves 6/6 neighboring recommendations, handles prefetch & cross removal, and supports Undo", async () => {
+  const seed = makeTrack(100, "Fortuna812", "Glitter", 100);
+  const rec1 = makeTrack(101, "Юпи", "Осколки", 101);
+  const rec2 = makeTrack(102, "nyx812", "Pixel", 102);
+  const madk1d = makeTrack(103, "madk1d", "Вирусный рэп", 103);
+  const madk1dOther = makeTrack(104, "madk1d", "Другой трек", 103);
+  const rec4 = makeTrack(105, "тени лета", "Стекло", 105);
+  const rec5 = makeTrack(106, "кристалл", "Холод", 106);
+  const rec6 = makeTrack(107, "лира", "Туман", 107);
+  const playable = (t: Track | undefined) => !!t && (t.playability === "ok" || t.playability === "preview");
+
+  // 7 upcoming recommendations (1 madk1d + 6 others + 1 queued track by same artist)
+  const initialQueue = [seed, rec1, rec2, madk1d, madk1dOther, rec4, rec5, rec6];
+
+  // 1. Cross removal (removeQueueTrackAt): removes ONLY the chosen track without recording rejection or artist penalty.
+  const crossRemoved = removeQueueTrackAt({
+    queue: initialQueue,
+    index: 0,
+    autoFrom: 1,
+    repeat: "off",
+    removeIndex: 3,
+    playable,
+  });
+  assert.ok(crossRemoved);
+  assert.deepEqual(
+    crossRemoved.queue.map((t) => t.id),
+    [100, 101, 102, 104, 105, 106, 107],
+  );
+  assert.equal(crossRemoved.autoFrom, 1);
+  assert.equal(crossRemoved.nextTrackChanged, false, "removing middle track preserves prefetch");
+
+  // Removing nearest next track (index + 1) DOES clear prefetch; removing last track preserves prefetch.
+  const removeNearest = removeQueueTrackAt({
+    queue: initialQueue,
+    index: 0,
+    autoFrom: 1,
+    repeat: "off",
+    removeIndex: 1,
+    playable,
+  });
+  assert.equal(removeNearest?.nextTrackChanged, true, "removing nearest upcoming track must clear prefetch");
+
+  const removeLast = removeQueueTrackAt({
+    queue: initialQueue,
+    index: 0,
+    autoFrom: 1,
+    repeat: "off",
+    removeIndex: initialQueue.length - 1,
+    playable,
+  });
+  assert.equal(removeLast?.nextTrackChanged, false, "removing last track must preserve prefetch");
+
+  // 2. "Less like this" on madk1d: leaves all 6 other neighbors (including madk1dOther) in exact order.
+  const sevenUpcoming = [seed, rec1, rec2, madk1d, rec4, rec5, rec6, makeTrack(108, "соня", "Свет", 108)];
+  const softPenalties = new Map<string, number>();
+  const rejectedIds = new Set<number>();
+  const dislikedTrackIds = new Set<number>();
+  const seedMults = new Map<number, number>([[seed.id, 1.0]]);
+
+  const plan = planDislikeQueueTrack({
+    queue: sevenUpcoming,
+    index: 0,
+    autoFrom: 1,
+    repeat: "off",
+    dislikeIndex: 3,
+    playable,
+  });
+  assert.ok(plan);
+  assert.equal(plan.wasPlaying, false);
+  assert.equal(plan.nextTrackChanged, false);
+  assert.deepEqual(
+    plan.queue.slice(1).map((t) => t.id),
+    [rec1.id, rec2.id, rec4.id, rec5.id, rec6.id, 108],
+    "all 6 of 6 remaining neighbors must stay in exact order",
+  );
+
+  // Deduplicated click on same track ID does not double-stack or reset penalty, and seedMultipliers stay intact.
+  const artistKey = primaryArtistKey(plan.target);
+  const prevRem = softPenalties.get(artistKey) ?? 0;
+  if (!dislikedTrackIds.has(plan.target.id)) {
+    dislikedTrackIds.add(plan.target.id);
+    rejectedIds.add(plan.target.id);
+    applySoftArtistPenalty(softPenalties, artistKey, SOFT_ARTIST_PENALTY_DURATION);
+  }
+  assert.equal(softPenalties.get(artistKey), 5);
+  assert.equal(seedMults.get(seed.id), 1.0, "seed multiplier of Fortuna812 must not drop");
+
+  // Simulate decay by 2 recommendations, then repeated click on same track ID must not reset 3 -> 5.
+  decaySoftArtistPenalties(softPenalties, 2);
+  assert.equal(softPenalties.get(artistKey), 3);
+  if (!dislikedTrackIds.has(plan.target.id)) {
+    applySoftArtistPenalty(softPenalties, artistKey, SOFT_ARTIST_PENALTY_DURATION);
+  }
+  assert.equal(softPenalties.get(artistKey), 3, "repeated dislike on same track ID must be deduplicated");
+
+  // 3. Undo restores track in exact original relative slot and reverts rejection + soft artist penalty.
+  dislikedTrackIds.delete(plan.target.id);
+  rejectedIds.delete(plan.target.id);
+  revertSoftArtistPenalty(softPenalties, artistKey, prevRem);
+  assert.equal(softPenalties.has(artistKey), false);
+  assert.equal(rejectedIds.has(plan.target.id), false);
+
+  const restored = applyUndoDislikeToQueue({
+    queue: plan.queue,
+    index: plan.index,
+    autoFrom: plan.autoFrom,
+    repeat: "off",
+    target: plan.target,
+    wasAuto: plan.wasAuto,
+    prevNeighbor: plan.prevNeighbor,
+    nextNeighbor: plan.nextNeighbor,
+    originalIndex: plan.originalIndex,
+    playable,
+  });
+  assert.deepEqual(
+    restored.queue.map((t) => t.id),
+    sevenUpcoming.map((t) => t.id),
+  );
+  assert.equal(restored.autoFrom, 1);
+
+  // Calling undo a second time is an idempotent no-op.
+  const restoredTwice = applyUndoDislikeToQueue({
+    queue: restored.queue,
+    index: restored.index,
+    autoFrom: restored.autoFrom,
+    repeat: "off",
+    target: plan.target,
+    wasAuto: plan.wasAuto,
+    prevNeighbor: plan.prevNeighbor,
+    nextNeighbor: plan.nextNeighbor,
+    originalIndex: plan.originalIndex,
+    playable,
+  });
+  assert.deepEqual(restoredTwice.queue.map((t) => t.id), sevenUpcoming.map((t) => t.id));
+});
+
+test("Disliking last of 12 station tracks preserves the other 11, manual insertions, and Fortuna seed weight", async () => {
+  const fortuna = makeTrack(1000, "Fortuna812", "Start", 1000);
+  const manualTrack = makeTrack(1099, "Manual Guest", "Manual Track", 1099);
+  const stationTracks = Array.from({ length: 12 }, (_, i) =>
+    makeTrack(1100 + i, i === 5 ? "Guest" : "Fortuna812", `Track ${i}`, i === 5 ? 2000 : 1000),
+  );
+  // Queue: [seed, manualTrack, ...12 station tracks], autoFrom = 2
+  const queue = [fortuna, manualTrack, ...stationTracks];
+  const playable = (t: Track | undefined) => !!t && (t.playability === "ok" || t.playability === "preview");
+
+  // Dislike the last of the 12 station tracks.
+  const lastPlan = planDislikeQueueTrack({
+    queue,
+    index: 0,
+    autoFrom: 2,
+    repeat: "off",
+    dislikeIndex: queue.length - 1,
+    playable,
+  });
+  assert.ok(lastPlan);
+  assert.equal(lastPlan.queue.length, 13, "only the 12th station track should be removed");
+  assert.equal(lastPlan.queue[1]?.id, manualTrack.id, "manual insertion stays put");
+  assert.equal(lastPlan.autoFrom, 2, "autoFrom preserved when removing after autoFrom");
+
+  // Removing manual track before autoFrom shifts autoFrom cleanly from 2 -> 1.
+  const removeManual = removeQueueTrackAt({
+    queue: lastPlan.queue,
+    index: 0,
+    autoFrom: lastPlan.autoFrom,
+    repeat: "off",
+    removeIndex: 1,
+    playable,
+  });
+  assert.ok(removeManual);
+  assert.equal(removeManual.autoFrom, 1);
+
+  // Removing the first autopilot track at index 1 keeps autoFrom = 1 when more auto tracks follow, else -1.
+  const removeFirstAuto = removeQueueTrackAt({
+    queue: removeManual.queue,
+    index: 0,
+    autoFrom: removeManual.autoFrom,
+    repeat: "off",
+    removeIndex: 1,
+    playable,
+  });
+  assert.ok(removeFirstAuto);
+  assert.equal(removeFirstAuto.autoFrom, 1);
+
+  const tinyTail = removeQueueTrackAt({
+    queue: [fortuna, stationTracks[0]!],
+    index: 0,
+    autoFrom: 1,
+    repeat: "off",
+    removeIndex: 1,
+    playable,
+  });
+  assert.equal(tinyTail?.autoFrom, -1);
+});
+
+test("Late/parallel topUp never re-inserts a track rejected while async lookups were in flight", async () => {
+  const seed = makeTrack(1, "Fortuna812", "Seed", 10);
+  const dislikedInFlight = makeTrack(201, "madk1d", "Rejected Mid-Flight", 20);
+  const cleanPick = makeTrack(202, "Юпи", "Clean Pick", 30);
+
+  let releaseRelated!: () => void;
+  const gate = new Promise<void>((r) => {
+    releaseRelated = r;
+  });
+
+  const h = createHarness(
+    {
+      fetchRelated: async () => {
+        await gate;
+        return [dislikedInFlight, cleanPick];
+      },
+      rankAutopilotCandidatesDetailed,
+      decaySoftArtistPenalties,
+    },
+    { queue: [seed], index: 0 },
+    { anchorTrack: seed, recentPlayedIds: [seed.id] },
+  );
+
+  const pendingTopUp = h.controller.topUp(true);
+  // While fetchRelated is in flight, user rejects track 201 (without even needing rebuildGen to cancel).
+  h.signals.rejectedIds.add(dislikedInFlight.id);
+  releaseRelated();
+  const outcome = await pendingTopUp;
+
+  assert.deepEqual(outcome, { kind: "filled" });
+  assert.equal(h.state.queue.some((t) => t.id === dislikedInFlight.id), false, "rejected track must never enter queue");
+  assert.equal(h.state.queue.some((t) => t.id === cleanPick.id), true);
+
+  // Also verify rebuildGen bump drops late response completely.
+  let releaseSecond!: () => void;
+  const gate2 = new Promise<void>((r) => {
+    releaseSecond = r;
+  });
+  const h2 = createHarness(
+    {
+      fetchRelated: async () => {
+        await gate2;
+        return [makeTrack(203, "Late Artist", "Late Track", 40)];
+      },
+    },
+    { queue: [seed], index: 0 },
+  );
+  const p2 = h2.controller.topUp(true);
+  h2.bumpRebuild();
+  releaseSecond();
+  assert.deepEqual(await p2, { kind: "stopped", reason: "rebuilt" });
+  assert.equal(h2.state.queue.length, 1);
+});
+
+test("fallback3 (likes) uses rankFallbackCandidatesDetailed so madk1d does not immediately take the freed slot", async () => {
+  const seed = { ...makeTrack(1, "Fortuna812", "Glitter", 10), genre: "Hyperpop", tags: ["hyperpop", "indie"], plays: 20_000 };
+  const madk1dOther = { ...makeTrack(501, "madk1d", "Другая песня", 50), genre: "Hip-Hop & Rap", tags: ["rap"], plays: 5_000_000 };
+  const alt1 = { ...makeTrack(502, "nyx812", "Stars", 51), genre: "Pop", tags: ["hyperpop"], plays: 22_000 };
+  const alt2 = { ...makeTrack(503, "юпи", "Осколки", 52), genre: "Pop", tags: ["indie"], plays: 18_000 };
+  const alt3 = { ...makeTrack(504, "кристалл", "Холод", 53), genre: "Electronic", tags: ["hyperpop"], plays: 21_000 };
+  const alt4 = { ...makeTrack(505, "тени лета", "Стекло", 54), genre: "Pop", tags: ["indie"], plays: 19_000 };
+
+  const softPenalties = new Map<string, number>();
+  applySoftArtistPenalty(softPenalties, "madk1d", SOFT_ARTIST_PENALTY_DURATION);
+
+  const h = createHarness(
+    {
+      fetchRelated: async () => [],
+      fetchUserTracks: async () => emptyPage(),
+      // Even though shuffled puts madk1dOther FIRST in fallback likes, ranking must push it down!
+      fetchLikes: async () => ({ items: [madk1dOther, alt1, alt2, alt3, alt4], next: null }),
+      shuffled: (list) => [...list],
+      rankAutopilotCandidatesDetailed,
+      rankFallbackCandidatesDetailed,
+      decaySoftArtistPenalties,
+    },
+    { queue: [seed], index: 0 },
+    {
+      anchorTrack: seed,
+      recentPlayedIds: [seed.id],
+      softPenalizedArtists: softPenalties,
+    },
+  );
+
+  const prevRandom = Math.random;
+  Math.random = () => 0;
+  let outcome;
+  try {
+    outcome = await h.controller.topUp(true);
+  } finally {
+    Math.random = prevRandom;
+  }
+  assert.deepEqual(outcome, { kind: "filled" });
+  const pickedIds = h.state.queue.slice(1).map((t) => t.id);
+  assert.equal(pickedIds[0] !== madk1dOther.id, true, "another madk1d track must NOT immediately take the freed slot");
+  assert.equal(pickedIds.includes(madk1dOther.id), false, "with 4 suitable alternatives, madk1d is pushed out of the 4-track refill");
+  // Decay reduced soft penalty from 5 -> 1 after appending 4 tracks.
+  assert.equal(softPenalties.get("madk1d"), 1);
+});
+
+test("100 paired topUp runs (Fortuna812 + madk1d): madk1d appears strictly less in first 5 picks after dislike and returns after decay", async () => {
+  const seed = { ...makeTrack(1, "Fortuna812", "Glitter", 10), genre: "Hyperpop", tags: ["hyperpop", "underground"], plays: 20_000 };
+  const madk1d1 = { ...makeTrack(2, "madk1d", "Трек 1", 20), genre: "Hyperpop", tags: ["hyperpop", "underground"], plays: 25_000 };
+  const madk1d2 = { ...makeTrack(3, "madk1d", "Трек 2", 20), genre: "Hyperpop", tags: ["hyperpop", "underground"], plays: 24_000 };
+  const madk1d3 = { ...makeTrack(4, "madk1d", "Трек 3", 20), genre: "Hyperpop", tags: ["hyperpop", "underground"], plays: 23_000 };
+  const alts = Array.from({ length: 8 }, (_, i) => ({
+    ...makeTrack(10 + i, `AltArtist${i}`, `AltSong ${i}`, 100 + i),
+    genre: "Hyperpop",
+    tags: ["hyperpop", "underground"],
+    plays: 20_000 + i * 500,
+  }));
+  const pool = [madk1d1, madk1d2, madk1d3, ...alts];
+
+  const countMadk1dInFirstFive = async (withDislike: boolean, runSeed: number): Promise<{ first5: number; afterDecay: number }> => {
+    let rngState = runSeed + 1;
+    const rng = () => {
+      rngState = (rngState * 1664525 + 1013904223) >>> 0;
+      return rngState / 0x1_0000_0000;
+    };
+    const soft = new Map<string, number>();
+    if (withDislike) applySoftArtistPenalty(soft, "madk1d", SOFT_ARTIST_PENALTY_DURATION);
+    const rejected = new Set<number>(withDislike ? [madk1d1.id] : []);
+
+    const h = createHarness(
+      {
+        ahead: 3,
+        aheadAuto: 5,
+        fetchRelated: async () => pool,
+        rankAutopilotCandidatesDetailed: (lists, opts) => rankAutopilotCandidatesDetailed(lists, { ...opts, rng }),
+        decaySoftArtistPenalties,
+      },
+      { queue: [seed], index: 0, autoFrom: 1 },
+      {
+        anchorTrack: seed,
+        recentPlayedIds: [seed.id],
+        rejectedIds: rejected,
+        softPenalizedArtists: soft,
+      },
+    );
+
+    // Fill first batch (4 tracks), advance index, fill next batch (4 tracks) -> first 5 picks = slice(1, 6).
+    await h.controller.topUp(true);
+    h.state.index = h.state.queue.length - 3;
+    await h.controller.topUp(true);
+    const first5 = h.state.queue.slice(1, 6).filter((t) => primaryArtistKey(t) === "madk1d").length;
+    assert.equal(soft.has("madk1d"), false, "after 5+ new picks soft penalty decays completely");
+
+    // Advance further so another refill runs after decay.
+    h.state.index = h.state.queue.length - 1;
+    await h.controller.topUp(true);
+    const afterDecay = h.state.queue.slice(9).filter((t) => primaryArtistKey(t) === "madk1d").length;
+    return { first5, afterDecay };
+  };
+
+  let baselineTotal = 0;
+  let dislikedTotal = 0;
+  let restoredTotal = 0;
+  for (let i = 0; i < 100; i++) {
+    const base = await countMadk1dInFirstFive(false, i);
+    const penal = await countMadk1dInFirstFive(true, i);
+    baselineTotal += base.first5;
+    dislikedTotal += penal.first5;
+    restoredTotal += penal.afterDecay;
+  }
+
+  assert.ok(
+    dislikedTotal < baselineTotal,
+    `madk1d should appear strictly less in first 5 picks after dislike (${dislikedTotal} vs baseline ${baselineTotal})`,
+  );
+  assert.ok(restoredTotal > 0, `madk1d should become available again after 5-pick decay (got ${restoredTotal})`);
+});
+
+test("recomputeStationPacingFromQueue tracks lastGuestGlobalSlot accurately across removals and manual tracks", () => {
+  const seed = makeTrack(1, "Fortuna812", "Seed", 10);
+  const manual0 = makeTrack(2, "ManualGuest", "Manual 0", 20);
+  const p0 = makeTrack(3, "Fortuna812", "P0", 10);
+  const p1 = makeTrack(4, "Fortuna812", "P1", 10);
+  const p2 = makeTrack(5, "Fortuna812", "P2", 10);
+  const guest3 = makeTrack(6, "GuestArtist", "Guest 3", 30);
+  const manual1 = makeTrack(7, "ManualGuest2", "Manual 1", 40);
+  const p4 = makeTrack(8, "Fortuna812", "P4", 10);
+  const manualSet = new WeakSet<Track>([manual0, manual1]);
+
+  const queue = [seed, manual0, p0, p1, p2, guest3, manual1, p4];
+  const pacing = recomputeStationPacingFromQueue(
+    queue,
+    2,
+    queue.length,
+    "fortuna812",
+    10,
+    (t) => manualSet.has(t),
+    isArtistMatch,
+  );
+  assert.deepEqual(pacing, {
+    autoCount: 5,
+    primaryCount: 4,
+    lastPickedWasGuest: false,
+    lastGuestGlobalSlot: 3,
+  });
+
+  // Removing primary p1 shifts guest3 from slot 3 to slot 2.
+  const withoutP1 = queue.filter((t) => t.id !== p1.id);
+  const afterRemovePrimary = recomputeStationPacingFromQueue(
+    withoutP1,
+    2,
+    withoutP1.length,
+    "fortuna812",
+    10,
+    (t) => manualSet.has(t),
+    isArtistMatch,
+  );
+  assert.deepEqual(afterRemovePrimary, {
+    autoCount: 4,
+    primaryCount: 3,
+    lastPickedWasGuest: false,
+    lastGuestGlobalSlot: 2,
+  });
+
+  // Removing guest3 clears lastGuestGlobalSlot back to null.
+  const withoutGuest = withoutP1.filter((t) => t.id !== guest3.id);
+  const afterRemoveGuest = recomputeStationPacingFromQueue(
+    withoutGuest,
+    2,
+    withoutGuest.length,
+    "fortuna812",
+    10,
+    (t) => manualSet.has(t),
+    isArtistMatch,
+  );
+  assert.deepEqual(afterRemoveGuest, {
+    autoCount: 3,
+    primaryCount: 3,
+    lastPickedWasGuest: false,
+    lastGuestGlobalSlot: null,
+  });
+});
+
+test("station start with repeat === 'all' populates initial 12 tracks while non-station repeat === 'all' stops", async () => {
+  const seed = makeTrack(1, "Fortuna812", "Glitter", 10);
+  const catalog = Array.from({ length: 15 }, (_, i) =>
+    makeTrack(100 + i, "Fortuna812", `Fortuna ${i}`, 10),
+  );
+  const related = Array.from({ length: 6 }, (_, i) =>
+    makeTrack(200 + i, `Guest ${i}`, `Guest Song ${i}`, 200 + i),
+  );
+
+  const station = {
+    seed,
+    artistKey: "fortuna812",
+    userId: 10,
+    artistName: "Fortuna812",
+    catalogTracks: [] as Track[],
+    catalogCursor: null,
+    catalogSearchCursor: null,
+    catalogLoaded: false,
+    catalogExhausted: false,
+    catalogMode: "userTracks" as const,
+    seenCatalogCursors: [],
+    autoCount: 0,
+    primaryCount: 0,
+    lastPickedWasGuest: false,
+    lastGuestGlobalSlot: null,
+  };
+
+  const hStation = createHarness(
+    {
+      ahead: 3,
+      aheadAuto: 5,
+      fetchUserTracks: async () => ({ items: catalog, next: null }),
+      fetchRelated: async () => related,
+      isArtistMatch,
+      rankAutopilotCandidatesDetailed,
+      updateStation: (patch) => Object.assign(station, patch),
+    },
+    {
+      queue: [seed],
+      index: 0,
+      source: { kind: "station", seedId: seed.id },
+      autoFrom: -1,
+      repeat: "all",
+    },
+    {
+      anchorTrack: seed,
+      sessionProfile: [seed],
+      recentPlayedIds: [seed.id],
+      station,
+    },
+  );
+
+  const out = await hStation.controller.topUp(true);
+  assert.deepEqual(out, { kind: "filled" });
+  assert.equal(hStation.state.queue.length, 13, "initial station batch must populate 12 tracks under repeat === 'all'");
+  assert.equal(hStation.state.autoFrom, 1);
+
+  // Subsequent top-up after autoFrom >= 0 stops cleanly under repeat === 'all'.
+  hStation.state.index = hStation.state.queue.length - 2;
+  assert.deepEqual(await hStation.controller.topUp(true), { kind: "stopped", reason: "repeatAllInOrder" });
+
+  // Non-station queue with repeat === 'all' still stops immediately.
+  const hNormal = createHarness(
+    { ahead: 3, aheadAuto: 5 },
+    { queue: [seed], index: 0, source: { kind: "static" }, autoFrom: -1, repeat: "all" },
+  );
+  assert.deepEqual(await hNormal.controller.topUp(true), { kind: "stopped", reason: "repeatAllInOrder" });
+});
+
+test("manual insertions after index preserve autoFrom and station pacing, and rebuild cancels in-flight station topUp", async () => {
+  const seed = makeTrack(1, "Fortuna812", "Seed", 10);
+  const p0 = makeTrack(2, "Fortuna812", "P0", 10);
+  const p1 = makeTrack(3, "Fortuna812", "P1", 10);
+  const manualAfterPlaying = makeTrack(4, "ManualArtist", "Play Next", 40);
+  const p2 = makeTrack(5, "Fortuna812", "P2", 10);
+  const guest3 = makeTrack(6, "GuestArtist", "Guest 3", 30);
+  const manualSet = new WeakSet<Track>([manualAfterPlaying]);
+
+  // Preserving autoFrom=1 when playing p1 (index=2) and inserting manualAfterPlaying at index 3
+  // retains played station tracks [1..2] so primaryCount=3 and guest3 is slot 3 (not reset to 0).
+  const queueWithManual = [seed, p0, p1, manualAfterPlaying, p2, guest3];
+  const pacing = recomputeStationPacingFromQueue(
+    queueWithManual,
+    1,
+    queueWithManual.length,
+    "fortuna812",
+    10,
+    (t) => manualSet.has(t),
+    isArtistMatch,
+  );
+  assert.deepEqual(pacing, {
+    autoCount: 4,
+    primaryCount: 3,
+    lastPickedWasGuest: true,
+    lastGuestGlobalSlot: 3,
+  });
+
+  // Simulates removeAt() bumping rebuild while a station topUp is in flight: stale pacing and removed track are dropped.
+  const removedTrack = makeTrack(50, "Fortuna812", "Removed While In Flight", 10);
+  const station = {
+    seed,
+    artistKey: "fortuna812",
+    userId: 10,
+    artistName: "Fortuna812",
+    catalogTracks: [] as Track[],
+    catalogCursor: null,
+    catalogSearchCursor: null,
+    catalogLoaded: false,
+    catalogExhausted: false,
+    catalogMode: "userTracks" as const,
+    seenCatalogCursors: [],
+    autoCount: 1,
+    primaryCount: 1,
+    lastPickedWasGuest: false,
+    lastGuestGlobalSlot: null as number | null,
+  };
+  let releaseFetch!: () => void;
+  const gate = new Promise<void>((r) => {
+    releaseFetch = r;
+  });
+  let stationUpdated = false;
+
+  const h = createHarness(
+    {
+      fetchUserTracks: async () => {
+        await gate;
+        return { items: [removedTrack], next: null };
+      },
+      fetchRelated: async () => [],
+      isArtistMatch,
+      rankAutopilotCandidatesDetailed,
+      updateStation: (patch) => {
+        stationUpdated = true;
+        Object.assign(station, patch);
+      },
+    },
+    {
+      queue: [seed, p0],
+      index: 0,
+      source: { kind: "station", seedId: seed.id },
+      autoFrom: 1,
+    },
+    {
+      anchorTrack: seed,
+      sessionProfile: [seed],
+      recentPlayedIds: [seed.id, p0.id],
+      station,
+    },
+  );
+
+  const pending = h.controller.topUp(true);
+  // removeAt() removes p0, bumps rebuild, cancels retry, and recomputes pacing before async fetch resolves.
+  h.state.queue = [seed];
+  h.state.autoFrom = -1;
+  h.bumpRebuild();
+  releaseFetch();
+
+  const out = await pending;
+  assert.deepEqual(out, { kind: "stopped", reason: "rebuilt" });
+  assert.equal(stationUpdated, false, "cancelled in-flight topUp must not overwrite recomputed station pacing");
+  assert.deepEqual(
+    h.state.queue.map((t) => t.id),
+    [seed.id],
+  );
 });

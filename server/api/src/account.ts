@@ -1,9 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { join } from "node:path";
-import { DATA, one, run, tx, all, type Row } from "./db.ts";
-import { fail, limit, readJson, send, text } from "./http.ts";
+import { isIP } from "node:net";
+import { one, run, tx, all, type Row } from "./db.ts";
+import { fail, limit, parseIpv6Groups, readJson, send, text } from "./http.ts";
 import { accountOfVault, makeVault, sessionOf, sha } from "./vault.ts";
 
 /**
@@ -33,20 +32,26 @@ interface C {
 // ---- the pepper ----------------------------------------------------------------------------------------------------
 
 /**
- * SCP_ACCOUNT_PEPPER from .env. Without it a production server keeps accounts off (a pepper made up on the spot and
- * lost on the next restart would lock everybody out); a development one makes one in its data folder.
+ * SCP_ACCOUNT_PEPPER from .env. Production requires a non-placeholder 32+ char secret and fails closed without one;
+ * development keeps an ephemeral in-memory random pepper instead of writing secrets next to SQLite in DATA_DIR.
  */
-function loadPepper(): Buffer | null {
-  const env = process.env.SCP_ACCOUNT_PEPPER ?? "";
+export function loadPepper(env = process.env.SCP_ACCOUNT_PEPPER ?? "", nodeEnv = process.env.NODE_ENV): Buffer | null {
+  const lower = env.toLowerCase();
+  if (lower.startsWith("change-me")) {
+    console.error("accounts are off: SCP_ACCOUNT_PEPPER must not use a change-me placeholder");
+    return null;
+  }
+  if (nodeEnv === "production" && lower.startsWith("dev-account-pepper-")) {
+    console.error("accounts are off: SCP_ACCOUNT_PEPPER must not use a dev-account-pepper- prefix in production");
+    return null;
+  }
   if (env.length >= 32) return Buffer.from(env, "utf8");
-  if (process.env.NODE_ENV === "production") {
+  if (nodeEnv === "production") {
     console.error("accounts are off: SCP_ACCOUNT_PEPPER (32+ characters) is missing in .env");
     return null;
   }
-  const file = join(DATA, "dev-account-pepper");
-  if (!existsSync(file)) writeFileSync(file, randomBytes(32).toString("hex"), { mode: 0o600 });
-  console.warn("accounts: development pepper from the data folder (set SCP_ACCOUNT_PEPPER in production)");
-  return Buffer.from(readFileSync(file, "utf8").trim(), "utf8");
+  console.warn("accounts: using ephemeral in-memory dev pepper (accounts reset on restart; set SCP_ACCOUNT_PEPPER to persist)");
+  return randomBytes(32);
 }
 const PEPPER = loadPepper();
 const pepper = () => PEPPER ?? fail(503, "accounts off");
@@ -88,11 +93,31 @@ const token = () => randomBytes(32).toString("base64url");
 
 // ---- slowing down guessing ------------------------------------------------------------------------------------------
 
+/** Normalizes an IP for rate-limit grouping: unwraps `::ffff:` IPv4-mapped forms and reduces IPv6 to its `/64` prefix. */
+export function normalizeIpForLimit(ip: string): string {
+  const trimmed = ip.trim();
+  const zone = trimmed.indexOf("%");
+  const s = (zone >= 0 && trimmed.includes(":") ? trimmed.slice(0, zone) : trimmed).toLowerCase();
+  const kind = isIP(s);
+  if (kind === 4) return s;
+  if (kind === 6) {
+    const g = parseIpv6Groups(s);
+    if (g) {
+      if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+        return `${g[6]! >> 8}.${g[6]! & 0xff}.${g[7]! >> 8}.${g[7]! & 0xff}`;
+      }
+      return g
+        .slice(0, 4)
+        .map((n) => n.toString(16).padStart(4, "0"))
+        .join(":");
+    }
+  }
+  return s;
+}
+
 /** An address as a counter key: IPv6 by its /64 (one home gets a whole one), hashed with the pepper (no address kept). */
 function ipKey(ip: string): string {
-  const a = ip.replace(/^::ffff:/, "");
-  const net = a.includes(":") ? a.split(":").slice(0, 4).join(":") : a;
-  return `ip:${hmac("ip:", net).toString("hex").slice(0, 32)}`;
+  return `ip:${hmac("ip:", normalizeIpForLimit(ip)).toString("hex").slice(0, 32)}`;
 }
 
 /** Failures that wear off: one less per hour since the last. */
@@ -193,7 +218,7 @@ async function prelogin(c: C) {
   pepper();
   limit(`prelogin:${c.ip}`, 30, HOUR);
   const l = login((await readJson(c.req)).login);
-  limit(`prelogin-login:${l}`, 20, HOUR);
+  limit(`prelogin:${c.ip}:${l}`, 20, HOUR);
   const a = one("SELECT salt, kdf FROM accounts WHERE login = ?", l);
   if (a) return send(c.res, 200, { salt: b64(a.salt), kdf: JSON.parse(String(a.kdf)) });
   send(c.res, 200, { salt: hmac("fake-salt:", l).subarray(0, 16).toString("base64"), kdf: DEFAULT_KDF });

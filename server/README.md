@@ -38,10 +38,12 @@ On the server:
 
 ```bash
 cd /opt/sc-player
-cp .env.example .env && nano .env      # domain, proxy password and secret name, admin token
+cp .env.example .env && nano .env      # domain, proxy password and secret name, admin token, SCP_ACCOUNT_PEPPER
 docker compose up -d --build
 curl https://<domain>/v1/health         # {"ok":true}
 ```
+
+The Docker image sets `HOST=0.0.0.0` and `TRUST_PROXY=1` for proxied/containerized deployments behind Caddy. When running directly outside Docker on localhost, `main.ts` defaults to `HOST=127.0.0.1` and `TRUST_PROXY=0` (set `HOST=0.0.0.0` and `TRUST_PROXY=1` if you put your own reverse proxy in front of it).
 
 **The domain.** Let's Encrypt needs a name, not a bare IP. Any domain works (for example, `api.uniplayer.org` with an A record to the VPS IP). Free and with no account: [sslip.io](https://sslip.io), whose names point at the IP written in them (`203-0-113-5.sslip.io`).
 

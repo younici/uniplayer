@@ -29,6 +29,8 @@ export interface Helpers {
 const member = (d: Row) => Number(d.member ?? d.id);
 const person = (d: Row): Person => ({ id: member(d), device: Number(d.id), code: String(d.code), name: String(d.name) });
 
+const MAX_MEMBER_STREAMS = 5;
+
 export function roomRoutes(h: Helpers): [string, RegExp, (c: Ctx) => unknown][] {
   const RID = "([A-Za-z0-9_-]{8})";
   const mine = (c: Ctx) => {
@@ -160,7 +162,9 @@ export function roomRoutes(h: Helpers): [string, RegExp, (c: Ctx) => unknown][] 
     const id = c.params[0]!;
     const r = rooms.get(id) ?? fail(404, "this room is closed");
     const me = member(d);
-    if (!r.members.some((m) => m.id === me)) fail(403, "not in this room");
+    const m = r.members.find((x) => x.id === me);
+    if (!m) return fail(403, "not in this room");
+    if (m.streams >= MAX_MEMBER_STREAMS) return fail(429, "too many streams");
     c.res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store, no-transform",

@@ -5,6 +5,7 @@ import {
   emptyAutopilotBreakdown,
   getAutopilotScoringVersion,
   getAutopilotTelemetryEntries,
+  getAutopilotTrackDebugSummary,
   recordAutopilotOutcome,
   recordAutopilotPick,
   SCORING_STORAGE_KEY,
@@ -149,6 +150,62 @@ test("dev scoring version toggle defaults to v3 and persists via localStorage wh
   } finally {
     (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
     setAutopilotScoringVersion("v3");
+    clearAutopilotTelemetry();
+  }
+});
+
+test("telemetry preserves source, stationDeviationReason, and softArtistPenalty in entries and debug summary", () => {
+  clearAutopilotTelemetry();
+
+  const backing = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => void backing.set(k, v),
+    removeItem: (k: string) => void backing.delete(k),
+  };
+
+  try {
+    recordAutopilotPick({
+      trackId: 801,
+      scoringVersion: "v3",
+      seedIds: [10],
+      genreFamily: "pop",
+      source: "catalog",
+      stationDeviationReason: null,
+      breakdown: { ...emptyAutopilotBreakdown(), rrf: 3.5, total: 4.7 },
+    });
+    recordAutopilotPick({
+      trackId: 802,
+      scoringVersion: "v3",
+      seedIds: [10],
+      genreFamily: "electronic",
+      source: "related",
+      stationDeviationReason: "primary_catalog_exhausted",
+      breakdown: { ...emptyAutopilotBreakdown(), rrf: 2.8, softArtistPenalty: -1.5, total: 2.5 },
+    });
+
+    const entries = getAutopilotTelemetryEntries();
+    assert.equal(entries[0]?.source, "catalog");
+    assert.equal(entries[0]?.stationDeviationReason, null);
+    assert.equal(entries[1]?.source, "related");
+    assert.equal(entries[1]?.stationDeviationReason, "primary_catalog_exhausted");
+    assert.equal(entries[1]?.breakdown.softArtistPenalty, -1.5);
+
+    const summary801 = getAutopilotTrackDebugSummary(801)!;
+    assert.equal(summary801.includes("| src=catalog"), true);
+    assert.equal(summary801.includes("| dev="), false);
+
+    const summary802 = getAutopilotTrackDebugSummary(802)!;
+    assert.equal(summary802.includes("soft -1.50"), true);
+    assert.equal(summary802.includes("| src=related"), true);
+    assert.equal(summary802.includes("| dev=primary_catalog_exhausted"), true);
+
+    // Reloading from localStorage preserves source and stationDeviationReason.
+    const raw = backing.get(TELEMETRY_STORAGE_KEY);
+    assert.ok(raw && raw.includes("primary_catalog_exhausted"));
+  } finally {
+    (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
     clearAutopilotTelemetry();
   }
 });

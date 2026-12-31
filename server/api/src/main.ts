@@ -8,7 +8,8 @@ import { route } from "./routes.ts";
  * of running apps. JSON over HTTP behind Caddy (TLS); data in SQLite under DATA_DIR.
  */
 const PORT = Number(process.env.PORT ?? 8080);
-const TRUST_PROXY = process.env.TRUST_PROXY !== "0";
+const HOST = process.env.HOST || "127.0.0.1";
+const TRUST_PROXY = process.env.TRUST_PROXY === "1";
 
 const server = createServer(async (req, res) => {
   const ip = ipOf(req, TRUST_PROXY);
@@ -28,7 +29,7 @@ const server = createServer(async (req, res) => {
 
 server.requestTimeout = 60_000;
 server.headersTimeout = 15_000;
-server.listen(PORT, () => console.log(`uni player api on :${PORT}`));
+server.listen(PORT, HOST, () => console.log(`uni player api on ${HOST}:${PORT}`));
 
 let shuttingDown = false;
 function shutdown() {

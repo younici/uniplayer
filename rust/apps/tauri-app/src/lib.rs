@@ -3,6 +3,8 @@
 mod android_bridge;
 mod diagnostics;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod discord;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod keyring_cipher;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod migration;
@@ -52,6 +54,8 @@ use crate::updater::TauriUpdaterHost;
 struct AppState {
     runtime: Arc<UniPlayerRuntime>,
     diagnostics: Arc<diagnostics::SessionLogger>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    discord: discord::Presence,
     /// Tracks whether the main window is currently visible for background sync throttling.
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     window_visible: Arc<AtomicBool>,
@@ -148,6 +152,8 @@ async fn sky_invoke(
     state: tauri::State<'_, AppState>,
 ) -> Result<IpcResult<serde_json::Value>, ()> {
     match channel.as_str() {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        "player:state" => return Ok(state.discord.update(args)),
         #[cfg(target_os = "android")]
         "audio:position" => {
             let Some(bridge) = state.android_bridge.as_ref() else {
@@ -395,7 +401,16 @@ async fn sky_invoke(
     }
 
     let _ = (&app, &window);
-    Ok(state.runtime.invoke(&channel, args).await)
+    let result = state.runtime.invoke(&channel, args).await;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if channel == "store:set" && matches!(result, IpcResult::Ok(_)) {
+        // Apply the saved preference even when playback is paused or the current song never changes.
+        state
+            .runtime
+            .settings
+            .read(|s| state.discord.set_enabled(s.prefs.discord_presence));
+    }
+    Ok(result)
 }
 
 /// Receives playback and remote-control events emitted by the Android Media3 / ExoPlayer plugin.
@@ -913,6 +928,8 @@ pub fn run() {
             }
 
             app.manage(AppState {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                discord: discord::Presence::new(runtime.settings.read(|s| s.prefs.discord_presence)),
                 runtime,
                 diagnostics: Arc::clone(&setup_logger),
                 window_visible,
@@ -976,6 +993,10 @@ pub fn run() {
                             .log_session("run_event_exit_requested", &format!("code={code:?}"));
                     }
                     tauri::RunEvent::Exit => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if let Some(state) = app_handle.try_state::<AppState>() {
+                            state.discord.set_enabled(false);
+                        }
                         run_logger.log_session("run_event_exit", "event loop exiting");
                     }
                     #[cfg(target_os = "macos")]

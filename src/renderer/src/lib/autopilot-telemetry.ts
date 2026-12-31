@@ -4,6 +4,9 @@ export type AutopilotScoringVersion = "v2" | "v3";
 /** Playback outcome recorded against an Autopilot-queued track. */
 export type AutopilotOutcome = "skip<25s" | "completed" | "liked" | "disliked";
 
+/** Candidate pool source that produced an Autopilot or station pick. */
+export type AutopilotPickSource = "catalog" | "search" | "related" | "trackStation" | "likes" | "offline";
+
 /** Component-level score breakdown captured when an Autopilot candidate is selected. */
 export interface AutopilotScoreBreakdown {
   rrf: number;
@@ -16,6 +19,7 @@ export interface AutopilotScoreBreakdown {
   scriptPenalty: number;
   popularityPenalty: number;
   skipPenalty: number;
+  softArtistPenalty?: number;
   artistBoost: number;
   total: number;
 }
@@ -29,6 +33,8 @@ export interface AutopilotTelemetryEntry {
   genreFamily: string | null;
   addedAt: number;
   outcome?: AutopilotOutcome;
+  source?: AutopilotPickSource;
+  stationDeviationReason?: string | null;
 }
 
 /** Aggregated counts and fast-skip rate for one scoring version. */
@@ -90,6 +96,7 @@ export function emptyAutopilotBreakdown(): AutopilotScoreBreakdown {
     scriptPenalty: 0,
     popularityPenalty: 0,
     skipPenalty: 0,
+    softArtistPenalty: 0,
     artistBoost: 0,
     total: 0,
   };
@@ -101,6 +108,17 @@ function isScoringVersion(value: unknown): value is AutopilotScoringVersion {
 
 function isOutcome(value: unknown): value is AutopilotOutcome {
   return value === "skip<25s" || value === "completed" || value === "liked" || value === "disliked";
+}
+
+function isPickSource(value: unknown): value is AutopilotPickSource {
+  return (
+    value === "catalog" ||
+    value === "search" ||
+    value === "related" ||
+    value === "trackStation" ||
+    value === "likes" ||
+    value === "offline"
+  );
 }
 
 function sanitizeBreakdown(raw: unknown): AutopilotScoreBreakdown {
@@ -122,6 +140,7 @@ function sanitizeBreakdown(raw: unknown): AutopilotScoreBreakdown {
     scriptPenalty: num("scriptPenalty"),
     popularityPenalty: num("popularityPenalty"),
     skipPenalty: num("skipPenalty"),
+    softArtistPenalty: num("softArtistPenalty"),
     artistBoost: num("artistBoost"),
     total: num("total"),
   };
@@ -146,6 +165,10 @@ function sanitizeEntry(raw: unknown): AutopilotTelemetryEntry | null {
     addedAt,
   };
   if (isOutcome(obj.outcome)) entry.outcome = obj.outcome;
+  if (isPickSource(obj.source)) entry.source = obj.source;
+  if (typeof obj.stationDeviationReason === "string" || obj.stationDeviationReason === null) {
+    entry.stationDeviationReason = obj.stationDeviationReason;
+  }
   return entry;
 }
 
@@ -232,6 +255,8 @@ export function recordAutopilotPick(
     genreFamily: input.genreFamily,
     addedAt: input.addedAt ?? Date.now(),
     ...(input.outcome ? { outcome: input.outcome } : {}),
+    ...(input.source ? { source: input.source } : {}),
+    ...(input.stationDeviationReason !== undefined ? { stationDeviationReason: input.stationDeviationReason } : {}),
   };
   entries.push(entry);
   if (entries.length > TELEMETRY_MAX_ENTRIES) {
@@ -332,7 +357,11 @@ export function getAutopilotTrackDebugSummary(trackId: number): string | null {
     const signed = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`;
     const genre = entry.genreFamily ?? "neutral";
     const seeds = entry.seedIds.length ? entry.seedIds.join(",") : "none";
-    return `[${entry.scoringVersion}] score=${b.total.toFixed(2)} (RRF ${b.rrf.toFixed(2)}, co ${b.coOccurrence.toFixed(2)}, genre ${signed(b.genreTag)}, script ${b.scriptPenalty.toFixed(2)}, pop ${b.popularityPenalty.toFixed(2)}) | genre=${genre} | seeds=${seeds}`;
+    const soft = b.softArtistPenalty ?? 0;
+    const softPart = soft !== 0 ? `, soft ${soft.toFixed(2)}` : "";
+    const sourcePart = entry.source ? ` | src=${entry.source}` : "";
+    const devPart = entry.stationDeviationReason ? ` | dev=${entry.stationDeviationReason}` : "";
+    return `[${entry.scoringVersion}] score=${b.total.toFixed(2)} (RRF ${b.rrf.toFixed(2)}, co ${b.coOccurrence.toFixed(2)}, genre ${signed(b.genreTag)}, script ${b.scriptPenalty.toFixed(2)}, pop ${b.popularityPenalty.toFixed(2)}${softPart}) | genre=${genre} | seeds=${seeds}${sourcePart}${devPart}`;
   }
   return null;
 }

@@ -4,13 +4,40 @@ import { isAndroid, isTauri } from "@shared/platform";
 import { isLocalTrack, type ErrorCode, type Page, type QueueSource, type Track } from "@shared/types";
 import * as engine from "@/audio/engine";
 import { getActivity, subscribeActivity } from "@/lib/activity";
-import { AUTOPILOT_REJECTED_TTL_MS, classifyTrackGenreFamily, isAlteredVersion, normalizeAutopilotTags, normalizeTrackKey, pickWeightedAutopilotSeeds, primaryArtistKey, rankAutopilotCandidates, rankAutopilotCandidatesDetailed } from "@/lib/autopilot";
+import {
+  AUTOPILOT_REJECTED_TTL_MS,
+  SOFT_ARTIST_PENALTY_DURATION,
+  applySoftArtistPenalty,
+  classifyTrackGenreFamily,
+  decaySoftArtistPenalties,
+  isAlteredVersion,
+  isArtistMatch,
+  normalizeAutopilotTags,
+  normalizeTrackKey,
+  pickWeightedAutopilotSeeds,
+  primaryArtistKey,
+  rankAutopilotCandidates,
+  rankAutopilotCandidatesDetailed,
+  rankFallbackCandidatesDetailed,
+  resolveStationUserId,
+  revertSoftArtistPenalty,
+} from "@/lib/autopilot";
 import { getAutopilotScoringVersion, getAutopilotTelemetryEntries, recordAutopilotOutcome, recordAutopilotPick, setAutopilotScoringVersion, summarizeAutopilotTelemetry } from "@/lib/autopilot-telemetry";
 import { tr } from "@/i18n";
 import { isHidden } from "@/lib/hidden";
 import { call } from "@/lib/sky";
 import { artistKey, balancedShuffle, spaceBatch } from "@/lib/smart-shuffle";
-import { createTopUpController, type TopUpOutcome, type TopUpSource } from "@/lib/topup-controller";
+import {
+  applyUndoDislikeToQueue,
+  clampAutoFrom,
+  createTopUpController,
+  planDislikeQueueTrack,
+  recomputeStationPacingFromQueue,
+  removeQueueTrackAt,
+  type StationSessionSignals,
+  type TopUpOutcome,
+  type TopUpSource,
+} from "@/lib/topup-controller";
 import { createTransportDispatcher } from "@/lib/transport";
 import { useLikes } from "./likes";
 import { connectActions, notifySeek as notifyConnectSeek, useConnect } from "./connect";
@@ -161,6 +188,9 @@ function shuffled<T>(list: T[]): T[] {
 /** Tracks added by hand ("play next", "add to queue"): they stay put when the queue is rebuilt. */
 const manual = new WeakSet<Track>();
 
+/** Returns whether `track` was inserted manually via "Play Next" or "Add to Queue". */
+export const isManualQueueTrack = (track: Track): boolean => manual.has(track);
+
 const RECENT_PLAYED_LIMIT = 60;
 const recentPlayedIds: number[] = [];
 
@@ -180,10 +210,8 @@ interface TrackProvenance {
   tags: string[];
 }
 
-/** Keeps `autoFrom` pointing at a valid queue index, or -1 when there are no autopilot tracks left. */
-const clampAutoFrom = (autoFrom: number, len: number) => (autoFrom >= 0 && autoFrom < len ? autoFrom : -1);
-
 /** Session signals driving multi-seed autopilot: anchor, context profile, provenance weights, skips, boosts, and rerolls. */
+let sessionToken = 0;
 let anchorTrack: Track | null = null;
 let tracksPlayedSinceStart = 0;
 let consecutiveAutopilotFastSkips = 0;
@@ -192,6 +220,10 @@ const completedTracks: Track[] = [];
 const autopilotCompletedTracks: Track[] = [];
 const likedSessionTracks: Track[] = [];
 const skippedArtists = new Map<string, number>();
+const softPenalizedArtists = new Map<string, number>();
+const dislikedTrackIds = new Set<number>();
+const softDislikeSeqs = new Map<string, Map<number, number>>();
+let nextSoftDislikeSeq = 0;
 const boostedArtists = new Map<string, number>();
 const sessionRerolledIds = new Set<number>();
 const trackProvenance = new Map<number, TrackProvenance>();
@@ -199,6 +231,48 @@ const seedMultipliers = new Map<number, number>();
 const penalizedGenreFamilies = new Map<string, number>();
 const penalizedTags = new Map<string, number>();
 const localSeedCache = new Map<number, Track | null>();
+
+const stationSession: StationSessionSignals = {
+  seed: null,
+  artistKey: null,
+  userId: null,
+  artistName: null,
+  catalogTracks: [],
+  catalogCursor: null,
+  catalogSearchCursor: null,
+  catalogLoaded: false,
+  catalogExhausted: false,
+  catalogMode: "userTracks",
+  seenCatalogCursors: [],
+  autoCount: 0,
+  primaryCount: 0,
+  lastPickedWasGuest: false,
+  lastGuestGlobalSlot: null,
+};
+
+/** Recomputes continuous station pacing counters from the live queue when a station is active. */
+function syncStationPacingFromQueue() {
+  const { queue, autoFrom, source } = get();
+  if (source.kind !== "station" || !stationSession.artistKey) return;
+  Object.assign(
+    stationSession,
+    recomputeStationPacingFromQueue(
+      queue,
+      autoFrom,
+      queue.length,
+      stationSession.artistKey,
+      stationSession.userId,
+      (t) => manual.has(t),
+      isArtistMatch,
+    ),
+  );
+}
+
+function isStationPrimaryOrAnchor(track: Track | null): boolean {
+  if (!track) return false;
+  if (stationSession.seed && track.id === stationSession.seed.id) return true;
+  return isArtistMatch(track, stationSession.artistKey, stationSession.userId);
+}
 
 function applySeedMultiplier(seedIds: readonly number[], factor: number) {
   for (const seedId of seedIds) {
@@ -257,6 +331,7 @@ function addToSessionProfile(track: Track | null) {
 }
 
 function resetSessionSignals(anchor: Track | null, tracks?: Track[], index?: number, source?: QueueSource) {
+  sessionToken++;
   anchorTrack = anchor;
   tracksPlayedSinceStart = 0;
   consecutiveAutopilotFastSkips = 0;
@@ -265,12 +340,54 @@ function resetSessionSignals(anchor: Track | null, tracks?: Track[], index?: num
   autopilotCompletedTracks.length = 0;
   likedSessionTracks.length = 0;
   skippedArtists.clear();
+  softPenalizedArtists.clear();
+  dislikedTrackIds.clear();
+  softDislikeSeqs.clear();
   boostedArtists.clear();
   sessionRerolledIds.clear();
   trackProvenance.clear();
   seedMultipliers.clear();
   penalizedGenreFamilies.clear();
   penalizedTags.clear();
+  if (source?.kind === "station" && anchor) {
+    const artistKeyVal = primaryArtistKey(anchor) || null;
+    const userIdVal = resolveStationUserId(anchor, artistKeyVal);
+    Object.assign(stationSession, {
+      seed: anchor,
+      artistKey: artistKeyVal,
+      userId: userIdVal,
+      artistName: anchor.artist.trim() || anchor.user.username.trim() || null,
+      catalogTracks: [],
+      catalogCursor: null,
+      catalogSearchCursor: null,
+      catalogLoaded: false,
+      catalogExhausted: false,
+      catalogMode: userIdVal !== null ? "userTracks" : "search",
+      seenCatalogCursors: [],
+      autoCount: 0,
+      primaryCount: 0,
+      lastPickedWasGuest: false,
+      lastGuestGlobalSlot: null,
+    });
+  } else {
+    Object.assign(stationSession, {
+      seed: null,
+      artistKey: null,
+      userId: null,
+      artistName: null,
+      catalogTracks: [],
+      catalogCursor: null,
+      catalogSearchCursor: null,
+      catalogLoaded: false,
+      catalogExhausted: false,
+      catalogMode: "userTracks",
+      seenCatalogCursors: [],
+      autoCount: 0,
+      primaryCount: 0,
+      lastPickedWasGuest: false,
+      lastGuestGlobalSlot: null,
+    });
+  }
   if (!anchor) return;
   if (!isLocalTrack(anchor.id)) sessionProfile.push(anchor);
   if (tracks && source && source.kind !== "static" && source.kind !== "station") {
@@ -311,7 +428,7 @@ function recordCompleted(track: Track | null, natural: boolean): boolean {
       applySeedMultiplier(prov.seedIds, 1.15);
     }
   }
-  if (!inAutopilot || source.kind === "station") {
+  if (!inAutopilot || (source.kind === "station" && isStationPrimaryOrAnchor(track))) {
     addToSessionProfile(track);
   }
   return true;
@@ -606,6 +723,7 @@ const topUpController = createTopUpController({
   setState: (patch) => set(patch as Partial<PlayerStore>),
   getSignals: () => {
     const settingsState = useSettings.getState();
+    const curSource = get().source;
     return {
       anchorTrack,
       tracksPlayedSinceStart,
@@ -617,6 +735,7 @@ const topUpController = createTopUpController({
       history: settingsState.history,
       likedIds: useLikes.getState().ids,
       skippedArtists,
+      softPenalizedArtists,
       boostedArtists,
       rejectedIds: activeRejectedIds(),
       seedMultipliers,
@@ -624,8 +743,10 @@ const topUpController = createTopUpController({
       penalizedTags,
       autopilotEnabled: settingsState.prefs.autopilot,
       autopilotMode: settingsState.prefs.autopilotMode,
+      station: curSource.kind === "station" ? stationSession : undefined,
     };
   },
+  updateStation: (patch) => Object.assign(stationSession, patch),
   playable,
   isLocalTrack,
   fetchTracks: (ids) => call("data:tracks", ids),
@@ -634,6 +755,7 @@ const topUpController = createTopUpController({
   fetchRelated: (trackId) => call("data:related", trackId),
   fetchTrackStation: (trackId) => call("data:trackStation", trackId),
   fetchUserTracks: (userId, cursor) => call("data:userTracks", userId, cursor),
+  fetchSearchTracks: (query, cursor) => call("data:search", query, "tracks", cursor) as Promise<Page<Track>>,
   fetchLikes: (cursor) => call("data:likes", cursor),
   fetchOfflineTracks: () => call("offline:tracks"),
   resolveLocalSeed,
@@ -641,11 +763,14 @@ const topUpController = createTopUpController({
   spaceBatch,
   artistKey,
   primaryArtistKey,
+  isArtistMatch,
   normalizeTrackKey,
   isAlteredVersion,
   pickWeightedAutopilotSeeds,
   rankAutopilotCandidates,
   rankAutopilotCandidatesDetailed,
+  rankFallbackCandidatesDetailed,
+  decaySoftArtistPenalties,
   getAutopilotScoringVersion,
   onAutopilotPicked: (picks) => {
     recordAutopilotProvenance(picks);
@@ -656,6 +781,8 @@ const topUpController = createTopUpController({
         seedIds: pick.seedIds,
         genreFamily: pick.genreFamily,
         breakdown: pick.breakdown,
+        ...(pick.source ? { source: pick.source } : {}),
+        ...(pick.stationDeviationReason !== undefined ? { stationDeviationReason: pick.stationDeviationReason } : {}),
       });
     }
   },
@@ -844,6 +971,7 @@ function clearUpcomingAutopilotTail() {
   if (cut === index + 1 || upcomingIdx >= cut) engine.clearPrefetch();
   const nextAutoFrom = autoFrom >= 0 && autoFrom <= index ? autoFrom : -1;
   set({ queue: queue.slice(0, cut), autoFrom: nextAutoFrom });
+  syncStationPacingFromQueue();
 }
 
 function advance(auto: boolean) {
@@ -951,25 +1079,28 @@ export const localPlayer = {
     if (cur && autoFrom >= 0 && index >= autoFrom) {
       if (pos < 25) {
         consecutiveAutopilotFastSkips++;
-        penalizeAutopilotFeatures(cur, 1.0, 0.75);
-        const artistKeyVal = primaryArtistKey(cur);
-        if (artistKeyVal && !isLocalTrack(cur.id)) {
-          skippedArtists.set(artistKeyVal, (skippedArtists.get(artistKeyVal) ?? 0) + 1);
-          const { queue } = get();
-          let prunedNext = false;
-          const prunedTracks: Track[] = [];
-          const nextQueue = queue.filter((t, i) => {
-            if (i > index && i >= autoFrom && !manual.has(t) && primaryArtistKey(t) === artistKeyVal) {
-              if (i === index + 1) prunedNext = true;
-              prunedTracks.push(t);
-              return false;
+        const isStationPrimary = get().source.kind === "station" && isStationPrimaryOrAnchor(cur);
+        if (!isStationPrimary) {
+          penalizeAutopilotFeatures(cur, 1.0, 0.75);
+          const artistKeyVal = primaryArtistKey(cur);
+          if (artistKeyVal && !isLocalTrack(cur.id)) {
+            skippedArtists.set(artistKeyVal, (skippedArtists.get(artistKeyVal) ?? 0) + 1);
+            const { queue } = get();
+            let prunedNext = false;
+            const prunedTracks: Track[] = [];
+            const nextQueue = queue.filter((t, i) => {
+              if (i > index && i >= autoFrom && !manual.has(t) && primaryArtistKey(t) === artistKeyVal) {
+                if (i === index + 1) prunedNext = true;
+                prunedTracks.push(t);
+                return false;
+              }
+              return true;
+            });
+            if (prunedTracks.length > 0) {
+              rememberRerolled(prunedTracks);
+              if (prunedNext) engine.clearPrefetch();
+              set({ queue: nextQueue, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
             }
-            return true;
-          });
-          if (prunedTracks.length > 0) {
-            rememberRerolled(prunedTracks);
-            if (prunedNext) engine.clearPrefetch();
-            set({ queue: nextQueue, autoFrom: clampAutoFrom(autoFrom, nextQueue.length) });
           }
         }
         recordAutopilotOutcome(cur.id, "skip<25s");
@@ -1058,6 +1189,7 @@ export const localPlayer = {
         { keyOf: artistKey, idOf: (t) => t.id, recentIds: new Set(recentPlayedIds) },
       );
       set({ shuffle: true, original: s.original ?? s.queue.filter((t) => !manual.has(t)), queue: [...played, ...keep, ...rest], pending: shuffled(s.pending), autoFrom: -1 });
+      syncStationPacingFromQueue();
       void shuffleWholeList();
       return;
     }
@@ -1071,6 +1203,7 @@ export const localPlayer = {
       const pos = current ? list.findIndex((t) => t.id === current.id) : -1;
       set({ shuffle: false, original: null, queue: [...played, ...keep, ...(pos >= 0 ? list.slice(pos + 1) : [])], pending: [], autoFrom: -1 });
     }
+    syncStationPacingFromQueue();
     void topUp(true);
   },
   cycleRepeat() {
@@ -1124,7 +1257,8 @@ export const localPlayer = {
     q.splice(at, 0, item);
     if (at === index + 1) engine.clearPrefetch();
     let nextAutoFrom = autoFrom;
-    if (autoFrom >= 0 && autoFrom <= index) nextAutoFrom = at + 1;
+    // Preserve `autoFrom` when already inside the autopilot zone so played station counters stay intact.
+    if (autoFrom >= 0 && autoFrom <= index) nextAutoFrom = autoFrom;
     else if (autoFrom >= at) nextAutoFrom = autoFrom + 1;
     set({ queue: q, autoFrom: clampAutoFrom(nextAutoFrom, q.length) });
   },
@@ -1141,7 +1275,8 @@ export const localPlayer = {
     if (autoFrom >= 0 && autoFrom <= index) {
       at = index + 1;
       while (at < q.length && manual.has(q[at]!)) at++;
-      nextAutoFrom = at + 1;
+      // Keep played station tracks `[autoFrom..index]` anchored when inserting manually after `index`.
+      nextAutoFrom = autoFrom;
     } else if (autoFrom > index && autoFrom <= q.length) {
       at = autoFrom;
       nextAutoFrom = autoFrom + 1;
@@ -1347,40 +1482,145 @@ export const player = {
     localPlayer.addToQueue(track);
   },
   removeAt(i: number) {
-    const { queue, index, autoFrom, repeat } = get();
-    if (remote || i === index || i < 0 || i >= queue.length) return;
-    if (autoFrom >= 0 && i >= autoFrom && queue[i]) recordRejectedTrack(queue[i]!, 1);
-    const upcomingIdx = nextIndex(index, repeat === "all");
-    if (i === index + 1 || i === upcomingIdx) engine.clearPrefetch();
-    const nextQueue = queue.filter((_, k) => k !== i);
-    const nextAutoFrom = autoFrom > i ? autoFrom - 1 : autoFrom;
-    set({ queue: nextQueue, index: i < index ? index - 1 : index, autoFrom: clampAutoFrom(nextAutoFrom, nextQueue.length) });
-  },
-  /** Explicitly dislike an autopilot suggestion: reject it strongly and either skip or remove it from the queue. */
-  dislikeAutopilotTrack(queueIndex: number) {
     if (remote) return;
-    const { queue, index, autoFrom } = get();
-    if (queueIndex < 0 || queueIndex >= queue.length) return;
-    const target = queue[queueIndex];
-    if (!target) return;
-    recordRejectedTrack(target, 2);
-    penalizeAutopilotFeatures(target, 1.0, 0.5);
+    const { queue, index, autoFrom, repeat, source, pending } = get();
+    const res = removeQueueTrackAt({ queue, index, autoFrom, repeat, removeIndex: i, playable });
+    if (!res) return;
+    if (res.nextTrackChanged) engine.clearPrefetch();
+    // Cancel any in-flight top-up so stale pacing cannot overwrite the recomputed queue state.
+    rebuild++;
+    topUpController.cancelRetry();
+    set({ queue: res.queue, index: res.index, autoFrom: res.autoFrom });
+    syncStationPacingFromQueue();
+    const hasCursor = source.kind !== "static" && source.kind !== "station" && !!source.cursor;
+    const lookahead =
+      res.autoFrom >= 0 || source.kind === "station" || (pending.length === 0 && !hasCursor) ? AHEAD_AUTO : AHEAD;
+    if (res.index >= 0 && res.queue.length - res.index <= lookahead) {
+      void topUp();
+    }
+  },
+  /**
+   * Explicitly dislike a single autopilot recommendation: removes ONLY that track, hides it for
+   * 14 days, applies a decaying 5-pick soft artist penalty without altering seed/genre/tag weights
+   * or neighboring tracks, and returns an idempotent undo callback.
+   */
+  dislikeAutopilotTrack(queueIndex: number): (() => void) | null {
+    if (remote) return null;
+    const { queue, index, autoFrom, repeat } = get();
+    const plan = planDislikeQueueTrack({ queue, index, autoFrom, repeat, dislikeIndex: queueIndex, playable });
+    if (!plan) return null;
+
+    const mySession = sessionToken;
+    const target = plan.target;
+    const prevRejectedEntry = useSettings.getState().autopilotRejected.find((e) => e.id === target.id) ?? null;
+    const alreadyDisliked = dislikedTrackIds.has(target.id);
+    const artistKeyVal = primaryArtistKey(target);
+    const prevSoftRemaining = artistKeyVal ? (softPenalizedArtists.get(artistKeyVal) ?? 0) : 0;
+    let appliedSoftPenaltySeq = 0;
+
+    recordRejectedTrack(target, 0);
+    if (!alreadyDisliked) {
+      dislikedTrackIds.add(target.id);
+      if (artistKeyVal) {
+        applySoftArtistPenalty(softPenalizedArtists, artistKeyVal, SOFT_ARTIST_PENALTY_DURATION);
+        appliedSoftPenaltySeq = ++nextSoftDislikeSeq;
+        let artistSeqs = softDislikeSeqs.get(artistKeyVal);
+        if (!artistSeqs) {
+          artistSeqs = new Map<number, number>();
+          softDislikeSeqs.set(artistKeyVal, artistSeqs);
+        }
+        artistSeqs.set(target.id, appliedSoftPenaltySeq);
+      }
+    }
     recordAutopilotOutcome(target.id, "disliked");
     consecutiveAutopilotFastSkips = 0;
-    if (queueIndex === index) {
+
+    if (plan.wasPlaying) {
       cancelPendingSkip();
       starts++;
       playIntent++;
-      clearUpcomingAutopilotTail();
-      void advance(false);
-      return;
+      rebuild++;
+      topUpController.cancelRetry();
+      engine.clearPrefetch();
+      set({ queue: plan.queue, index: plan.index, autoFrom: plan.autoFrom });
+      syncStationPacingFromQueue();
+      if (plan.nextPlayableAfterRemove >= 0) {
+        start(plan.nextPlayableAfterRemove);
+      } else {
+        void advance(false);
+      }
+    } else {
+      if (plan.nextTrackChanged) engine.clearPrefetch();
+      rebuild++;
+      topUpController.cancelRetry();
+      set({ queue: plan.queue, index: plan.index, autoFrom: plan.autoFrom });
+      syncStationPacingFromQueue();
+      void topUp();
     }
-    if (queueIndex === index + 1) engine.clearPrefetch();
-    const nextQueue = queue.filter((_, k) => k !== queueIndex);
-    const nextIndexVal = queueIndex < index ? index - 1 : index;
-    const nextAutoFrom = clampAutoFrom(autoFrom > queueIndex ? autoFrom - 1 : autoFrom, nextQueue.length);
-    set({ queue: nextQueue, index: nextIndexVal, autoFrom: nextAutoFrom });
-    void player.refreshAutopilot();
+
+    let undone = false;
+    return () => {
+      if (undone || remote || mySession !== sessionToken) return;
+      undone = true;
+      const curRejected = useSettings.getState().autopilotRejected;
+      const withoutTarget = curRejected.filter((e) => e.id !== target.id);
+      const restoredRejected = prevRejectedEntry
+        ? [prevRejectedEntry, ...withoutTarget].slice(0, REJECTED_MAX)
+        : withoutTarget;
+      useSettings.getState().save({ autopilotRejected: restoredRejected });
+      if (!alreadyDisliked) {
+        dislikedTrackIds.delete(target.id);
+        if (artistKeyVal) {
+          const artistSeqs = softDislikeSeqs.get(artistKeyVal);
+          artistSeqs?.delete(target.id);
+          let hasNewerDislike = false;
+          if (artistSeqs) {
+            for (const seq of artistSeqs.values()) {
+              if (seq > appliedSoftPenaltySeq) {
+                hasNewerDislike = true;
+                break;
+              }
+            }
+            if (artistSeqs.size === 0) softDislikeSeqs.delete(artistKeyVal);
+          }
+          // Preserve newer dislikes added after this click, and clamp restored penalties so Undo
+          // never inflates an already-decayed penalty back up.
+          if (!hasNewerDislike) {
+            const restoredRemaining =
+              prevSoftRemaining > 0 && artistSeqs && artistSeqs.size > 0
+                ? Math.min(prevSoftRemaining, softPenalizedArtists.get(artistKeyVal) ?? 0)
+                : 0;
+            revertSoftArtistPenalty(softPenalizedArtists, artistKeyVal, restoredRemaining);
+          }
+        }
+      }
+      const curState = get();
+      const restored = applyUndoDislikeToQueue({
+        queue: curState.queue,
+        index: curState.index,
+        autoFrom: curState.autoFrom,
+        repeat: curState.repeat,
+        target,
+        wasAuto: plan.wasAuto,
+        prevNeighbor: plan.prevNeighbor,
+        nextNeighbor: plan.nextNeighbor,
+        originalIndex: plan.originalIndex,
+        playable,
+      });
+      if (restored.nextTrackChanged) engine.clearPrefetch();
+      rebuild++;
+      topUpController.cancelRetry();
+      set({ queue: restored.queue, index: restored.index, autoFrom: restored.autoFrom });
+      syncStationPacingFromQueue();
+    };
+  },
+  /** Awaits the in-flight station top-up started by `playFrom`, or runs one if idle. */
+  async fillStation(): Promise<TopUpOutcome> {
+    if (remote || connectActions.isRemoteControlling()) {
+      return { kind: "stopped", reason: "remote" };
+    }
+    const active = await topUpController.waitForIdle();
+    return active ?? topUp(true);
   },
   /** Discards upcoming autopilot tracks for this session and fetches a fresh batch with the current mode and signals. */
   async refreshAutopilot(): Promise<void> {
@@ -1390,7 +1630,7 @@ export const player = {
   },
   /** Drag in the queue panel: move upcoming item `from` to `to` (queue indexes). */
   move(from: number, to: number) {
-    const { queue, index, autoFrom, repeat } = get();
+    const { queue, index, autoFrom, repeat, source } = get();
     if (remote || from === to || from === index || to <= index || from < 0 || from >= queue.length || to >= queue.length) return;
     const upcomingIdx = nextIndex(index, repeat === "all");
     const q = [...queue];
@@ -1401,8 +1641,13 @@ export const player = {
       if (from < autoFrom && to >= autoFrom) nextAutoFrom = autoFrom - 1;
       else if (from >= autoFrom && to < autoFrom) nextAutoFrom = autoFrom + 1;
     }
+    if (source.kind === "station" || autoFrom >= 0) {
+      rebuild++;
+      topUpController.cancelRetry();
+    }
     if (from === index + 1 || to === index + 1 || from === upcomingIdx || to === upcomingIdx) engine.clearPrefetch();
     set({ queue: q, autoFrom: clampAutoFrom(nextAutoFrom, q.length) });
+    syncStationPacingFromQueue();
   },
   clearUpcoming() {
     if (remote) return;
@@ -1632,7 +1877,7 @@ useLikes.subscribe((s) => {
     if (existingIdx >= 0) likedSessionTracks.splice(existingIdx, 1);
     likedSessionTracks.push(match);
     if (likedSessionTracks.length > LIKED_SESSION_MAX) likedSessionTracks.shift();
-    if (source.kind === "station" || autoFrom < 0 || matchIdx < autoFrom) {
+    if ((source.kind === "station" && isStationPrimaryOrAnchor(match)) || (source.kind !== "station" && (autoFrom < 0 || matchIdx < autoFrom))) {
       addToSessionProfile(match);
     }
     const key = primaryArtistKey(match);

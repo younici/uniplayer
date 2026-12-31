@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { createReadStream, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createReadStream, statSync, unlinkSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { all, DATA, one, run, tx, type Row } from "./db.ts";
@@ -201,7 +202,10 @@ async function addFriend(c: Ctx) {
 
 function acceptFriend(c: Ctx) {
   const d = me(c);
-  const other = deviceByCode(normCode(c.params[0]));
+  limit(`friend-op:${d.id}`, 30, HOUR);
+  const code = normCode(c.params[0]);
+  const other = one("SELECT * FROM devices WHERE code = ?", code);
+  if (!other) return fail(404, "no such request");
   const [a, b] = pair(Number(d.id), Number(other.id));
   const r = run("UPDATE friends SET accepted = 1 WHERE a = ? AND b = ? AND asked_by = ?", a, b, other.id);
   if (!r.changes) fail(404, "no such request");
@@ -212,13 +216,17 @@ function acceptFriend(c: Ctx) {
 /** Decline, cancel or unfriend; the messages between the two go too. */
 function removeFriend(c: Ctx) {
   const d = me(c);
-  const other = deviceByCode(normCode(c.params[0]));
-  const [a, b] = pair(Number(d.id), Number(other.id));
-  tx(() => {
-    run("DELETE FROM friends WHERE a = ? AND b = ?", a, b);
-    run("DELETE FROM messages WHERE (sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)", d.id, other.id, other.id, d.id);
-  });
-  bump(Number(d.id), Number(other.id));
+  limit(`friend-op:${d.id}`, 30, HOUR);
+  const code = normCode(c.params[0]);
+  const other = one("SELECT * FROM devices WHERE code = ?", code);
+  if (other) {
+    const [a, b] = pair(Number(d.id), Number(other.id));
+    tx(() => {
+      run("DELETE FROM friends WHERE a = ? AND b = ?", a, b);
+      run("DELETE FROM messages WHERE (sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)", d.id, other.id, other.id, d.id);
+    });
+    bump(Number(d.id), Number(other.id));
+  }
   send(c.res, 200, friendsOf(one("SELECT * FROM devices WHERE id = ?", d.id)!));
 }
 
@@ -320,7 +328,7 @@ function chat(c: Ctx) {
 
 function chatSeen(c: Ctx) {
   const d = me(c);
-  const other = deviceByCode(normCode(c.params[0]));
+  const other = friendOrFail(d, normCode(c.params[0]));
   run("UPDATE messages SET seen = 1 WHERE recipient = ? AND sender = ? AND seen = 0", d.id, other.id);
   send(c.res, 204, null);
 }
@@ -431,13 +439,24 @@ async function putBackup(c: Ctx) {
   const token = String(c.req.headers["x-backup-write"] ?? "");
   if (!/^[0-9a-f]{64}$/.test(token)) fail(401, "write token missing");
   limit(`backup-put:${c.ip}`, 60, HOUR);
-  const was = one("SELECT write_hash FROM backups WHERE id = ?", id);
-  if (was && was.write_hash !== sha(token)) fail(403, "not your backup");
-  // new copies: a few a day from one address
-  if (!was) limit(`backup-new:${c.ip}`, 10, DAY);
   const data = await readBody(c.req, BACKUP_MAX);
   if (data.length < 32 || data.subarray(0, 4).toString() !== "SCB1") fail(400, "not a backup");
-  run("INSERT INTO backups (id, write_hash, data, updated) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated = excluded.updated", id, sha(token), data, Date.now());
+  const hash = sha(token);
+  tx(() => {
+    const was = one("SELECT write_hash FROM backups WHERE id = ?", id);
+    if (was && was.write_hash !== hash) fail(403, "not your backup");
+    const v = one("SELECT write_hash FROM vaults WHERE id = ?", id);
+    if (v && v.write_hash !== hash) fail(403, "not your backup");
+    // new copies: a few a day from one address
+    if (!was) limit(`backup-new:${c.ip}`, 10, DAY);
+    run(
+      "INSERT INTO backups (id, write_hash, data, updated) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated = excluded.updated",
+      id,
+      hash,
+      data,
+      Date.now(),
+    );
+  });
   send(c.res, 204, null);
 }
 
@@ -495,6 +514,23 @@ function look(v: unknown) {
   };
 }
 
+/** Decodes CSS hex and single-character escapes up to a fixed point so multi-pass obfuscation is caught. */
+function decodeCssEscapes(input: string): string {
+  let cur = input;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = cur.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\n]?|([\s\S]))/g, (_, hex: string | undefined, ch: string | undefined) => {
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+      }
+      return ch === "\n" ? "" : (ch ?? "");
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 /**
  * A theme's own CSS: style only. Nothing that loads from elsewhere or runs code — no url(), @import, @font-face,
  * expressions, bindings, or markup. The app checks it again before using it.
@@ -503,17 +539,85 @@ export function checkCss(v: unknown): string {
   if (v === undefined || v === null || v === "") return "";
   if (typeof v !== "string") return fail(400, "css must be text");
   if (v.length > 20_000) fail(400, "css too long (20 000 characters)");
-  // read it the way a browser would: comments out, escapes (\70 = p) decoded, so "@im\70ort" is still @import
-  const flat = v
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/\\([0-9a-f]{1,6})\s?/gi, (_, h: string) => {
-      const n = parseInt(h, 16);
-      return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "?";
-    })
-    .replace(/\\(.)/g, "$1")
-    .toLowerCase();
-  const bad = [/url\s*\(/, /@import/, /@font-face/, /@namespace/, /expression\s*\(/, /javascript:/, /behavior\s*:/, /-moz-binding/, /<\/?\s*(style|script)/, /image-set\s*\(/, /src\s*\(/];
-  for (const re of bad) if (re.test(flat)) fail(400, `css: ${re.source.replace(/\\s\*|\\/g, "")} is not allowed`);
+
+  // Normalize line endings per CSS Syntax Level 3 before scanning.
+  const css = v.replace(/\r\n/g, "\n").replace(/[\r\f]/g, "\n");
+  let state: "normal" | "string" | "comment" = "normal";
+  let quote = "";
+  let stripped = "";
+  let neutralized = "";
+
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i]!;
+    if (ch === "<" || ch === ">") fail(400, "css: markup is not allowed");
+
+    if (state === "normal") {
+      if (ch === "\\") {
+        const next = css[i + 1];
+        if (next !== undefined) {
+          if (next === "<" || next === ">") fail(400, "css: markup is not allowed");
+          stripped += ch + next;
+          neutralized += ch + next;
+          i++;
+        } else {
+          stripped += ch;
+          neutralized += ch;
+        }
+      } else if (ch === '"' || ch === "'") {
+        state = "string";
+        quote = ch;
+        stripped += ch;
+        neutralized += ch;
+      } else if (ch === "/" && css[i + 1] === "*") {
+        state = "comment";
+        i++;
+      } else {
+        stripped += ch;
+        neutralized += ch;
+      }
+    } else if (state === "comment") {
+      if (ch === "*" && css[i + 1] === "/") {
+        state = "normal";
+        i++;
+      }
+    } else {
+      if (ch === "\\") {
+        const next = css[i + 1];
+        if (next === undefined) fail(400, "css: unclosed string");
+        if (next === "<" || next === ">") fail(400, "css: markup is not allowed");
+        stripped += ch + next;
+        i++;
+      } else if (ch === "\n") {
+        fail(400, "css: unclosed string");
+      } else if (ch === quote) {
+        state = "normal";
+        stripped += ch;
+        neutralized += ch;
+      } else {
+        stripped += ch;
+      }
+    }
+  }
+
+  if (state === "string") fail(400, "css: unclosed string");
+  if (state === "comment") fail(400, "css: unclosed comment");
+
+  const bad = [
+    /url\s*\(/,
+    /image-set\s*\(/,
+    /src\s*\(/,
+    /@import/,
+    /@font-face/,
+    /@namespace/,
+    /expression\s*\(/,
+    /javascript:/,
+    /behavior\s*:/,
+    /-moz-binding/,
+    /[<>]/,
+  ];
+  for (const view of [decodeCssEscapes(stripped).toLowerCase(), decodeCssEscapes(neutralized).toLowerCase()]) {
+    for (const re of bad) if (re.test(view)) fail(400, `css: ${re.source.replace(/\\s\*|\\/g, "")} is not allowed`);
+  }
   return v;
 }
 
@@ -531,7 +635,9 @@ const themeOut = (t: Row, extra: Record<string, unknown> = {}) => ({
 });
 
 function optionalMe(c: Ctx): Row | null {
-  return c.req.headers.authorization ? me(c) : null;
+  const auth = String(c.req.headers.authorization ?? "");
+  if (!auth || auth.toLowerCase().startsWith("admin ")) return null;
+  return me(c);
 }
 
 function listThemes(c: Ctx) {
@@ -572,6 +678,7 @@ function getTheme(c: Ctx) {
 async function createTheme(c: Ctx) {
   const d = me(c);
   limit(`theme:${d.id}`, 10, DAY);
+  limit(`theme-ip:${c.ip}`, 15, DAY);
   const body = await readJson(c.req, 64 * 1024);
   const id = randomBytes(8).toString("base64url").slice(0, 10);
   run(
@@ -609,25 +716,29 @@ function ownTheme(c: Ctx) {
 
 async function putBackground(c: Ctx) {
   const t = ownTheme(c);
+  limit(`theme-up-dev:${t.author}`, 15, HOUR);
+  limit(`theme-up-ip:${c.ip}`, 30, HOUR);
   const body = await readBody(c.req, 25 * 1024 * 1024);
   const type = sniff(body) ?? fail(415, "png, jpeg, gif, webp, mp4 or webm only");
-  if (t.bg) safeUnlink(String(t.bg));
   const name = `${t.id}-bg-${Date.now().toString(36)}.${EXT[type]}`;
-  writeFileSync(join(DATA, "themes", name), body);
+  await writeFile(join(DATA, "themes", name), body);
   run("UPDATE themes SET bg = ?, bg_type = ? WHERE id = ?", name, type, t.id);
+  if (t.bg && String(t.bg) !== name) safeUnlink(String(t.bg));
   send(c.res, 204, null);
 }
 
 /** The preview is the last step of making a theme: with it the theme shows in the workshop. */
 async function putPreview(c: Ctx) {
   const t = ownTheme(c);
+  limit(`theme-up-dev:${t.author}`, 15, HOUR);
+  limit(`theme-up-ip:${c.ip}`, 30, HOUR);
   const body = await readBody(c.req, 1.5 * 1024 * 1024);
   const type = sniff(body);
   if (!type?.startsWith("image/") || type === "image/gif") fail(415, "png, jpeg or webp only");
-  if (t.preview) safeUnlink(String(t.preview));
   const name = `${t.id}-pv-${Date.now().toString(36)}.${EXT[type!]}`;
-  writeFileSync(join(DATA, "themes", name), body);
+  await writeFile(join(DATA, "themes", name), body);
   run("UPDATE themes SET preview = ?, published = 1 WHERE id = ?", name, t.id);
+  if (t.preview && String(t.preview) !== name) safeUnlink(String(t.preview));
   send(c.res, 204, null);
 }
 
@@ -658,6 +769,7 @@ function themeFile(c: Ctx, which: "bg" | "preview") {
 async function vote(c: Ctx, kind: "like" | "install" | "report") {
   const d = me(c);
   limit(`vote:${d.id}`, 120, HOUR);
+  limit(`vote-ip:${c.ip}`, 120, HOUR);
   const t = themeRow(c.params[0]!);
   if (!t.published || t.hidden) fail(404, "no such theme");
   const had = !!one("SELECT 1 FROM theme_votes WHERE theme = ? AND device = ? AND kind = ?", t.id, d.id, kind);
@@ -670,8 +782,12 @@ async function vote(c: Ctx, kind: "like" | "install" | "report") {
       run("INSERT INTO theme_votes (theme, device, kind, reason, created) VALUES (?, ?, ?, ?, ?)", t.id, d.id, kind, reason, Date.now());
       const col = kind === "like" ? "likes" : kind === "install" ? "installs" : "reports";
       run(`UPDATE themes SET ${col} = ${col} + 1 WHERE id = ?`, t.id);
-      // three reports take it down until a moderator looks
-      if (kind === "report") run("UPDATE themes SET hidden = 1 WHERE id = ? AND reports >= 3", t.id);
+      // Three distinct reporting IPs take the theme down until a moderator looks.
+      if (kind === "report") {
+        run("INSERT OR IGNORE INTO theme_report_ips (theme, ip) VALUES (?, ?)", t.id, c.ip);
+        const distinct = Number(one("SELECT COUNT(*) AS n FROM theme_report_ips WHERE theme = ?", t.id)?.n ?? 0);
+        if (distinct >= 3) run("UPDATE themes SET hidden = 1 WHERE id = ?", t.id);
+      }
     }
   });
   const now = one("SELECT likes, installs FROM themes WHERE id = ?", t.id)!;
@@ -716,6 +832,7 @@ function lrcText(v: unknown): string {
 async function suggestLyrics(c: Ctx) {
   const d = me(c);
   limit(`lyrics:${d.id}`, 20, DAY);
+  limit(`lyrics-ip:${c.ip}`, 25, DAY);
   const body = await readJson(c.req, 128 * 1024);
   const trackId = int(body.track, 1, Number.MAX_SAFE_INTEGER, "track");
   const title = text(body.title, 300, "title");
@@ -818,6 +935,23 @@ function adminLyricsHistory(c: Ctx) {
 
 type Role = "lyrics" | "workshop";
 
+const adminMissTracked = new WeakSet<IncomingMessage>();
+
+function noteAdminMiss(c: Ctx) {
+  if (adminMissTracked.has(c.req)) return;
+  adminMissTracked.add(c.req);
+  limit(`admin-miss:${c.ip}`, 10, HOUR);
+}
+
+/** Rejects short, placeholder (`change-me*`), and (in production) `dev-*-token-*` moderator tokens. */
+export function isValidAdminToken(token: string | undefined, isProd = process.env.NODE_ENV === "production"): token is string {
+  if (!token || token.length < 24) return false;
+  const lower = token.toLowerCase();
+  if (lower.startsWith("change-me")) return false;
+  if (isProd && /^dev-(?:admin|lyrics|workshop)-token-/.test(lower)) return false;
+  return true;
+}
+
 /**
  * Moderators' keys, each with what it may do: ADMIN_TOKEN both, ADMIN_TOKEN_LYRICS the lyrics people send,
  * ADMIN_TOKEN_WORKSHOP the workshop's themes and reports. A key shorter than 24 characters is off.
@@ -825,7 +959,7 @@ type Role = "lyrics" | "workshop";
 function roles(c: Ctx): Set<Role> {
   const auth = String(c.req.headers.authorization ?? "");
   const out = new Set<Role>();
-  if (!auth.startsWith("Admin ")) return out;
+  if (!auth.toLowerCase().startsWith("admin ")) return out;
   const given = Buffer.from(sha(auth.slice(6).trim()));
   const keys: [string | undefined, Role[]][] = [
     [process.env.ADMIN_TOKEN, ["lyrics", "workshop"]],
@@ -834,8 +968,9 @@ function roles(c: Ctx): Set<Role> {
   ];
   for (const [token, can] of keys) {
     // every key is compared, so the time taken doesn't tell which one matched
-    if (token && token.length >= 24 && timingSafeEqual(given, Buffer.from(sha(token)))) can.forEach((r) => out.add(r));
+    if (isValidAdminToken(token) && timingSafeEqual(given, Buffer.from(sha(token)))) can.forEach((r) => out.add(r));
   }
+  if (out.size === 0) noteAdminMiss(c);
   return out;
 }
 
@@ -849,7 +984,7 @@ function keyKind(c: Ctx): string {
 
 function admin(c: Ctx, role: Role) {
   if (!isAdmin(c, role)) {
-    limit(`admin-miss:${c.ip}`, 10, HOUR);
+    noteAdminMiss(c);
     fail(404, "not found");
   }
 }
@@ -858,7 +993,7 @@ function admin(c: Ctx, role: Role) {
 function adminMe(c: Ctx) {
   const r = roles(c);
   if (!r.size) {
-    limit(`admin-miss:${c.ip}`, 10, HOUR);
+    noteAdminMiss(c);
     fail(404, "not found");
   }
   send(c.res, 200, { lyrics: r.has("lyrics"), workshop: r.has("workshop") });
@@ -900,6 +1035,7 @@ function adminSet(c: Ctx, hidden: boolean) {
     // kept after a look: the old reports are settled
     if (!hidden) {
       run("DELETE FROM theme_votes WHERE theme = ? AND kind = 'report'", t.id);
+      run("DELETE FROM theme_report_ips WHERE theme = ?", t.id);
       run("UPDATE themes SET reports = 0 WHERE id = ?", t.id);
     }
   });
