@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isMac } from "@shared/platform";
 import logo from "../../../../../assets/app-icon.png";
 import { errorText, useT } from "@/i18n";
@@ -16,44 +16,34 @@ const SEARCH_ROUTE = JSON.stringify({ name: "search" });
 const SETTINGS_ROUTE = JSON.stringify({ name: "settings" });
 
 /**
- * The search box in the title bar: typing goes to Search with the words (Search keeps them as its own); Cmd/Ctrl+K or
- * Cmd/Ctrl+F puts the cursor here; Esc leaves it.
+ * Enter Search from the title bar to choose a search type before typing. The query is shared with the Search screen.
  */
 function SearchBox() {
   const t = useT();
   const open = useNav((s) => s.open);
-  const onSearch = useNav((s) => s.route.name === "search");
   const toast = useUi((s) => s.showToast);
   const box = useRef<HTMLInputElement>(null);
-  const [text, setText] = useState(() => String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
+  const text = useSyncExternalStore(subscribeView, () => String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
   const mac = isMac();
-
-  // what Search itself shows (its own box, a recent search picked there) comes back here
-  useEffect(
-    () =>
-      subscribeView(() => {
-        if (document.activeElement !== box.current) setText(String(getViewValue(SEARCH_ROUTE, "text") ?? ""));
-      }),
-    [],
-  );
+  const openSearch = useCallback(() => open("search", { name: "search" }, true), [open]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (mod && !e.shiftKey && !e.altKey && e.code === "KeyK") {
         e.preventDefault();
+        openSearch();
         box.current?.focus();
         box.current?.select();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [openSearch]);
 
   const change = (v: string) => {
-    setText(v);
     setViewValue(SEARCH_ROUTE, "text", v);
-    if (!onSearch) open("search", { name: "search" });
+    openSearch();
   };
 
   return (
@@ -62,6 +52,7 @@ function SearchBox() {
       <input
         ref={box}
         value={text}
+        onClick={openSearch}
         onChange={(e) => change(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Escape") box.current?.blur();

@@ -1206,8 +1206,77 @@ async function filteredQueue(browser, mobile) {
   });
 }
 
+async function searchTypes(browser, mobile) {
+  const label = mobile ? "touch" : "desktop";
+  await withScenario("search types " + label, () => createMobilePage(browser, {
+    mobile, width: mobile ? 393 : 1280, height: mobile ? 851 : 800, language: "en",
+  }), async (page, errors) => {
+    page.setDefaultTimeout(6500);
+    await page.goto(origin + "/?sc-debug");
+    if (mobile) await page.locator(".m-tab").nth(1).tap();
+    const input = page.locator("input[data-titlebar-search]");
+    await input.click();
+    const tabs = page.getByRole("tablist", { name: "Search" });
+    const tab = (name) => tabs.getByRole("tab", { name, exact: true });
+    await tabs.waitFor();
+    assert.deepEqual(await tabs.getByRole("tab").allTextContents(), ["Tracks", "Playlists", "Albums", "Profiles", "Library"]);
+    await tab("Tracks").press("ArrowRight");
+    assert.equal(await tab("Playlists").getAttribute("aria-selected"), "true");
+    assert.ok(await tab("Playlists").evaluate((el) => el === document.activeElement));
+    await tab("Playlists").press("End");
+    assert.equal(await tab("Library").getAttribute("aria-selected"), "true");
+    await input.fill("ambient");
+    await page.getByText("nothing found", { exact: true }).first().waitFor();
+    assert.equal(await page.evaluate(() => window.__calls.some(({ channel }) => channel === "data:search")), false);
+    await page.evaluate(() => {
+      window.__mock.responses["data:search"] = {
+        items: [false, true].map((isAlbum, id) => ({
+          id: String(id + 1), isAlbum, durationMs: 600000, permalinkUrl: "", relation: null, releaseDate: null, genre: null,
+          title: isAlbum ? "Ambient LP" : "Ambient Mix",
+          user: { id: 10, username: "Studio" }, trackCount: 4, artworkUrl: null,
+        })), next: null,
+      };
+    });
+    await tab("Playlists").click();
+    await page.getByText("Ambient Mix", { exact: true }).first().waitFor();
+    assert.equal(await page.getByText("Ambient LP", { exact: true }).count(), 0);
+    await tab("Albums").click();
+    await page.getByText("Ambient LP", { exact: true }).first().waitFor();
+    assert.equal(await page.getByText("Ambient Mix", { exact: true }).count(), 0);
+    await page.evaluate(() => { window.__mock.responses["data:search"] = { items: [], next: null }; });
+    await tab("Profiles").press("Enter");
+    await page.waitForFunction(() => window.__calls.some(({ channel, args }) =>
+      channel === "data:search" && args[0] === "ambient" && args[1] === "users"));
+    if (!mobile) {
+      await page.locator(".s-nav").filter({ hasText: "Home" }).click();
+      await tabs.waitFor({ state: "detached" });
+      const mac = (await page.locator(".s-search kbd").innerText()).includes("⌘");
+      await page.keyboard.press(mac ? "Meta+k" : "Control+k");
+      await tabs.waitFor();
+      assert.equal(await tab("Profiles").getAttribute("aria-selected"), "true");
+      assert.equal(await input.inputValue(), "ambient");
+      assert.ok(await input.evaluate((el) => el === document.activeElement));
+    }
+    await input.fill("");
+    await tab("Tracks").click();
+    await input.fill("new query");
+    await page.waitForFunction(() => window.__calls.some(({ channel, args }) =>
+      channel === "data:search" && args[0] === "new query" && args[1] === "tracks"));
+    assert.deepEqual(errors, []);
+    await page.context().setOffline(true);
+    await input.fill("offline query");
+    await page.getByRole("button", { name: "Search your library" }).click();
+    assert.equal(await tab("Library").getAttribute("aria-selected"), "true");
+    assert.equal(await input.inputValue(), "offline query");
+    assert.deepEqual(errors, []);
+    console.log("OK search types", label);
+  });
+}
+
 const browser = await chromium.launch();
 try {
+  await searchTypes(browser, false);
+  await searchTypes(browser, true);
   await filteredQueue(browser, false);
   await filteredQueue(browser, true);
   await androidRegressions(browser);

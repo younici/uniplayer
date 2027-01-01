@@ -39,8 +39,8 @@ interface NavStore extends Entry {
   last: Partial<Record<Section, Route>>;
   /** Open a page inside the current section (a playlist from a profile stays in that profile's section). */
   go(route: Route): void;
-  /** Sidebar: switch to a section (its last page, or its start page when it's already the current one). */
-  open(section: Section, root: Route): void;
+  /** Switch to a section. Open its root when explicitly requested or when already in that section. */
+  open(section: Section, root: Route, startAtRoot?: boolean): void;
   back(): void;
   forward(): void;
 }
@@ -64,9 +64,9 @@ export const useNav = create<NavStore>((set, get) => ({
     if (same(route, current)) return;
     set({ route, stack: [...stack.slice(-30), { route: current, section }], ahead: [], last: { ...last, [section]: route } });
   },
-  open: (target, root) => {
+  open: (target, root, startAtRoot = false) => {
     const { route: current, section, stack, last } = get();
-    const route = target === section ? root : (last[target] ?? root);
+    const route = startAtRoot || target === section ? root : (last[target] ?? root);
     if (target === section && same(route, current)) return;
     set({ route, section: target, stack: [...stack.slice(-30), { route: current, section }], ahead: [], last: { ...last, [target]: route } });
   },

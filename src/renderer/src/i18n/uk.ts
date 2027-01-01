@@ -889,9 +889,9 @@ export const uk: Dict = {
   likesSignedOut: "Ви не увійшли. Увійдіть, щоб бачити тут вподобання зі SoundCloud.",
   emptyPlaylists: "плейлистів поки немає",
   emptyHistory: "ще нічого не грало",
-  emptySearch: "почніть вводити, щоб знайти треки",
+  emptySearch: "введіть щонайменше 2 символи для пошуку",
   noResults: "нічого не знайдено",
-  searchPlaceholder: "Пошук треків",
+  searchPlaceholder: "Пошук",
   searchOffline: "Немає мережі: пошук на SoundCloud потребує підключення.",
   searchLibrary: "Шукати в медіатеці",
 

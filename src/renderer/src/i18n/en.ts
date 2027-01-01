@@ -865,9 +865,9 @@ export const en = {
   likesSignedOut: "Not signed in. Sign in to see your SoundCloud likes here too.",
   emptyPlaylists: "no playlists yet",
   emptyHistory: "nothing played yet",
-  emptySearch: "type to search tracks",
+  emptySearch: "type at least 2 characters to search",
   noResults: "nothing found",
-  searchPlaceholder: "Search tracks",
+  searchPlaceholder: "Search",
   searchOffline: "Offline: SoundCloud search needs a connection.",
   searchLibrary: "Search your library",
 

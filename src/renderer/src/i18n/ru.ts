@@ -889,9 +889,9 @@ export const ru: Dict = {
   likesSignedOut: "Войдите в SoundCloud, чтобы видеть здесь свои лайки.",
   emptyPlaylists: "плейлистов пока нет",
   emptyHistory: "ещё ничего не играло",
-  emptySearch: "начните вводить, чтобы найти треки",
+  emptySearch: "введите хотя бы 2 символа для поиска",
   noResults: "ничего не найдено",
-  searchPlaceholder: "Поиск треков",
+  searchPlaceholder: "Поиск",
   searchOffline: "Нет сети: поиск по SoundCloud требует подключения.",
   searchLibrary: "Искать в медиатеке",
 
